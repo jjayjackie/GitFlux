@@ -364,3 +364,40 @@ export function SettingsAction({ actionLabel, onPress, disabled, ...row }: RowPr
     </SettingsRow>
   );
 }
+
+// --- workspace row badge (Paseo 0.18+) -----------------------------------------------------------------------------
+
+export type WorkspaceRowBadgeTone = "muted" | "success" | "warning" | "danger" | "info";
+
+export function WorkspaceRowBadge({
+  icon,
+  label,
+  tone = "muted",
+  accessibilityLabel,
+}: {
+  icon?: PluginIcon;
+  label?: string;
+  tone?: WorkspaceRowBadgeTone;
+  accessibilityLabel?: string;
+}) {
+  const color =
+    tone === "success"
+      ? colors.statusSuccess
+      : tone === "warning"
+        ? colors.statusWarning
+        : tone === "danger"
+          ? colors.statusDanger
+          : tone === "info"
+            ? colors.accent
+            : colors.foregroundMuted;
+  return (
+    <View
+      testID="preview-workspace-row-badge"
+      accessibilityLabel={accessibilityLabel ?? label}
+      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+    >
+      {icon ? <Icon icon={icon} size={12} color={color} /> : null}
+      {label ? <Text style={{ fontSize: 11, color }}>{label}</Text> : null}
+    </View>
+  );
+}

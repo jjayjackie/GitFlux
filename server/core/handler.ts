@@ -26,7 +26,8 @@
 //   toWireError(error) → Error               the conversion above, for code that answers outside `handle`.
 //   Registrar                                the part of PluginServerContext a domain's `register` uses.
 
-import type { PluginRpcContract } from "@getpaseo/plugin";
+import type { PluginRpcContract, PluginSubscriptionContract } from "@getpaseo/plugin";
+import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import { encodeGitError, gitErrorFrom, type GitErrorInfo } from "../../shared/errors.ts";
 import { LOCK_WAIT_MS } from "../../shared/limits.ts";
@@ -37,6 +38,9 @@ import { assertNoIndexLock, indexLocked, withRepoLock } from "./locks.ts";
 import { fixedPolicy, snapshot, type PolicyReader } from "./safety.ts";
 import { redact } from "./sanitize.ts";
 import { assertRepoRoot, assertWorkspaceDir } from "./validate.ts";
+
+/** Paseo daemon API passed by Paseo 0.18.1 into plugin handlers. */
+export type ServerPaseoApi = PluginHandlerContext["paseo"];
 
 /**
  * The part of PluginServerContext that `register` functions use. `handle` is typed loosely on purpose: the SDK's is
@@ -82,6 +86,8 @@ export interface HandlerContext extends GitTools {
   name: string;
   kind: GitKind;
   deps: ServerDeps;
+  /** The host daemon's Paseo API when supplied by Paseo 0.18.1+. */
+  paseo?: ServerPaseoApi;
   /** GitTools for another folder, with the same default kind and deadlines. */
   at(cwd: string): GitTools;
   policy(): Promise<SafetyPolicy>;
@@ -89,10 +95,22 @@ export interface HandlerContext extends GitTools {
   snapshot(reason?: string): Promise<string | null>;
 }
 
-export type Handler<I extends ZodType, O extends ZodType> = (input: ZodOutput<I>, ctx: HandlerContext) => Promise<ZodInput<O>>;
+export interface SubscriptionHandlerContext<E extends ZodType> extends HandlerContext {
+  /** Pushes one event to this subscriber. Drops silently once `signal` aborts. */
+  push(event: ZodInput<E>): Promise<void>;
+  /** Aborts when the subscriber cancels, disconnects, or the plugin stops. */
+  signal: AbortSignal;
+}
 
-/** The SDK's handler signature, as handle() calls server.handle with it. */
-type RawRegister = (contract: PluginRpcContract, handler: (input: unknown, context: unknown) => Promise<unknown>) => void;
+export type Handler<I extends ZodType, O extends ZodType> = (input: ZodOutput<I>, ctx: HandlerContext) => Promise<ZodInput<O>>;
+export type SubscriptionHandler<I extends ZodType, E extends ZodType> = (input: ZodOutput<I>, ctx: SubscriptionHandlerContext<E>) => Promise<void>;
+
+/** The SDK's handler signatures, as handle() and handleSubscription() call server.handle with them. */
+type RawRegister = (contract: PluginRpcContract, handler: (input: unknown, context: PluginHandlerContext | undefined) => Promise<unknown>) => void;
+type RawRegisterSubscription = (
+  contract: PluginSubscriptionContract,
+  handler: (input: unknown, context: PluginSubscriptionContext<unknown>) => Promise<void>,
+) => void;
 
 function infoOf(error: unknown): GitErrorInfo {
   if (error instanceof GitError) return error.setting === undefined ? { code: error.code, detail: error.detail } : { code: error.code, detail: error.detail, setting: error.setting };
@@ -130,7 +148,7 @@ export function handle<I extends ZodType, O extends ZodType>(
   const index = options.index ?? true;
   const name = contract.name;
 
-  const run = async (input: unknown): Promise<unknown> => {
+  const run = async (input: unknown, rawContext: PluginHandlerContext | undefined): Promise<unknown> => {
     let cwd = "";
     if (mode === "repo") cwd = await assertRepoRoot(cwdOf(input));
     else if (mode === "workspace") cwd = await assertWorkspaceDir(cwdOf(input));
@@ -140,6 +158,7 @@ export function handle<I extends ZodType, O extends ZodType>(
       name,
       kind: options.kind,
       deps,
+      paseo: rawContext?.paseo,
       at: (other) => bindTools(other, options.kind, deps.deadlines),
       policy: () => deps.policy(),
       snapshot: async (reason) => snapshot(bindTools(cwd, "write", deps.deadlines), reason ?? name, await deps.policy()),
@@ -165,10 +184,48 @@ export function handle<I extends ZodType, O extends ZodType>(
     );
   };
 
-  register.call(server, contract, async (input: unknown) => {
+  register.call(server, contract, async (input: unknown, rawContext: PluginHandlerContext | undefined) => {
     try {
-      return await run(input);
+      return await run(input, rawContext);
     } catch (error) {
+      logFailure(name, error);
+      throw toWireError(error);
+    }
+  });
+}
+
+export function handleSubscription<I extends ZodType, E extends ZodType>(
+  server: Registrar,
+  deps: ServerDeps,
+  contract: PluginSubscriptionContract<I, E>,
+  options: Omit<HandlerOptions, "lock" | "index">,
+  fn: SubscriptionHandler<I, E>,
+): void {
+  const register = server.handle as unknown as RawRegisterSubscription;
+  const mode = options.cwd ?? "repo";
+  const name = contract.name;
+
+  register.call(server, contract, async (input: unknown, rawContext: PluginSubscriptionContext<unknown>) => {
+    try {
+      let cwd = "";
+      if (mode === "repo") cwd = await assertRepoRoot(cwdOf(input));
+      else if (mode === "workspace") cwd = await assertWorkspaceDir(cwdOf(input));
+      const tools = bindTools(cwd, options.kind, deps.deadlines);
+      const ctx: SubscriptionHandlerContext<E> = {
+        ...tools,
+        name,
+        kind: options.kind,
+        deps,
+        paseo: rawContext?.paseo,
+        push: (event) => rawContext.push(event),
+        signal: rawContext.signal,
+        at: (other) => bindTools(other, options.kind, deps.deadlines),
+        policy: () => deps.policy(),
+        snapshot: async (reason) => snapshot(bindTools(cwd, "write", deps.deadlines), reason ?? name, await deps.policy()),
+      };
+      await fn(input as ZodOutput<I>, ctx);
+    } catch (error) {
+      if (rawContext?.signal?.aborted) return;
       logFailure(name, error);
       throw toWireError(error);
     }

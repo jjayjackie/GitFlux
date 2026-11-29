@@ -11,7 +11,7 @@
   },
   "media": ["media/commit.png", "media/diff.png", "media/conflict.png", "media/zh-CN-light.png", "media/safety.png", "media/narrow.png"],
   "requirements": {
-    "paseo": ">=0.14.0"
+    "paseo": ">=0.18.1"
   },
   "build": [
     [
