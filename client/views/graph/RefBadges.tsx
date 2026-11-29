@@ -55,7 +55,7 @@ export function RefBadges({ refs, lane, followed, current, room, still, testID }
   const hiddenNames = hidden.map((ref) => ref.name).join(", ");
   const moreLabel = t("graph.ref.more", { names: hiddenNames });
   return (
-    <View testID={testID} style={wrap ? { flexDirection: "row", flexWrap: "wrap", gap: th.space.xs } : { flexDirection: "row", flexShrink: 1, maxWidth: "50%", gap: th.space.xs, overflow: "hidden" }}>
+    <View testID={testID} style={wrap ? { flexDirection: "row", flexWrap: "wrap", gap: th.space.xs } : { flexDirection: "row", alignItems: "center", flexShrink: 1, minWidth: 0, maxWidth: "50%", gap: th.space.xs, overflow: "hidden" }}>
       {shown.map((ref) =>
         still ? (
           <RefPill key={`${ref.kind}:${ref.name}`} badge={ref} lane={lane} followed={followed} bare={mirrors.has(ref.name)} />
@@ -65,8 +65,8 @@ export function RefBadges({ refs, lane, followed, current, room, still, testID }
       )}
       {hidden.length > 0 && (
         <Tooltip text={moreLabel} testID={testID ? `${testID}-more` : undefined}>
-          <View accessible accessibilityLabel={moreLabel} style={{ height: th.small + 7, paddingHorizontal: 5, borderRadius: 9, justifyContent: "center", backgroundColor: th.c.surface2 }}>
-            <T size={th.small} tone="muted">
+          <View accessible accessibilityLabel={moreLabel} style={{ height: th.small + 7, paddingHorizontal: 5, borderRadius: 9, justifyContent: "center", backgroundColor: th.c.surface2, flexShrink: 0 }}>
+            <T size={th.small} tone="muted" lines={1}>
               {t("graph.ref.overflow", { count: hidden.length })}
             </T>
           </View>
@@ -99,9 +99,11 @@ function PillBody({ badge, lane, followed, bare }: PillProps) {
   const { ink } = colours(th, badge, lane, followed);
   return (
     <>
-      <Glyph icon={ICONS[badge.kind]} size={th.small} color={ink} />
+      <View style={{ flexShrink: 0 }}>
+        <Glyph icon={ICONS[badge.kind]} size={th.small} color={ink} />
+      </View>
       {!bare && (
-        <T size={th.small} color={ink} lines={1} style={{ maxWidth: 140 }}>
+        <T size={th.small} color={ink} lines={1} style={{ maxWidth: 140, flexShrink: 1, minWidth: 0 }}>
           {badge.name}
         </T>
       )}
@@ -117,7 +119,7 @@ function RefPill(props: PillProps) {
     <View
       accessible
       accessibilityLabel={t(REF_LABELS[props.badge.kind], { name: props.badge.name })}
-      style={{ flexDirection: "row", alignItems: "center", gap: 3, height: th.small + 7, paddingHorizontal: 5, borderRadius: 9, backgroundColor: fill, flexShrink: 1, minWidth: 0 }}
+      style={{ flexDirection: "row", alignItems: "center", gap: 3, height: th.small + 7, paddingHorizontal: 5, borderRadius: 9, backgroundColor: fill, flexShrink: props.bare ? 0 : 1, minWidth: 0 }}
     >
       <PillBody {...props} />
     </View>
@@ -170,7 +172,7 @@ function RefBadge({ current, testID, ...props }: PillProps & { current: string |
         borderRadius: 9,
         backgroundColor: fill,
         opacity: pressed ? 0.75 : 1,
-        flexShrink: 1,
+        flexShrink: props.bare ? 0 : 1,
         minWidth: 0,
       })}
     >

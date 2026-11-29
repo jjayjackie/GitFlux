@@ -4,6 +4,7 @@ import { useState } from "react";
 import { branchListRpc, branchRenameRpc } from "../../../shared/rpc/branch.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useGitMutation, useGitQuery } from "../../state/rpc.ts";
+import * as codicon from "../../ui/codicons.ts";
 import { FormDialog } from "../../ui/Dialog.tsx";
 import type { DialogProps } from "../../ui/Dialog.tsx";
 import { TextField } from "../../ui/TextField.tsx";
@@ -25,7 +26,7 @@ export function RenameBranchDialog({ open, onClose, cwd, name }: DialogProps & R
       open={open}
       onClose={onClose}
       title={t("branch.renameDialog.title", { name })}
-      icon="GitBranch"
+      icon={codicon.gitBranch}
       submitLabel={t("branch.renameDialog.submit")}
       canSubmit={newName !== "" && newName !== name && nameError === null && !rename.disabled}
       onSubmit={() => rename.runAsync({ name, newName })}

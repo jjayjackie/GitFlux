@@ -7,6 +7,7 @@ import { branchCreateRpc, branchListRpc } from "../../../shared/rpc/branch.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useGitMutation, useGitQuery } from "../../state/rpc.ts";
 import { Checkbox } from "../../ui/Checkbox.tsx";
+import * as codicon from "../../ui/codicons.ts";
 import { FormDialog } from "../../ui/Dialog.tsx";
 import type { DialogProps } from "../../ui/Dialog.tsx";
 import { TextField } from "../../ui/TextField.tsx";
@@ -35,7 +36,7 @@ export function CreateBranchDialog({ open, onClose, cwd, startPoint }: DialogPro
       open={open}
       onClose={onClose}
       title={t("branch.createDialog.title")}
-      icon="GitBranch"
+      icon={codicon.gitBranch}
       submitLabel={t("branch.createDialog.submit")}
       canSubmit={name !== "" && nameError === null && !create.disabled}
       onSubmit={() => create.runAsync({ name, startPoint: start === "" ? undefined : start, checkout, track: false })}
