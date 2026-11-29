@@ -37,6 +37,10 @@ export const GIT_ERROR_CODES = [
   "CONFIRMATION_REQUIRED", // a destructive call without `confirm: true`
   "STALE_STATE", // the repository changed since the client read it (a hunk, a stash, a plan)
   "HOOK_FAILED", // a git hook refused the operation
+  "AI_UNAVAILABLE", // Paseo AI providers are unavailable on this host
+  "AI_PROVIDER_NOT_FOUND", // the chosen Paseo provider or model could not be resolved
+  "AI_GENERATION_FAILED", // the model failed or returned unusable commit output
+  "AI_CANCELLED", // commit message generation was cancelled
   "UNKNOWN",
 ] as const;
 

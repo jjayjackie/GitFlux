@@ -8,7 +8,7 @@
 
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { NAME_MAX, PROTECTED_BRANCHES_MAX } from "./limits.ts";
+import { AI_PROMPT_MAX, NAME_MAX, PROTECTED_BRANCHES_MAX } from "./limits.ts";
 import { whitespaceModeSchema } from "./schemas.ts";
 
 // --- safety ---------------------------------------------------------------------------
@@ -99,3 +99,36 @@ export type ViewPreferences = z.infer<typeof viewPreferencesSchema>;
 export const viewSettings = defineSettings({ id: "view", scope: "host", version: 1, schema: viewPreferencesSchema });
 
 export const DEFAULT_VIEW_PREFERENCES: ViewPreferences = viewPreferencesSchema.parse({});
+
+// --- AI commit message generation -------------------------------------------------------
+
+export const aiCommitScopeSchema = z.enum(["auto", "staged", "all", "unstaged"]);
+export type AiCommitScope = z.infer<typeof aiCommitScopeSchema>;
+
+export const aiCommitLanguageSchema = z.enum(["follow-ui", "en", "zh-CN"]);
+export type AiCommitLanguage = z.infer<typeof aiCommitLanguageSchema>;
+
+export const aiCommitStyleSchema = z.enum(["conventional", "concise", "detailed"]);
+export type AiCommitStyle = z.infer<typeof aiCommitStyleSchema>;
+
+export const aiModelSourceSchema = z.enum(["catalog", "custom"]);
+export type AiModelSource = z.infer<typeof aiModelSourceSchema>;
+
+/** Host-scoped configuration for Paseo-backed AI commit message generation and prompt injection. */
+export const aiCommitSettingsSchema = z.object({
+  enabled: z.boolean().default(true),
+  providerId: z.string().trim().max(NAME_MAX).default(""),
+  modelId: z.string().trim().max(NAME_MAX).default(""),
+  modelSource: aiModelSourceSchema.default("catalog"),
+  thinkingOptionId: z.string().trim().max(NAME_MAX).default(""),
+  defaultScope: aiCommitScopeSchema.default("auto"),
+  language: aiCommitLanguageSchema.default("follow-ui"),
+  style: aiCommitStyleSchema.default("conventional"),
+  customPrompt: z.string().max(AI_PROMPT_MAX).default(""),
+  includeUntrackedContent: z.boolean().default(true),
+});
+export type AiCommitSettings = z.infer<typeof aiCommitSettingsSchema>;
+
+export const aiSettings = defineSettings({ id: "ai", scope: "host", version: 1, schema: aiCommitSettingsSchema });
+
+export const DEFAULT_AI_COMMIT_SETTINGS: AiCommitSettings = aiCommitSettingsSchema.parse({});

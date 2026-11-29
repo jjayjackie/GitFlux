@@ -8,6 +8,7 @@
 // `export default someCall()` reaches the daemon as undefined ("Plugin server bundle must default export a function").
 
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import * as ai from "./server/ai.ts";
 import * as branch from "./server/branch.ts";
 import * as changes from "./server/changes.ts";
 import * as commit from "./server/commit.ts";
@@ -25,16 +26,17 @@ import * as stash from "./server/stash.ts";
 import * as submodule from "./server/submodule.ts";
 import * as tag from "./server/tag.ts";
 import * as worktree from "./server/worktree.ts";
-import { safetySettings, viewSettings } from "./shared/settings.ts";
+import { aiSettings, safetySettings, viewSettings } from "./shared/settings.ts";
 
 /** Every domain, in architecture §4's order. */
-const DOMAINS = [repo, changes, conflict, operation, commit, history, branch, rebase, remote, tag, stash, worktree, submodule, diff, safety];
+const DOMAINS = [repo, changes, conflict, operation, commit, history, branch, rebase, remote, tag, stash, worktree, submodule, diff, safety, ai];
 
-export function createContribution(overrides: Omit<DepsOverrides, "policy"> = {}) {
+export function createContribution(overrides: Omit<DepsOverrides, "policy" | "aiSettings"> = {}) {
   return function contribute(server: PluginServerContext) {
     const policy = createPolicyReader(server.registerSettings(safetySettings));
     server.registerSettings(viewSettings); // read by the panel only; registered so the host keeps it
-    const deps = createDeps({ ...overrides, policy });
+    const aiSettingsReader = ai.createAiSettingsReader(server.registerSettings(aiSettings));
+    const deps = createDeps({ ...overrides, policy, aiSettings: aiSettingsReader });
     for (const domain of DOMAINS) domain.register(server, deps);
     return () => {};
   };

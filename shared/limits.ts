@@ -131,3 +131,29 @@ export const CLIENT_TIMEOUT_SLACK_MS = 15_000;
 
 /** How long a write waits for the repository's queue before it fails with REPOSITORY_BUSY. */
 export const LOCK_WAIT_MS = 60_000;
+
+// --- AI commit generation ---------------------------------------------------------
+
+/** Total characters of diff evidence sent to the model across all files. */
+export const AI_DIFF_MAX_CHARS = 48_000;
+
+/** Characters of diff or untracked content included per file before summarizing the tail. */
+export const AI_FILE_MAX_CHARS = 4_000;
+
+/** Maximum files whose full patch hunks are considered before switching to a compact manifest. */
+export const AI_DETAILED_FILES_MAX = 80;
+
+/** Recent commit subjects included as style context for the model. */
+export const AI_RECENT_COMMITS_MAX = 10;
+
+/** Characters allowed in the user's custom prompt injection. */
+export const AI_PROMPT_MAX = 4_000;
+
+/** Maximum length of a generated commit subject line after sanitization. */
+export const AI_SUBJECT_MAX = 120;
+
+/** Deadline for collecting read-only Git diff context before invoking Paseo AI. */
+export const AI_COLLECT_TIMEOUT_MS = 15_000;
+
+/** Deadline for waiting on a Paseo AI background generation turn. */
+export const AI_GENERATE_TIMEOUT_MS = 90_000;

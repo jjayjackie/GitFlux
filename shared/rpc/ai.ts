@@ -1,0 +1,142 @@
+// AI commit message RPCs and streaming generation subscription, powered by the host Paseo daemon's configured
+// providers and custom models (SDK 0.18.1+).
+
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+import { AI_PROMPT_MAX, MESSAGE_MAX, NAME_MAX } from "../limits.ts";
+import { countSchema, cwdSchema, invalid } from "../schemas.ts";
+import { aiCommitLanguageSchema, aiCommitScopeSchema, aiCommitStyleSchema } from "../settings.ts";
+
+export const aiResolvedScopeSchema = z.enum(["staged", "all", "unstaged", "amend"]);
+export type AiResolvedScope = z.infer<typeof aiResolvedScopeSchema>;
+
+export const aiThinkingOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  isDefault: z.boolean().optional(),
+});
+export type AiThinkingOption = z.infer<typeof aiThinkingOptionSchema>;
+
+export const aiModelEntrySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+  isDefault: z.boolean(),
+  defaultThinkingOptionId: z.string().nullable(),
+  thinkingOptions: z.array(aiThinkingOptionSchema),
+});
+export type AiModelEntry = z.infer<typeof aiModelEntrySchema>;
+
+export const aiProviderEntrySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  source: z.enum(["builtin", "custom"]),
+  status: z.string(),
+  enabled: z.boolean(),
+  error: z.string().nullable(),
+  models: z.array(aiModelEntrySchema),
+});
+export type AiProviderEntry = z.infer<typeof aiProviderEntrySchema>;
+
+/** Lists Paseo providers and their known models on this host. Never throws when Paseo AI is unavailable. */
+export const aiCatalogRpc = defineRpc({
+  name: "git.ai.catalog",
+  input: z.object({
+    cwd: cwdSchema.optional(),
+  }),
+  output: z.object({
+    available: z.boolean(),
+    reason: z.string().nullable(),
+    providers: z.array(aiProviderEntrySchema),
+  }),
+});
+
+/** Fetches live models for one specific Paseo provider (builtin or custom). */
+export const aiModelsRpc = defineRpc({
+  name: "git.ai.models",
+  input: z.object({
+    cwd: cwdSchema.optional(),
+    providerId: z.string().trim().min(1, invalid("providerId cannot be empty")).max(NAME_MAX, invalid("providerId is too long")),
+  }),
+  output: z.object({
+    providerId: z.string(),
+    models: z.array(aiModelEntrySchema),
+    error: z.string().nullable(),
+  }),
+});
+
+/** Summarizes what files and diff scope AI commit generation will inspect, without invoking any model. */
+export const aiCommitContextRpc = defineRpc({
+  name: "git.ai.commit-context",
+  input: z.object({
+    cwd: cwdSchema,
+    scope: aiCommitScopeSchema.default("auto"),
+    amend: z.boolean().default(false),
+    includeUntrackedContent: z.boolean().default(true),
+  }),
+  output: z.object({
+    resolvedScope: aiResolvedScopeSchema,
+    fingerprint: z.string(),
+    hasChanges: z.boolean(),
+    totalFiles: countSchema,
+    stagedCount: countSchema,
+    unstagedCount: countSchema,
+    untrackedCount: countSchema,
+    filesIncluded: countSchema,
+    filesSummarized: countSchema,
+    sensitiveSkipped: countSchema,
+    truncated: z.boolean(),
+  }),
+});
+
+export const aiGenerateProgressPhaseSchema = z.enum(["collecting", "resolving-model", "generating", "parsing"]);
+export type AiGenerateProgressPhase = z.infer<typeof aiGenerateProgressPhaseSchema>;
+
+export const aiGenerateEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("progress"),
+    phase: aiGenerateProgressPhaseSchema,
+    resolvedScope: aiResolvedScopeSchema.optional(),
+    fileCount: countSchema.optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("result"),
+    subject: z.string(),
+    body: z.string(),
+    message: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    resolvedScope: aiResolvedScopeSchema,
+    fingerprint: z.string(),
+    filesIncluded: countSchema,
+    totalFiles: countSchema,
+    truncated: z.boolean(),
+    sensitiveSkipped: countSchema,
+    fallbackNotice: z.string().optional(),
+  }),
+]);
+export type AiGenerateEvent = z.infer<typeof aiGenerateEventSchema>;
+
+/** Streams progress and the final generated commit message from a chosen Paseo provider/model (supports cancel). */
+export const aiGenerateCommitSub = defineSubscription({
+  name: "git.ai.generate-commit",
+  input: z.object({
+    cwd: cwdSchema,
+    requestId: z.string().trim().min(1, invalid("requestId cannot be empty")).max(128, invalid("requestId is too long")),
+    workspaceId: z.string().trim().min(1).max(NAME_MAX).optional(),
+    scope: aiCommitScopeSchema.default("auto"),
+    amend: z.boolean().default(false),
+    providerId: z.string().trim().max(NAME_MAX).optional(),
+    modelId: z.string().trim().max(NAME_MAX).optional(),
+    thinkingOptionId: z.string().trim().max(NAME_MAX).optional(),
+    style: aiCommitStyleSchema.optional(),
+    language: aiCommitLanguageSchema.optional(),
+    uiLocale: z.string().trim().max(32).optional(),
+    customPrompt: z.string().max(AI_PROMPT_MAX).optional(),
+    draftMessage: z.string().max(MESSAGE_MAX).optional(),
+    includeUntrackedContent: z.boolean().optional(),
+  }),
+  event: aiGenerateEventSchema,
+});

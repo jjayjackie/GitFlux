@@ -31,7 +31,7 @@ import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/
 import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import { encodeGitError, gitErrorFrom, type GitErrorInfo } from "../../shared/errors.ts";
 import { LOCK_WAIT_MS } from "../../shared/limits.ts";
-import type { SafetyPolicy } from "../../shared/settings.ts";
+import { DEFAULT_AI_COMMIT_SETTINGS, type AiCommitSettings, type SafetyPolicy } from "../../shared/settings.ts";
 import { GitError, capDetail } from "./errors.ts";
 import { DEFAULT_DEADLINES, bindTools, type Deadlines, type GitKind, type GitTools } from "./exec.ts";
 import { assertNoIndexLock, indexLocked, withRepoLock } from "./locks.ts";
@@ -54,6 +54,8 @@ export interface Registrar {
 export interface ServerDeps {
   /** The host's safety policy, read at each call. */
   policy: PolicyReader;
+  /** The host's AI commit settings, read at each call. */
+  aiSettings: () => Promise<AiCommitSettings>;
   /** Deadlines per kind of git command. Only tests shorten them. */
   deadlines: Readonly<Deadlines>;
   /** How long a write waits for its repository's queue before REPOSITORY_BUSY. Only tests shorten it. */
@@ -62,6 +64,7 @@ export interface ServerDeps {
 
 export interface DepsOverrides {
   policy?: PolicyReader;
+  aiSettings?: () => Promise<AiCommitSettings>;
   deadlines?: Partial<Deadlines>;
   lockWaitMs?: number;
 }
@@ -69,6 +72,7 @@ export interface DepsOverrides {
 export function createDeps(overrides: DepsOverrides = {}): ServerDeps {
   return {
     policy: overrides.policy ?? fixedPolicy(),
+    aiSettings: overrides.aiSettings ?? (async () => DEFAULT_AI_COMMIT_SETTINGS),
     deadlines: { ...DEFAULT_DEADLINES, ...overrides.deadlines },
     lockWaitMs: overrides.lockWaitMs ?? LOCK_WAIT_MS,
   };
