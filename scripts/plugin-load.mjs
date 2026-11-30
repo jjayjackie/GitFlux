@@ -223,6 +223,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
       { agentId: `verify-${model}`, env: {} },
     );
     const built = await session.buildOptions("plan");
+    /** @type {string[] | null} */
     let capturedArgs = null;
     try {
       const q = claudeSdkMod.query({
@@ -240,17 +241,21 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
     } catch {
       // expected STOP_AFTER_CAPTURE
     }
-    assert.ok(Array.isArray(capturedArgs), `expected Claude SDK argv capture for ${model}`);
-    const toolsVal = readFlagValue(capturedArgs, "--tools");
+    if (!Array.isArray(capturedArgs)) {
+      throw new Error(`expected Claude SDK argv capture for ${model}`);
+    }
+    /** @type {string[]} */
+    const args = capturedArgs;
+    const toolsVal = readFlagValue(args, "--tools");
     assert.equal(toolsVal, "", `expected --tools "" for ${model}, got ${String(toolsVal)}`);
-    assert.ok(capturedArgs.includes("--strict-mcp-config"), `expected --strict-mcp-config for ${model}`);
-    assert.equal(readFlagValue(capturedArgs, "--allowedTools"), undefined, `expected no --allowedTools for ${model}`);
-    const disallowed = readFlagValue(capturedArgs, "--disallowedTools") ?? "";
+    assert.ok(args.includes("--strict-mcp-config"), `expected --strict-mcp-config for ${model}`);
+    assert.equal(readFlagValue(args, "--allowedTools"), undefined, `expected no --allowedTools for ${model}`);
+    const disallowed = readFlagValue(args, "--disallowedTools") ?? "";
     assert.ok(disallowed.includes("mcp__*"), `expected mcp__* in --disallowedTools for ${model}`);
     assert.ok(disallowed.includes("Bash"), `expected Bash in --disallowedTools for ${model}`);
     assert.ok(disallowed.includes("Read"), `expected Read in --disallowedTools for ${model}`);
 
-    const settingsRaw = readFlagValue(capturedArgs, "--settings");
+    const settingsRaw = readFlagValue(args, "--settings");
     assert.ok(typeof settingsRaw === "string" && settingsRaw.startsWith("{"), `expected inline JSON --settings for ${model}`);
     const settingsObj = JSON.parse(settingsRaw);
     assert.equal(settingsObj.disableAllHooks, true, `expected disableAllHooks: true in --settings for ${model}`);
