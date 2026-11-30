@@ -63,6 +63,7 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
   const { prefs } = usePrefs();
   const [tab, setTab] = useViewExtra<Tab>("conflict.tab", "result", TABS);
   const [draft, setDraft] = useState<string | null>(null);
+  const [draftBaseFingerprint, setDraftBaseFingerprint] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [width, setWidth] = useState(0);
 
@@ -80,13 +81,23 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
   const edited = draft !== null && draft !== merged;
   const markersLeft = merged !== null && hasConflictMarkers(merged);
 
+  const updateDraft = (next: string | null) => {
+    if (next === null) {
+      setDraft(null);
+      setDraftBaseFingerprint(null);
+    } else {
+      setDraftBaseFingerprint((current) => current ?? data?.fingerprint ?? null);
+      setDraft(next);
+    }
+  };
+
   if (resolved) return <EmptyState icon={codicon.check} title={t("conflict.resolved")} body={t("conflict.resolvedHint")} testID="ag-conflict-resolved" />;
   if (sides.error) return <ErrorNotice error={sides.error} onRetry={() => void sides.refetch()} testID="ag-conflict-error" />;
   if (!data) return <Loading />;
 
   const take = (resolution: "ours" | "theirs") => {
     const sent = resolution === "ours" ? resolve.run({ paths: [path], resolution: "ours" }) : resolve.run({ paths: [path], resolution: "theirs" });
-    void sent.then((result) => result.status === "ok" && setDraft(null));
+    void sent.then((result) => result.status === "ok" && updateDraft(null));
   };
   const markResolved = async () => {
     // Checked here, and again by the daemon on the file as it is now: it may have been edited since it was read.
@@ -109,7 +120,10 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
     });
   const save = () => {
     if (draft === null) return;
-    void resolve.run({ path, resolution: "content", content: draft }).then((result) => result.status === "ok" && setDraft(null));
+    const expectedFingerprint = draftBaseFingerprint ?? data.fingerprint;
+    void resolve
+      .run({ path, resolution: "content", content: draft, ...(expectedFingerprint ? { expectedFingerprint } : {}) })
+      .then((result) => result.status === "ok" && updateDraft(null));
   };
 
   const markReason = edited ? t("conflict.saveFirst") : markersLeft || (markers.data?.paths.includes(path) ?? false) ? t("conflict.markersLeft") : resolve.reason;
@@ -194,7 +208,7 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
                   {text.length <= CONFLICT_EDIT_MAX_CHARS && !data.truncated && (
                     <Button small variant="ghost" label={editing ? t("conflict.showBlocks") : t("conflict.editAsText")} onPress={() => setEditing(!editing)} testID="ag-conflict-edit-text" />
                   )}
-                  {edited && <Button small variant="ghost" label={t("conflict.discardDraft")} onPress={() => setDraft(null)} testID="ag-conflict-discard-draft" />}
+                  {edited && <Button small variant="ghost" label={t("conflict.discardDraft")} onPress={() => updateDraft(null)} testID="ag-conflict-discard-draft" />}
                   <Button
                     small
                     variant="primary"
@@ -208,10 +222,10 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
                 </View>
                 {editing && text.length <= CONFLICT_EDIT_MAX_CHARS && !data.truncated ? (
                   <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: th.space.md }}>
-                    <TextField label={t("conflict.resultText")} hideLabel value={text} onChange={setDraft} multiline minLines={12} maxLines={40} mono testID="ag-conflict-text" />
+                    <TextField label={t("conflict.resultText")} hideLabel value={text} onChange={updateDraft} multiline minLines={12} maxLines={40} mono testID="ag-conflict-text" />
                   </ScrollView>
                 ) : (
-                  <ResultLines text={text} fontSize={prefs.codeFontSize} disabled={data.truncated} onChoose={(index, choice) => setDraft(resolveBlock(text, index, choice))} />
+                  <ResultLines text={text} fontSize={prefs.codeFontSize} disabled={data.truncated} onChoose={(index, choice) => updateDraft(resolveBlock(text, index, choice))} />
                 )}
               </>
             ))}

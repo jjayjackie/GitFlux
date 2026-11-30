@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { commitCreateRpc } from "../../shared/rpc/commit.ts";
 import { withEnv } from "../helpers/env.ts";
 import { failure, startPlugin } from "../helpers/plugin.ts";
-import { published, repository } from "../helpers/repo.ts";
+import { mergeConflict, published, repository } from "../helpers/repo.ts";
 
 const plugin = startPlugin();
 after(() => plugin.stop());
@@ -73,4 +73,13 @@ test("a pre-commit hook that refuses fails the commit with HOOK_FAILED, and hook
   assert.equal(code, "HOOK_FAILED");
   assert.match(detail, /lint failed/);
   assert.equal(repo.tryGit("rev-parse", "--verify", "--quiet", "HEAD"), false);
+});
+
+test("commit refuses when unmerged conflicts exist even with all: true, without staging markers", async (t) => {
+  const repo = repository(t);
+  mergeConflict(repo, "a.txt");
+  const { code } = await failure(plugin.call(commitCreateRpc, { cwd: repo.cwd, message: "should fail", amend: false, all: true }));
+  assert.equal(code, "MERGE_CONFLICT");
+  // The conflicted entry must still be unmerged (never auto-staged by `git add --all`).
+  assert.notEqual(repo.git("ls-files", "--unmerged"), "");
 });

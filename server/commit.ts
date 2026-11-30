@@ -52,6 +52,16 @@ interface CreateInput {
 }
 
 async function create(ctx: HandlerContext, input: CreateInput): Promise<{ hash: string }> {
+  if (await hasUnmerged(ctx)) {
+    throw new GitError("MERGE_CONFLICT", "Resolve the files in conflict before committing");
+  }
+  const op = await operationNow(ctx);
+  if (!input.amend && (op.kind === "rebase" || op.kind === "am")) {
+    throw new GitError("OPERATION_IN_PROGRESS", `A ${op.kind} is in progress: continue or abort it instead of committing`);
+  }
+  if (input.amend && (op.kind === "merge" || op.kind === "cherry-pick" || op.kind === "revert")) {
+    throw new GitError("OPERATION_IN_PROGRESS", `Cannot amend while a ${op.kind} is in progress`);
+  }
   const born = (await ctx.read(["rev-parse", "--verify", "--quiet", "HEAD"], [1])).trim() !== "";
   if (input.amend) {
     if (!born) throw new GitError("NOTHING_TO_COMMIT", "There is no commit to amend yet");

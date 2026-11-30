@@ -25,6 +25,9 @@ import { GitError, isGitError } from "./errors.ts";
 import type { GitTools } from "./exec.ts";
 
 export const SNAPSHOT_PREFIX = "refs/gitflux/snapshots/";
+export const LEGACY_SNAPSHOT_PREFIX = "refs/advanced-git/snapshots/";
+
+const isSnapshotRef = (ref: string) => ref.startsWith(SNAPSHOT_PREFIX) || ref.startsWith(LEGACY_SNAPSHOT_PREFIX);
 
 /** What createPolicyReader needs of the handle server.registerSettings returns. */
 export interface SettingsHandle {
@@ -68,7 +71,7 @@ export function refuseProtected(policy: SafetyPolicy, branch: string): void {
 /** Marks a snapshot's message, followed by ` reason=<rpc> branch=<name>` (empty when detached). */
 const MARK = "gitflux snapshot";
 const DESCRIBED = / reason=(\S+) branch=(\S*)$/;
-const NAME = /^refs\/gitflux\/snapshots\/(\d+)-(\d+)$/;
+const NAME = /^refs\/(?:gitflux|advanced-git)\/snapshots\/(\d+)-(\d+)$/;
 
 let sequence = 0; // tells apart two snapshots taken in the same millisecond
 
@@ -135,7 +138,7 @@ export function parseSnapshots(out: string): SnapshotEntry[] {
   const entries: Array<SnapshotEntry & { order: [number, number] }> = [];
   for (const line of out.split("\n")) {
     const [ref, hash, subject] = line.split("\0");
-    if (ref === undefined || hash === undefined || !ref.startsWith(SNAPSHOT_PREFIX)) continue;
+    if (ref === undefined || hash === undefined || !isSnapshotRef(ref)) continue;
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(hash)) continue;
     const order = orderOf(ref);
     const described = DESCRIBED.exec(subject ?? "");
@@ -153,12 +156,12 @@ export function parseSnapshots(out: string): SnapshotEntry[] {
 }
 
 export async function listSnapshots(tools: GitTools): Promise<SnapshotEntry[]> {
-  const out = await tools.read(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(subject)", SNAPSHOT_PREFIX]);
+  const out = await tools.read(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(subject)", SNAPSHOT_PREFIX, LEGACY_SNAPSHOT_PREFIX]);
   return parseSnapshots(out);
 }
 
 export async function restoreSnapshot(tools: GitTools, ref: string): Promise<{ conflicted: boolean }> {
-  if (!ref.startsWith(SNAPSHOT_PREFIX) || ref.includes("..")) throw new GitError("INVALID_ARGUMENT", `${ref} is not a safety snapshot`);
+  if (!isSnapshotRef(ref) || ref.includes("..")) throw new GitError("INVALID_ARGUMENT", `${ref} is not a safety snapshot`);
   const hash = (await tools.read(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`], [1])).trim();
   if (hash === "") throw new GitError("REF_NOT_FOUND", `No safety snapshot ${ref}`);
   try {

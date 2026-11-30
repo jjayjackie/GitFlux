@@ -84,15 +84,46 @@ async function unstage(ctx: HandlerContext, files: readonly FileChange[]): Promi
   await onPaths(ctx.git, born ? ["--literal-pathspecs", "restore", "--staged"] : ["--literal-pathspecs", "rm", "--cached", "--quiet"], pathsOf(ctx, files));
 }
 
-async function discard(ctx: HandlerContext, files: readonly FileChange[], trash: boolean): Promise<{ trashFailed: boolean }> {
-  const untracked = pathsOf(
-    ctx,
-    files.filter((file) => file.status === "?"),
-  );
-  const tracked = pathsOf(
-    ctx,
-    files.filter((file) => file.status !== "?"),
-  );
+/** Queries git under the write lock for which requested paths are tracked in the index right now. */
+async function trackedSet(ctx: HandlerContext, paths: readonly string[]): Promise<Set<string>> {
+  const tracked = new Set<string>();
+  for (const chunk of chunkPaths(paths)) {
+    const out = await ctx.read(["--literal-pathspecs", "ls-files", "-z", "--", ...chunk]);
+    for (const entry of out.split("\0")) {
+      if (entry !== "") tracked.add(entry);
+    }
+  }
+  return tracked;
+}
+
+async function existingPaths(ctx: HandlerContext, paths: readonly string[]): Promise<string[]> {
+  const remaining: string[] = [];
+  for (const path of paths) {
+    try {
+      const absolute = await resolveInside(ctx.cwd, path, { real: true, followLast: false });
+      await lstat(absolute);
+      remaining.push(path);
+    } catch {
+      // already gone or outside
+    }
+  }
+  return remaining;
+}
+
+async function discard(
+  ctx: HandlerContext,
+  files: readonly FileChange[],
+  trash: boolean,
+): Promise<{ trashFailed: boolean; remainingUntracked?: string[] }> {
+  const uniquePaths = [...new Set(pathsOf(ctx, files))];
+  // Reclassify under the repository write lock so a path staged after the client read status is restored, never trashed.
+  const indexTracked = await trackedSet(ctx, uniquePaths);
+  const tracked: string[] = [];
+  const untracked: string[] = [];
+  for (const path of uniquePaths) {
+    if (indexTracked.has(path)) tracked.push(path);
+    else untracked.push(path);
+  }
   if (tracked.length) {
     await ctx.snapshot(); // tracked changes are recorded first (safetySnapshots)
     await onPaths(ctx.git, ["--literal-pathspecs", "restore", "--worktree"], tracked);
@@ -107,9 +138,10 @@ async function discard(ctx: HandlerContext, files: readonly FileChange[], trash:
   try {
     await toTrash(ctx, untracked);
   } catch (error) {
-    // As in VS Code, the panel then asks whether to delete them for good.
+    // As in VS Code, the panel then asks whether to delete the verified remaining untracked files for good.
     console.warn(`[gitflux] could not move to the Trash: ${redact(error instanceof Error ? error.message : String(error))}`);
-    return { trashFailed: true };
+    const remainingUntracked = await existingPaths(ctx, untracked);
+    return { trashFailed: true, remainingUntracked };
   }
   return { trashFailed: false };
 }

@@ -99,7 +99,10 @@ test("untracked files go to the Trash where there is one; elsewhere the call say
   const repo = repository(t);
   repo.write("scratch.txt", "scratch\n");
   const result = await plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "scratch.txt", status: "?" }], trash: true, confirm: true });
-  if (process.platform !== "darwin") assert.deepEqual(result, { trashFailed: true }); // no Trash is known here
+  if (process.platform !== "darwin") {
+    assert.equal(result.trashFailed, true); // no Trash is known here
+    assert.deepEqual(result.remainingUntracked, ["scratch.txt"]);
+  }
   // Either way the answer is true to the file: in the Trash and gone, or failed and left as it was.
   assert.equal(existsSync(repo.path("scratch.txt")), result.trashFailed);
   // Deleting for good removes it.
@@ -127,4 +130,34 @@ test("paths that leave the repository are refused before git runs", async (t) =>
     const { code } = await failure(plugin.call(changesStageRpc, { cwd: repo.cwd, files: [{ path, status: "M" }] }));
     assert.ok(code === "INVALID_ARGUMENT" || code === "PATH_OUTSIDE_REPOSITORY", `${path}: ${code}`);
   }
+});
+
+test("discard reclassifies paths under lock so a newly staged file is restored rather than deleted", async (t) => {
+  const repo = repository(t);
+  repo.write("base.txt", "base\n");
+  repo.commit("root");
+  repo.write("fresh.txt", "staged version\n");
+  repo.git("add", "fresh.txt");
+  repo.write("fresh.txt", "dirty worktree edit\n");
+
+  // Even if a stale client sends status: "?", discard checks git ls-files under lock and restores instead of trashing.
+  await plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "fresh.txt", status: "?" }], trash: false, confirm: true });
+  assert.equal(existsSync(repo.path("fresh.txt")), true);
+  assert.equal(lf(repo.read("fresh.txt")), "staged version\n");
+});
+
+test("legacy refs/advanced-git/snapshots/ entries remain listed and restorable", async (t) => {
+  const repo = repository(t);
+  repo.write("a.txt", "base\n");
+  repo.commit("root");
+  repo.write("a.txt", "legacy edit\n");
+  const hash = repo.git("stash", "create", "gitflux snapshot reason=git.changes.discard branch=main");
+  const legacyRef = "refs/advanced-git/snapshots/1700000001000-0";
+  repo.git("update-ref", legacyRef, hash);
+  repo.git("checkout", "--", "a.txt");
+
+  const { snapshots } = await plugin.call(safetySnapshotsRpc, { cwd: repo.cwd });
+  assert.ok(snapshots.some((entry) => entry.ref === legacyRef));
+  assert.deepEqual(await plugin.call(safetyRestoreRpc, { cwd: repo.cwd, ref: legacyRef }), { conflicted: false });
+  assert.equal(lf(repo.read("a.txt")), "legacy edit\n");
 });

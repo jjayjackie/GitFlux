@@ -25,6 +25,8 @@ export const conflictSidesRpc = defineRpc({
     theirsLabel: z.string(),
     binary: z.boolean(),
     truncated: z.boolean(),
+    /** Content-sensitive fingerprint for optimistic concurrency when saving manual resolution content. */
+    fingerprint: z.string().optional(),
   }),
 });
 export type ConflictSides = z.infer<typeof conflictSidesRpc.output>;
@@ -44,7 +46,13 @@ export const conflictResolveRpc = defineRpc({
     z.object({ cwd: cwdSchema, paths: pathsSchema, resolution: z.literal("theirs") }),
     z.object({ cwd: cwdSchema, paths: pathsSchema, resolution: z.literal("mark-resolved") }),
     z.object({ cwd: cwdSchema, paths: pathsSchema, resolution: z.literal("delete"), confirm: confirmed }),
-    z.object({ cwd: cwdSchema, path: repoPathSchema, resolution: z.literal("content"), content: z.string().max(CONFLICT_SIDE_MAX_BYTES) }),
+    z.object({
+      cwd: cwdSchema,
+      path: repoPathSchema,
+      resolution: z.literal("content"),
+      content: z.string().max(CONFLICT_SIDE_MAX_BYTES),
+      expectedFingerprint: z.string().max(128).optional(),
+    }),
   ]),
   output: nothing,
 });

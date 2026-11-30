@@ -9,6 +9,7 @@ import { Panel } from "./client/layout/Panel.tsx";
 import { SettingsScreen } from "./client/settings/SettingsScreen.tsx";
 import { clearBusy } from "./client/state/busyStore.ts";
 import { clearAll } from "./client/state/selectionStore.ts";
+import { WorkspaceGitBadge } from "./client/views/badge/WorkspaceGitBadge.tsx";
 
 export default function contribute(client: PluginClientContext) {
   const removers = [
@@ -18,6 +19,12 @@ export default function contribute(client: PluginClientContext) {
       icon: GITFLUX_ICON,
       locations: ["workspace", "explorer"],
       Component: Panel,
+    }),
+    client.addWorkspaceRowBadgeItem({
+      id: "gitflux-status",
+      title: messages.message("panel.workspaceBadge"),
+      icon: GITFLUX_ICON,
+      Component: WorkspaceGitBadge,
     }),
     client.addSettingsScreen({
       id: "gitflux",

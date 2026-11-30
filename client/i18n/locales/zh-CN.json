@@ -8,7 +8,9 @@
     "discoveryTruncated": "只列出了前 {{count}} 个仓库。",
     "loading": "正在读取仓库…",
     "coming": "{{area}}正在开发中。",
-    "selectRepository": "选择仓库"
+    "selectRepository": "选择仓库",
+    "workspaceBadge": "GitFlux 状态",
+    "workspaceBadgeLabel": "Git 状态：{{status}}"
   },
   "common": {
     "ok": "确定",

@@ -19,6 +19,7 @@
 //   content         the text written as the file (inside the root, never through a symlink out of it; a temporary file
 //                   in the same folder renamed over it), then `git add`
 
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, open, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -33,7 +34,7 @@ import { currentBranch, describeCommit, hashIn, operationNow, readGitFile, unmer
 export function register(server: Registrar, deps: ServerDeps): void {
   handle(server, deps, conflictSidesRpc, { kind: "read" }, ({ path }, ctx) => sides(ctx, path));
   handle(server, deps, conflictResolveRpc, { kind: "write" }, async (input, ctx) => {
-    if (input.resolution === "content") await writeResolution(ctx, input.path, input.content);
+    if (input.resolution === "content") await writeResolution(ctx, input.path, input.content, input.expectedFingerprint);
     else await resolve(ctx, input.paths, input.resolution);
     return {};
   });
@@ -143,6 +144,14 @@ export async function sideLabels(tools: GitTools): Promise<{ oursLabel: string; 
   }
 }
 
+function conflictFingerprint(stages: UnmergedFile, merged: Text | null): string {
+  const hash = createHash("sha1");
+  hash.update(`${stages.base?.hash ?? ""}\0${stages.ours?.hash ?? ""}\0${stages.theirs?.hash ?? ""}\0`);
+  if (merged === null) hash.update("null");
+  else hash.update(`${merged.binary ? "1" : "0"}:${merged.truncated ? "1" : "0"}:${merged.text}`);
+  return hash.digest("hex");
+}
+
 async function sides(ctx: HandlerContext, path: string): Promise<ConflictSides> {
   const stages = (await inConflict(ctx, [path])).get(path);
   if (stages === undefined) throw new GitError("STALE_STATE", `${path} is not in conflict`);
@@ -164,6 +173,7 @@ async function sides(ctx: HandlerContext, path: string): Promise<ConflictSides> 
     ...labels,
     binary,
     truncated: !binary && all.some((side) => side.truncated),
+    fingerprint: conflictFingerprint(stages, merged),
   };
 }
 
@@ -191,8 +201,15 @@ async function resolve(ctx: HandlerContext, paths: readonly string[], resolution
 
 let temporary = 0; // tells apart two temporary files made in the same millisecond
 
-async function writeResolution(ctx: HandlerContext, path: string, content: string): Promise<void> {
-  await inConflict(ctx, [path]);
+async function writeResolution(ctx: HandlerContext, path: string, content: string, expectedFingerprint?: string): Promise<void> {
+  const stages = (await inConflict(ctx, [path])).get(path);
+  if (stages === undefined) throw new GitError("STALE_STATE", `${path} is not in conflict`);
+  if (expectedFingerprint !== undefined) {
+    const current = conflictFingerprint(stages, await readMerged(ctx.cwd, path));
+    if (current !== expectedFingerprint) {
+      throw new GitError("STALE_STATE", `${path} changed on disk since you opened it; reload before saving`);
+    }
+  }
   // The file itself is replaced, never followed: a symlink in conflict becomes the file written.
   const absolute = await resolveInside(ctx.cwd, path, { real: true, followLast: false });
   const folder = dirname(absolute);

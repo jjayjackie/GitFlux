@@ -61,7 +61,13 @@ export function useChangeActions(cwd: string): ChangeActions {
   /** Sends the discard; resolves once it is done, throws its failure (for the dialog to show). */
   const send = async (files: FileChange[]) => {
     const output = await discardMutation.runAsync({ files, trash: true, confirm: true });
-    if (output.trashFailed) void askPermanent(files.filter(isUntracked));
+    if (output.trashFailed) {
+      const remaining =
+        output.remainingUntracked !== undefined
+          ? output.remainingUntracked.map((path): FileChange => ({ path, status: "?" }))
+          : files.filter(isUntracked);
+      void askPermanent(remaining);
+    }
   };
 
   const discard = (files: readonly FileChange[]) => {

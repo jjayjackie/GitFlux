@@ -23,7 +23,10 @@ export const changesUnstageRpc = defineRpc({ name: "git.changes.unstage", input:
 export const changesDiscardRpc = defineRpc({
   name: "git.changes.discard",
   input: z.object({ cwd: cwdSchema, files: filesSchema, trash: z.boolean(), confirm: confirmed }),
-  output: z.object({ trashFailed: z.boolean() }),
+  output: z.object({
+    trashFailed: z.boolean(),
+    remainingUntracked: z.array(z.string()).optional(),
+  }),
 });
 
 /** Removes files from the working tree and the index: VS Code's Delete File for a file deleted on one side of a merge. */

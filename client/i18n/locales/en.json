@@ -8,7 +8,9 @@
     "discoveryTruncated": "Only the first {{count}} repositories are listed.",
     "loading": "Reading the repositories…",
     "coming": "{{area}} is being built.",
-    "selectRepository": "Select a repository"
+    "selectRepository": "Select a repository",
+    "workspaceBadge": "GitFlux status",
+    "workspaceBadgeLabel": "Git status: {{status}}"
   },
   "common": {
     "ok": "OK",
