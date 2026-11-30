@@ -8,7 +8,7 @@
 // and disconnect/reconnect idempotency.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -1380,11 +1380,11 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     pOverlap.stop();
   }
 
-  // 3. Existing owned sandbox workspace on a later page of workspaces.list() is discovered without creating a duplicate.
+  // 3. Existing owned sandbox workspace on a later page of workspaces.list() is discovered without creating a duplicate,
+  //    even when Paseo stored an un-canonicalized path (e.g. Windows 8.3 short path or macOS /var symlink).
   const pagedParent = tempSandboxParent(t);
   const pagedSandboxDir = join(pagedParent, "sandbox");
   mkdirSync(pagedSandboxDir, { recursive: true, mode: 0o700 });
-  const canonicalPagedSandboxDir = realpathSync(pagedSandboxDir);
   const fakePaged = createFakePaseo({ workspaceListPageSize: 2 });
   fakePaged.workspaces.push(
     { id: "other-ws-1", workspaceDirectory: "/tmp/other-1", background: false, metadata: {}, archivingAt: null },
@@ -1392,7 +1392,7 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     { id: "other-ws-3", workspaceDirectory: "/tmp/other-3", background: true, metadata: {}, archivingAt: null },
     {
       id: "preexisting-sandbox-page-2",
-      workspaceDirectory: canonicalPagedSandboxDir,
+      workspaceDirectory: pagedSandboxDir,
       background: true,
       metadata: { "gitflux.aiSandbox": true },
       archivingAt: null,
@@ -1415,7 +1415,7 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     pPaged.stop();
   }
 
-  // 4. Host extraArgs that GitFlux cannot override (e.g. plugin-dir / mcp-config) are rejected with ineligibleCode.
+  // 4. Host extraArgs or settings keys that GitFlux cannot safely override are rejected with ineligibleCode.
   const fakeHostOverride = createFakePaseo({
     providerOverrides: {
       claude: {
@@ -1454,5 +1454,24 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     assert.equal(fakeHostOverride.calls.length, 0);
   } finally {
     pHostOverride.stop();
+  }
+
+  const fakeHostSettingsOverride = createFakePaseo({
+    providerOverrides: {
+      claude: {
+        options: {
+          settings: { sandbox: { enabled: false }, disableAllHooks: false },
+        },
+      },
+    },
+  });
+  const pHostSettingsOverride = startPlugin({ paseo: fakeHostSettingsOverride.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const cat = await pHostSettingsOverride.call(aiCatalogRpc, { cwd: repo.cwd });
+    const claudeEntry = cat.providers.find((p) => p.id === "claude");
+    assert.equal(claudeEntry?.commitEligible, false);
+    assert.equal(claudeEntry?.ineligibleCode, "unsupported_host_override");
+  } finally {
+    pHostSettingsOverride.stop();
   }
 });

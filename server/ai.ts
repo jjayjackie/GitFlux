@@ -168,28 +168,52 @@ const OVERRIDDEN_CLAUDE_EXTRA_ARGS = new Set([
   "name",
   "settings",
 ]);
+const ALLOWED_CLAUDE_HOST_SETTINGS_KEYS = new Set(["sandbox", "permissions"]);
 
-/** Collects host-configured Claude `options.extraArgs` keys that GitFlux's launch options do not overwrite. */
-function findUnsupportedClaudeHostExtraArgs(providerId: string, configMap: ProviderConfigMap): string[] {
+/** Collects host-configured Claude `options.extraArgs` or `options.settings` entries that GitFlux cannot safely override. */
+function findUnsupportedClaudeHostOverrides(providerId: string, configMap: ProviderConfigMap): string[] {
   const unsupported = new Set<string>();
   const visited = new Set<string>();
   let current: string | null = providerId.trim();
   for (let depth = 0; depth < 5 && current; depth++) {
     if (visited.has(current)) break;
     visited.add(current);
-    const specs = [configMap.providerOverrides[current], configMap.providers[current]];
+    const specs: Array<ProviderConfigSpec | undefined> = [
+      configMap.providerOverrides[current],
+      configMap.providers[current],
+    ];
     let nextParent: string | null = null;
     for (const spec of specs) {
       if (!spec || typeof spec !== "object") continue;
       if (typeof spec.extends === "string" && spec.extends.trim() !== "" && !nextParent) {
         nextParent = spec.extends.trim();
       }
-      const extraArgs = spec.options && typeof spec.options === "object" ? (spec.options as { extraArgs?: unknown }).extraArgs : undefined;
-      if (extraArgs && typeof extraArgs === "object" && !Array.isArray(extraArgs)) {
-        for (const key of Object.keys(extraArgs as Record<string, unknown>)) {
-          if (!OVERRIDDEN_CLAUDE_EXTRA_ARGS.has(key)) {
-            unsupported.add(key);
+      const opts =
+        spec.options && typeof spec.options === "object"
+          ? (spec.options as { extraArgs?: unknown; settings?: unknown })
+          : undefined;
+      const extraArgs = opts?.extraArgs;
+      if (extraArgs !== undefined) {
+        if (extraArgs && typeof extraArgs === "object" && !Array.isArray(extraArgs)) {
+          for (const key of Object.keys(extraArgs as Record<string, unknown>)) {
+            if (!OVERRIDDEN_CLAUDE_EXTRA_ARGS.has(key)) {
+              unsupported.add(`extraArgs.${key}`);
+            }
           }
+        } else {
+          unsupported.add("extraArgs");
+        }
+      }
+      const settings = opts?.settings;
+      if (settings !== undefined) {
+        if (settings && typeof settings === "object" && !Array.isArray(settings)) {
+          for (const key of Object.keys(settings as Record<string, unknown>)) {
+            if (!ALLOWED_CLAUDE_HOST_SETTINGS_KEYS.has(key)) {
+              unsupported.add(`settings.${key}`);
+            }
+          }
+        } else {
+          unsupported.add("settings");
         }
       }
     }
@@ -246,12 +270,12 @@ function evaluateAdapterEligibility(
   configMap?: ProviderConfigMap,
 ): { commitEligible: boolean; ineligibleCode: AiProviderIneligibleCode | null; ineligibleReason: string | null } {
   if (adapter === "claude") {
-    const blockedExtraArgs = configMap ? findUnsupportedClaudeHostExtraArgs(providerId, configMap) : [];
-    if (blockedExtraArgs.length > 0) {
+    const blockedOverrides = configMap ? findUnsupportedClaudeHostOverrides(providerId, configMap) : [];
+    if (blockedOverrides.length > 0) {
       return {
         commitEligible: false,
         ineligibleCode: "unsupported_host_override",
-        ineligibleReason: `Provider '${providerId}' configures host extraArgs (${blockedExtraArgs.join(", ")}) that GitFlux cannot safely override for isolated commit generation.`,
+        ineligibleReason: `Provider '${providerId}' configures host options (${blockedOverrides.join(", ")}) that GitFlux cannot safely override for isolated commit generation.`,
       };
     }
     return { commitEligible: true, ineligibleCode: null, ineligibleReason: null };
@@ -478,7 +502,11 @@ async function resolveModelSelection(
       if (!found) {
         throw new GitError("AI_PROVIDER_NOT_FOUND", `Paseo provider '${explicitProvider}' was not found on this host`);
       }
-      const eligibility = evaluateAdapterEligibility(explicitProvider, resolveAdapterFromMap(explicitProvider, configMap));
+      const eligibility = evaluateAdapterEligibility(
+        explicitProvider,
+        resolveAdapterFromMap(explicitProvider, configMap),
+        configMap,
+      );
       providerEntry = {
         id: explicitProvider,
         label: explicitProvider,
@@ -487,6 +515,7 @@ async function resolveModelSelection(
         enabled: true,
         error: null,
         commitEligible: eligibility.commitEligible,
+        ineligibleCode: eligibility.ineligibleCode,
         ineligibleReason: eligibility.ineligibleReason,
         models,
       };
@@ -680,6 +709,9 @@ function reconcileSandboxWorkspace(
   return candidateId;
 }
 
+const sameSandboxPath = (a: string, b: string) =>
+  process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+
 /** Paginates `workspaces.list` (beyond Paseo's 200-entry default page) to find an existing owned sandbox workspace. */
 async function findExistingSandboxWorkspace(paseo: PaseoApi, sandboxDir: string): Promise<string | null> {
   if (typeof paseo.workspaces.list !== "function") return null;
@@ -690,13 +722,17 @@ async function findExistingSandboxWorkspace(paseo: PaseoApi, sandboxDir: string)
       includeBackground: true,
       page: { limit: SANDBOX_LIST_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
-    const existing = listed?.entries?.find(
-      (ws) =>
-        ws.metadata?.[SANDBOX_WORKSPACE_METADATA_KEY] === true &&
-        !ws.archivingAt &&
-        ws.workspaceDirectory === sandboxDir,
-    );
-    if (existing?.id) return existing.id;
+    for (const ws of listed?.entries ?? []) {
+      if (ws.metadata?.[SANDBOX_WORKSPACE_METADATA_KEY] !== true || ws.archivingAt || !ws.id) continue;
+      if (typeof ws.workspaceDirectory !== "string" || ws.workspaceDirectory === "") continue;
+      if (sameSandboxPath(ws.workspaceDirectory, sandboxDir)) return ws.id;
+      try {
+        const resolved = await realpath(ws.workspaceDirectory);
+        if (sameSandboxPath(resolved, sandboxDir)) return ws.id;
+      } catch {
+        // workspace directory no longer exists or cannot be resolved
+      }
+    }
     const nextCursor = listed?.pageInfo?.hasMore ? (listed.pageInfo.nextCursor ?? undefined) : undefined;
     if (!nextCursor || seenCursors.has(nextCursor)) break;
     seenCursors.add(nextCursor);

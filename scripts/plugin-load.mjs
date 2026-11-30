@@ -362,7 +362,10 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
   //    starts a local mock Anthropic `/v1/messages` server + real `UserPromptSubmit` hook trap, executes a full turn
   //    through Paseo's real `ProviderRegistry` with nonempty host `options.settings` for both `claude` and derived
   //    `openrouter`, and asserts ONLY the selected model is requested, zero tools are advertised, and hooks never fire.
-  if (!strict) return;
+  if (!strict) {
+    await registryMod.shutdownAgentClients(Object.values(registryClients), noopLogger).catch(() => {});
+    return;
+  }
   const claudePrefix = mkdtempSync(join(scratch, "claude-cli-"));
   const npmCmd = isWindows ? "npm.cmd" : "npm";
   log("installing @anthropic-ai/claude-code into temporary prefix for live recording-endpoint verification");

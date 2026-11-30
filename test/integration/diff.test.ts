@@ -1,6 +1,7 @@
 // git.diff.file for every source, binary and too-large files, whitespace, and syntax tokens.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 import { diffFileRpc, type FileDiff } from "../../shared/rpc/diff.ts";
 import { DIFF_MAX_BYTES } from "../../shared/limits.ts";
@@ -143,20 +144,25 @@ test("staged diff reads exact resolved blob OIDs and reflects index updates imme
   assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 3;\n"]);
 });
 
-test("commit diff cache separates renames whose paths contain colons", { skip: process.platform === "win32" }, async (t) => {
+test("commit diff cache separates renames whose paths contain colons", async (t) => {
   const repo = repository(t);
-  repo.write("old:base", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n");
-  repo.write("base", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n");
-  repo.commit("seed");
+  // Build commits directly in Git's object database so colon-containing paths are tested on Windows too.
+  const gitInput = (args: string[], input: string) =>
+    execFileSync("git", args, { cwd: repo.cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"] }).trim();
+  const blob = (content: string) => gitInput(["hash-object", "-w", "--stdin"], content);
 
-  repo.git("mv", "old:base", "new");
-  repo.git("mv", "base", "new:old");
-  repo.write("new", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n");
-  repo.write("new:old", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n");
-  const commitHash = repo.commit("two renames with colons");
+  const alpha1 = blob("alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n");
+  const alpha2 = blob("alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n");
+  const beta1 = blob("beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n");
+  const beta2 = blob("beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n");
 
-  const first = await diff(repo, { kind: "commit", hash: commitHash }, { path: "new", from: "old:base", status: "R" }, { highlight: false });
-  const second = await diff(repo, { kind: "commit", hash: commitHash }, { path: "new:old", from: "base", status: "R" }, { highlight: false });
+  const tree1 = gitInput(["mktree"], `100644 blob ${beta1}\tbase\n100644 blob ${alpha1}\told:base\n`);
+  const commit1 = gitInput(["commit-tree", tree1, "-m", "seed"], "");
+  const tree2 = gitInput(["mktree"], `100644 blob ${alpha2}\tnew\n100644 blob ${beta2}\tnew:old\n`);
+  const commit2 = gitInput(["commit-tree", tree2, "-p", commit1, "-m", "two renames with colons"], "");
+
+  const first = await diff(repo, { kind: "commit", hash: commit2 }, { path: "new", from: "old:base", status: "R" }, { highlight: false });
+  const second = await diff(repo, { kind: "commit", hash: commit2 }, { path: "new:old", from: "base", status: "R" }, { highlight: false });
   assert.deepEqual(sidesOf(first), ["alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n"]);
   assert.deepEqual(sidesOf(second), ["beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n"]);
 });
