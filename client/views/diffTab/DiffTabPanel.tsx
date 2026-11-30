@@ -88,25 +88,30 @@ function DiffTabBody() {
   const lastSavedSeq = useRef(0);
   const switchingRef = useRef(false);
   const mountedRef = useRef(true);
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
   useReconnectRefresh();
   useDiffTabShortcuts();
 
-  // Validate any persisted reload target against the workspace's active repository; if the user switched repos while
-  // this tab was unmounted and reloaded, discard the stale saved target instead of reviving the old repo's diff.
+  // Validate any persisted or reload-hydrated target against the workspace's resolved repository; if the user
+  // switched repos while this tab was unmounted and reloaded (even if this tab mounted before discovery finished),
+  // discard the stale target instead of reviving the old repository's diff.
   const staleSaved = view.viewerTarget !== null && selectedRepo !== null && view.viewerTarget.cwd !== selectedRepo;
+  const staleHydrated = live.hydrated && live.target !== null && selectedRepo !== null && live.target.cwd !== selectedRepo;
   const savedTarget = staleSaved ? null : view.viewerTarget;
 
   useEffect(() => {
-    if (live.seq === 0 && staleSaved) {
+    if (staleHydrated) {
+      clearWorkspaceViewer(hostId, workspaceId);
+      if (view.viewerTarget !== null) setView({ viewerTarget: null });
+    } else if (live.seq === 0 && staleSaved) {
       setView({ viewerTarget: null });
     }
-  }, [live.seq, staleSaved, setView]);
+  }, [staleHydrated, live.seq, staleSaved, hostId, workspaceId, view.viewerTarget, setView]);
 
   // Hydrate a validated reload target into the shared viewer store once so Explorer highlights the active file.
   useEffect(() => {
@@ -116,15 +121,15 @@ function DiffTabBody() {
   }, [live.seq, savedTarget, hostId, workspaceId]);
 
   useEffect(() => {
-    if (live.seq > 0 && live.seq !== lastSavedSeq.current) {
+    if (live.seq > 0 && live.seq !== lastSavedSeq.current && !staleHydrated) {
       lastSavedSeq.current = live.seq;
       if (!sameViewerTarget(view.viewerTarget, live.target)) {
         setView({ viewerTarget: live.target });
       }
     }
-  }, [live.seq, live.target, view.viewerTarget, setView]);
+  }, [live.seq, live.target, staleHydrated, view.viewerTarget, setView]);
 
-  const target = live.seq > 0 ? live.target : savedTarget;
+  const target = staleHydrated ? null : live.seq > 0 ? live.target : savedTarget;
   const hasSiblings = live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
 
   const switchToPanelMode = async () => {

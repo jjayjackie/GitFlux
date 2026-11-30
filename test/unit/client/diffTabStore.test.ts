@@ -11,6 +11,7 @@ import {
   evictWorkspaceViewer,
   getWorkspaceViewer,
   hydrateWorkspaceViewer,
+  invalidateHydratedViewer,
   MAX_SIBLING_WORKSPACES,
   MAX_SIBLINGS,
   MAX_VIEWER_WORKSPACES,
@@ -139,6 +140,20 @@ test("hydrateWorkspaceViewer restores reload target without focusing or overridi
   assert.equal(hydrateWorkspaceViewer("host-a", "ws-reload", saved), true);
   assert.equal(opened.length, 0);
   assert.deepEqual(getWorkspaceViewer("host-a", "ws-reload").target, saved);
+  assert.equal(getWorkspaceViewer("host-a", "ws-reload").hydrated, true);
+
+  // Matching repo leaves hydrated target intact; resolving a different repo invalidates it.
+  assert.equal(invalidateHydratedViewer("host-a", "ws-reload", "/repo"), false);
+  assert.deepEqual(getWorkspaceViewer("host-a", "ws-reload").target, saved);
+  assert.equal(invalidateHydratedViewer("host-a", "ws-reload", "/other-repo"), true);
+  assert.equal(getWorkspaceViewer("host-a", "ws-reload").target, null);
+  assert.equal(getWorkspaceViewer("host-a", "ws-reload").hydrated, false);
+
+  // Explicit live opens are NOT invalidated by invalidateHydratedViewer.
+  openWorkspaceViewer("host-a", "ws-live", saved);
+  assert.equal(getWorkspaceViewer("host-a", "ws-live").hydrated, false);
+  assert.equal(invalidateHydratedViewer("host-a", "ws-live", "/other-repo"), false);
+  assert.deepEqual(getWorkspaceViewer("host-a", "ws-live").target, saved);
 
   // Subsequent hydrate must not override an existing live entry or an explicit clear.
   assert.equal(hydrateWorkspaceViewer("host-a", "ws-reload", fileTarget("other.ts")), false);

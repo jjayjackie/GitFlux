@@ -17,13 +17,13 @@ import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
-import { clearWorkspaceViewer, evictWorkspaceViewer, openWorkspaceViewer } from "../state/diffTabStore.ts";
+import { clearWorkspaceViewer, evictWorkspaceViewer, invalidateHydratedViewer, openWorkspaceViewer } from "../state/diffTabStore.ts";
 import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
 import { keys } from "../state/keys.ts";
 import { usePrefs } from "../state/prefs.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
 import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
-import { deliver, syncInitialRepository } from "../state/selectionStore.ts";
+import { deliver, setRepository as storeRepository, syncInitialRepository } from "../state/selectionStore.ts";
 import { useView, ViewProvider } from "../state/view.ts";
 import { Banner } from "../ui/Banner.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -122,13 +122,21 @@ function Repositories({ directory }: { directory: string }) {
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
   const selectedRoot = selected?.root ?? null;
 
-  // Publish the resolved initial repository into the shared selection store so a sibling Diff tab can validate
-  // any reloaded persisted target against this workspace's current repository.
+  // Reconcile the shared selection store with discovery: publish the resolved initial repository so a sibling
+  // Diff tab can validate reloaded targets, and clear stale detail/viewer state if a previously chosen root vanished.
   useEffect(() => {
-    if (selectedRoot !== null && chosen === null) {
-      syncInitialRepository(hostId, workspaceId, selectedRoot);
+    if (!data) return;
+    if (chosen === null) {
+      if (selectedRoot !== null) {
+        syncInitialRepository(hostId, workspaceId, selectedRoot);
+        invalidateHydratedViewer(hostId, workspaceId, selectedRoot);
+      }
+    } else if (selectedRoot !== chosen) {
+      storeRepository(hostId, workspaceId, selectedRoot);
+      clearWorkspaceViewer(hostId, workspaceId);
+      if (view.repository !== selectedRoot) setView({ repository: selectedRoot });
     }
-  }, [selectedRoot, chosen, hostId, workspaceId]);
+  }, [data, selectedRoot, chosen, hostId, workspaceId, view.repository, setView]);
 
   // When switching from inline "panel" mode to "workspace" mode while a file/conflict/blame is open in `detail`,
   // promote it to the main-window Diff tab and clear the inline pane.

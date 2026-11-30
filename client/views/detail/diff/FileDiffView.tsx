@@ -71,10 +71,14 @@ const MODES = ["diff", "hunks"] as const;
 /** Whether `source` compares the working tree or the index: those change, and their hunks can be staged. */
 export const isWorking = (source: DiffSource) => source.kind === "changes" || source.kind === "staged";
 
-/** The status lists a working file belongs in, by its source. */
-function listed(status: Status, source: DiffSource, file: FileChange): boolean {
+/** The current status entry for a working/staged file, so restored tabs never send a stale status (e.g. M after delete). */
+function findListed(status: Status, source: DiffSource, file: FileChange): FileChange | undefined {
   const lists = source.kind === "staged" ? [status.staged] : [status.changes, status.conflicts];
-  return lists.some((list) => list.some((entry) => entry.path === file.path));
+  for (const list of lists) {
+    const match = list.find((entry) => entry.path === file.path);
+    if (match) return match;
+  }
+  return undefined;
 }
 
 /** A number of bytes as people read them. */
@@ -101,15 +105,18 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
   const narrow = width > 0 && width < SPLIT_MIN;
   const sideBySide = prefs.diffMode === "split" && !narrow;
 
-  // The file may leave the list it was opened from (committed, staged, discarded): then it is no longer changed there.
+  // The file may leave the list it was opened from (committed, staged, discarded) or change status (e.g. M → D).
   const status = useGitQuery(repoStatusRpc, { cwd }, { enabled: working, refetchInterval: (data) => (data?.cutAt ? false : WORKING_REFRESH_MS) });
-  const gone = working && status.data !== undefined && status.data.cutAt === null && !listed(status.data, source, file);
+  const currentEntry = working && status.data !== undefined ? findListed(status.data, source, file) : undefined;
+  const gone = working && status.data !== undefined && status.data.cutAt === null && currentEntry === undefined;
+  const waitingStatus = working && status.data === undefined && status.isPending;
+  const activeFile = currentEntry ?? file;
 
   const fixed = !working; // commits never change; the working tree keeps changing
-  const fileId = JSON.stringify([cwd, source, file.path, file.from ?? null]);
+  const fileId = JSON.stringify([cwd, source, activeFile.path, activeFile.status, activeFile.from ?? null]);
   const query = useGitQuery(
     diffFileRpc,
-    hunks || gone ? null : { cwd, source, file, highlight: prefs.syntaxHighlight, whitespace: prefs.diffWhitespace },
+    hunks || gone || waitingStatus ? null : { cwd, source, file: activeFile, highlight: prefs.syntaxHighlight, whitespace: prefs.diffWhitespace },
     { staleTime: fixed ? Infinity : 2_500, refetchInterval: false, keepPrevious: true },
   );
   // Refresh working diffs in step with the shared repoStatus poll instead of running a separate blind timer.
@@ -151,11 +158,11 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
     if (next !== prefs.diffMode) void setPref("diffMode", next);
   };
   const isDiff = !hunks && data?.kind === "diff";
-  const actions = useFileActions(cwd, source, file);
+  const actions = useFileActions(cwd, source, activeFile);
 
   const body = (() => {
-    if (gone || stale) return <NoLongerChanged cwd={cwd} source={source} file={file} status={status.data} embedded={embedded} />;
-    if (hunks) return <HunkView cwd={cwd} file={file} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
+    if (gone || stale) return <NoLongerChanged cwd={cwd} source={source} file={activeFile} status={status.data} embedded={embedded} />;
+    if (hunks) return <HunkView cwd={cwd} file={activeFile} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
     if (query.error) return <ErrorNotice error={query.error} onRetry={() => void query.refetch()} testID="ag-diff-error" />;
     if (!data || !width) return <Loading />;
     if (data.kind === "binary")

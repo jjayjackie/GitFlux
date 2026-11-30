@@ -29,9 +29,11 @@ export interface ViewerState {
   index: number;
   /** Monotonic sequence counter incremented on every open/step so the panel knows in-memory state is newer than tab restore. */
   seq: number;
+  /** True when this target came from persisted tab restoration on reload (can be invalidated once repo discovery resolves). */
+  hydrated: boolean;
 }
 
-const EMPTY_VIEWER: ViewerState = { target: null, siblings: [], index: -1, seq: 0 };
+const EMPTY_VIEWER: ViewerState = { target: null, siblings: [], index: -1, seq: 0, hydrated: false };
 
 const viewers = new Map<string, ViewerState>();
 const listeners = new Set<() => void>();
@@ -100,7 +102,7 @@ function writeViewerEntry(key: string, next: ViewerState): void {
     const k = keys[i];
     const entry = viewers.get(k);
     if (entry && entry.siblings.length > 0) {
-      viewers.set(k, { target: entry.target, siblings: [], index: -1, seq: entry.seq });
+      viewers.set(k, { target: entry.target, siblings: [], index: -1, seq: entry.seq, hydrated: entry.hydrated });
     }
   }
   while (viewers.size > MAX_VIEWER_WORKSPACES) {
@@ -161,6 +163,7 @@ export function openWorkspaceViewer(
     siblings: index >= 0 ? list : [],
     index,
     seq: ++seqCounter,
+    hydrated: false,
   };
   writeViewerEntry(key, next);
   emit();
@@ -180,6 +183,7 @@ export function stepWorkspaceViewer(hostId: string, workspaceId: string, delta: 
     siblings: current.siblings,
     index: nextIndex,
     seq: ++seqCounter,
+    hydrated: false,
   });
   emit();
   return true;
@@ -192,7 +196,20 @@ export function stepWorkspaceViewer(hostId: string, workspaceId: string, delta: 
 export function hydrateWorkspaceViewer(hostId: string, workspaceId: string, target: ViewerTarget): boolean {
   const key = scopeKey(hostId, workspaceId);
   if (viewers.has(key)) return false;
-  writeViewerEntry(key, { target, siblings: [], index: -1, seq: ++seqCounter });
+  writeViewerEntry(key, { target, siblings: [], index: -1, seq: ++seqCounter, hydrated: true });
+  emit();
+  return true;
+}
+
+/**
+ * Invalidates a reload-hydrated target if repository discovery resolves to a different repository than the one
+ * restored from tab state. Explicit live opens (`hydrated === false`) are left untouched.
+ */
+export function invalidateHydratedViewer(hostId: string, workspaceId: string, activeRepo: string): boolean {
+  const key = scopeKey(hostId, workspaceId);
+  const current = viewers.get(key);
+  if (!current || !current.hydrated || current.target === null || current.target.cwd === activeRepo) return false;
+  writeViewerEntry(key, { target: null, siblings: [], index: -1, seq: ++seqCounter, hydrated: false });
   emit();
   return true;
 }
@@ -210,7 +227,7 @@ export function clearWorkspaceViewer(hostId: string, workspaceId: string): void 
   const key = scopeKey(hostId, workspaceId);
   const current = viewers.get(key);
   if (current && current.target === null && current.siblings.length === 0) return;
-  writeViewerEntry(key, { target: null, siblings: [], index: -1, seq: ++seqCounter });
+  writeViewerEntry(key, { target: null, siblings: [], index: -1, seq: ++seqCounter, hydrated: false });
   emit();
 }
 
