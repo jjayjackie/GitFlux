@@ -11,7 +11,7 @@
 import { useSubscription } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
-import { aiGenerateCommitSub } from "../../../shared/rpc/ai.ts";
+import { aiCommitContextRpc, aiGenerateCommitSub } from "../../../shared/rpc/ai.ts";
 import type { AiGenerateEvent, AiGenerateProgressPhase, AiResolvedScope } from "../../../shared/rpc/ai.ts";
 import type { Status } from "../../../shared/schemas.ts";
 import type { AiCommitScope } from "../../../shared/settings.ts";
@@ -19,7 +19,8 @@ import { useT } from "../../i18n/messages.ts";
 import { chordFor, formatChord } from "../../shortcuts.ts";
 import { useAiSettings } from "../../state/aiPrefs.ts";
 import { useHost } from "../../state/host.ts";
-import { useCommand, useScope } from "../../state/selection.ts";
+import { useGitQuery } from "../../state/rpc.ts";
+import { useScope } from "../../state/selection.ts";
 import { useViewExtra } from "../../state/view.ts";
 import { Badge } from "../../ui/Badge.tsx";
 import { Button } from "../../ui/Button.tsx";
@@ -36,6 +37,7 @@ import { useTheme } from "../../ui/theme.ts";
 import { isMac, isWeb } from "../../web.ts";
 import { resolveUiScope, scopeFileCount, shortModelLabel, statusChangeSignature } from "./aiScope.ts";
 import { AiSettingsDialog } from "./AiSettingsDialog.tsx";
+import { registerAiGenerator } from "./commitRequests.ts";
 
 type GenerateInput = {
   cwd: string;
@@ -56,9 +58,16 @@ type GenerateInput = {
 
 type AiSuggestion = Extract<AiGenerateEvent, { type: "result" }> & {
   statusSignature: string;
+  receivedAt: number;
 };
 
 const SCOPES: readonly AiCommitScope[] = ["auto", "staged", "all", "unstaged"];
+
+function newRequestId(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return uuid;
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export interface AiCommitBarProps {
   cwd: string;
@@ -75,7 +84,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const { workspaceId } = useScope();
   const dialogs = useDialogs();
   const menu = useMenu();
-  const { ai } = useAiSettings();
+  const { ai, ready } = useAiSettings();
   const scopeAnchor = useRef<View>(null);
 
   const [scopeOverride, setScopeOverride] = useViewExtra<AiCommitScope | "default">("ai.scope", "default", ["default", ...SCOPES]);
@@ -86,8 +95,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const [liveModel, setLiveModel] = useState<string>("");
   const [suggestion, setSuggestion] = useState<AiSuggestion | null>(null);
   const [aiError, setAiError] = useState<unknown>(null);
+  const [checkingApply, setCheckingApply] = useState(false);
   const lastApplied = useRef<string | null>(null);
-  const requestSeq = useRef(0);
 
   // Clear stale error/suggestion when switching repository.
   useEffect(() => {
@@ -101,6 +110,19 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const targetCount = useMemo(() => scopeFileCount(resolvedUiScope, status), [resolvedUiScope, status]);
   const currentSignature = useMemo(() => statusChangeSignature(status), [status]);
 
+  const liveContext = useGitQuery(
+    aiCommitContextRpc,
+    suggestion !== null && ready
+      ? {
+          cwd,
+          scope: suggestion.resolvedScope === "amend" ? "staged" : suggestion.resolvedScope,
+          amend: suggestion.resolvedScope === "amend",
+          includeUntrackedContent: ai.includeUntrackedContent,
+        }
+      : null,
+    { staleTime: 5_000 },
+  );
+
   const stagedCount = status.staged.length;
   const unstagedCount = status.changes.length;
   const allCount = useMemo(() => scopeFileCount("all", status), [status]);
@@ -108,25 +130,27 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const running = activeRequest !== null;
   const disabledReason = !host.online
     ? t("host.offlineAction", { host: host.label })
-    : busy
-      ? t("host.busyOther")
-      : targetCount === 0
-        ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
-        : null;
+    : !ready
+      ? t("commit.ai.loadingSettings")
+      : busy
+        ? t("host.busyOther")
+        : targetCount === 0
+          ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
+          : null;
   const canGenerate = !running && disabledReason === null;
 
   const startGenerate = useCallback(() => {
     if (!canGenerate) return;
-    requestSeq.current += 1;
-    const requestId = `${Date.now().toString(36)}-${requestSeq.current}`;
     setAiError(null);
     setPhase("collecting");
     setLiveModel(shortModelLabel(ai.providerId, ai.modelId));
     setActiveRequest({
       cwd,
-      requestId,
+      requestId: newRequestId(),
       workspaceId,
-      scope: activeScope,
+      // Send the exact effective scope displayed on the pill so clearing the index after clicking "Staged"
+      // never silently expands an "auto" request to the entire working tree.
+      scope: resolvedUiScope,
       amend: false,
       providerId: ai.providerId || undefined,
       modelId: ai.modelId || undefined,
@@ -138,17 +162,22 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       draftMessage: draft.trim() ? draft : undefined,
       includeUntrackedContent: ai.includeUntrackedContent,
     });
-  }, [canGenerate, cwd, workspaceId, activeScope, ai, locale, draft]);
+  }, [canGenerate, cwd, workspaceId, resolvedUiScope, ai, locale, draft]);
 
   const cancelGenerate = useCallback(() => {
     setActiveRequest(null);
   }, []);
 
-  useCommand(["generate-commit-message"], () => {
-    if (!ai.enabled) return false;
+  const triggerRef = useRef<() => void>(() => {});
+  triggerRef.current = () => {
+    if (!ai.enabled) return;
     if (running) cancelGenerate();
     else startGenerate();
-  });
+  };
+  useEffect(() => {
+    if (!ai.enabled || !ready) return;
+    return registerAiGenerator(host.id, cwd, () => triggerRef.current());
+  }, [ai.enabled, ready, host.id, cwd]);
 
   const handleEvent = useCallback(
     (event: AiGenerateEvent) => {
@@ -158,7 +187,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
           setLiveModel(shortModelLabel(event.provider ?? "", event.model ?? ""));
         }
       } else {
-        setSuggestion({ ...event, statusSignature: currentSignature });
+        setSuggestion({ ...event, statusSignature: currentSignature, receivedAt: Date.now() });
         setActiveRequest(null);
         setAiError(null);
       }
@@ -176,7 +205,28 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   }, []);
 
   const applySuggestion = async () => {
-    if (!suggestion) return;
+    if (!suggestion || checkingApply) return;
+    setCheckingApply(true);
+    let stale = suggestion.statusSignature !== currentSignature;
+    try {
+      if (!stale) {
+        const latest = await liveContext.refetch();
+        if (latest.data && latest.data.fingerprint !== suggestion.fingerprint) {
+          stale = true;
+        }
+      }
+    } finally {
+      setCheckingApply(false);
+    }
+    if (stale) {
+      const ok = await dialogs.confirm({
+        title: t("commit.ai.staleApply.title"),
+        body: t("commit.ai.staleApply.body"),
+        confirmLabel: t("commit.ai.staleApply.confirm"),
+        testID: "ag-ai-stale-confirm",
+      });
+      if (!ok) return;
+    }
     const currentDraft = draft.trim();
     const isUntouched =
       currentDraft === "" ||
@@ -245,7 +295,12 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
 
   if (!ai.enabled) return null;
 
-  const isStale = suggestion !== null && suggestion.statusSignature !== currentSignature;
+  const fingerprintStale =
+    suggestion !== null &&
+    liveContext.data !== undefined &&
+    liveContext.dataUpdatedAt >= suggestion.receivedAt &&
+    liveContext.data.fingerprint !== suggestion.fingerprint;
+  const isStale = suggestion !== null && (suggestion.statusSignature !== currentSignature || fingerprintStale);
 
   return (
     <View style={{ gap: th.space.xs }} testID="ag-ai-bar">
@@ -423,6 +478,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
               variant="primary"
               icon={codicon.check}
               label={t("commit.ai.apply")}
+              busy={checkingApply}
+              disabled={checkingApply}
               onPress={() => void applySuggestion()}
               testID="ag-ai-apply"
             />

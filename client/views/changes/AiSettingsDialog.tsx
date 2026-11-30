@@ -12,6 +12,7 @@ import { useT } from "../../i18n/messages.ts";
 import { useAiSettings } from "../../state/aiPrefs.ts";
 import { useGitQuery } from "../../state/rpc.ts";
 import { Banner } from "../../ui/Banner.tsx";
+import { Button } from "../../ui/Button.tsx";
 import { Checkbox } from "../../ui/Checkbox.tsx";
 import { FormDialog } from "../../ui/Dialog.tsx";
 import type { DialogProps } from "../../ui/Dialog.tsx";
@@ -27,16 +28,20 @@ export interface AiSettingsDialogProps {
 export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSettingsDialogProps) {
   const th = useTheme();
   const { t } = useT();
-  const { ai, ready, saveAll } = useAiSettings();
+  const { ai, ready, revision, saveError, saveAll } = useAiSettings();
   const [draft, setDraft] = useState<AiCommitSettings>(ai);
+  const [baseRevision, setBaseRevision] = useState<string | null>(ready ? revision : null);
   const [initialized, setInitialized] = useState(ready);
 
   useEffect(() => {
     if (ready && !initialized) {
       setDraft(ai);
+      setBaseRevision(revision);
       setInitialized(true);
     }
-  }, [ready, initialized, ai]);
+  }, [ready, initialized, ai, revision]);
+
+  const externalConflict = initialized && ready && baseRevision !== null && revision !== null && revision !== baseRevision;
 
   const catalog = useGitQuery(aiCatalogRpc, { cwd }, { staleTime: 30_000 });
   const providers = useMemo(() => catalog.data?.providers ?? [], [catalog.data]);
@@ -92,18 +97,40 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
       title={t("commit.ai.dialog.title")}
       icon="Sparkles"
       submitLabel={t("commit.ai.dialog.save")}
-      canSubmit={ready && !promptTooLong}
+      canSubmit={ready && initialized && !promptTooLong}
       onSubmit={async () => {
-        const ok = await saveAll({
-          ...draft,
-          providerId: draft.providerId.trim(),
-          modelId: draft.modelId.trim(),
-          thinkingOptionId: draft.thinkingOptionId.trim(),
-        });
+        const ok = await saveAll(
+          {
+            ...draft,
+            providerId: draft.providerId.trim(),
+            modelId: draft.modelId.trim(),
+            thinkingOptionId: draft.thinkingOptionId.trim(),
+          },
+          baseRevision,
+        );
         return ok;
       }}
       testID="ag-ai-settings-dialog"
     >
+      {externalConflict && (
+        <Banner
+          tone="warning"
+          text={t("commit.ai.dialog.conflict")}
+          actions={
+            <Button
+              small
+              label={t("commit.ai.dialog.reload")}
+              onPress={() => {
+                setDraft(ai);
+                setBaseRevision(revision);
+              }}
+              testID="ag-ai-dialog-reload"
+            />
+          }
+          testID="ag-ai-dialog-conflict"
+        />
+      )}
+      {saveError !== null && <Banner tone="danger" text={saveError} testID="ag-ai-dialog-save-error" />}
       {catalog.data && !catalog.data.available && (
         <Banner tone="info" text={t("commit.ai.dialog.unavailable")} testID="ag-ai-dialog-unavailable" />
       )}

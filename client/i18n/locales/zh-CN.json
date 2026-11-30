@@ -780,6 +780,7 @@
       "truncated": "差异已摘要",
       "sensitiveSkipped_other": "已跳过 {{count}} 个敏感文件",
       "staleWarning": "生成后工作区发生了变化，建议检查或重新生成。",
+      "loadingSettings": "正在加载 AI 设置…",
       "scopeHint": "选择 AI 读取的更改范围（暂存区 / 工作区）",
       "generateHint": "使用 Paseo AI 生成提交信息",
       "generateHintChord": "使用 Paseo AI 生成提交信息（{{chord}}）",
@@ -819,9 +820,16 @@
         "body": "提交信息输入框中已有内容，是否使用 AI 建议替换？",
         "confirm": "替换"
       },
+      "staleApply": {
+        "title": "采用可能过时的建议？",
+        "body": "生成此提交信息后，所选范围的差异内容已发生变化。仍要采用，还是取消并重新生成？",
+        "confirm": "仍要采用"
+      },
       "dialog": {
         "title": "AI 提交信息设置",
         "save": "保存",
+        "reload": "重新加载",
+        "conflict": "此对话框打开期间，AI 设置在其他位置被修改。请重新加载后再保存，以避免覆盖这些更改。",
         "unavailable": "当前主机无法访问 Paseo AI 提供商。你仍可预先配置自定义提供商/模型 ID 和提示词注入，待连接 Paseo AI 后立即生效。"
       }
     }

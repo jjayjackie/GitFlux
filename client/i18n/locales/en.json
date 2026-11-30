@@ -810,6 +810,7 @@
       "sensitiveSkipped_one": "{{count}} sensitive file omitted",
       "sensitiveSkipped_other": "{{count}} sensitive files omitted",
       "staleWarning": "Working tree changed since this message was generated.",
+      "loadingSettings": "Loading AI settings…",
       "scopeHint": "Choose which changes AI reads (staged vs working tree)",
       "generateHint": "Generate a commit message with Paseo AI",
       "generateHintChord": "Generate a commit message with Paseo AI ({{chord}})",
@@ -849,9 +850,16 @@
         "body": "Your commit message box already has text. Replace it with the AI suggestion?",
         "confirm": "Replace"
       },
+      "staleApply": {
+        "title": "Apply outdated suggestion?",
+        "body": "The selected diff changed after this commit message was generated. Apply it anyway, or cancel and regenerate?",
+        "confirm": "Apply anyway"
+      },
       "dialog": {
         "title": "AI Commit Settings",
         "save": "Save",
+        "reload": "Reload",
+        "conflict": "AI settings changed elsewhere while this dialog was open. Reload before saving to avoid overwriting those changes.",
         "unavailable": "Paseo AI providers are unavailable in this host. You can still configure a custom provider/model ID and prompt injection for when Paseo AI is connected."
       }
     }

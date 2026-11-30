@@ -13,7 +13,7 @@ export interface AiPrefs {
   saving: boolean;
   saveError: string | null;
   revision: string | null;
-  saveAll(next: AiCommitSettings): Promise<boolean>;
+  saveAll(next: AiCommitSettings, expectedRevision?: string | null): Promise<boolean>;
   setAiPref<Key extends keyof AiCommitSettings>(key: Key, value: AiCommitSettings[Key]): Promise<boolean>;
 }
 
@@ -24,9 +24,10 @@ export function useAiSettings(): AiPrefs {
   const revision = settings.status === "ready" ? settings.revision : null;
   const save = settings.save;
   const saveAll = useCallback(
-    async (next: AiCommitSettings) => {
-      if (revision === null) return false;
-      return save(next, revision);
+    async (next: AiCommitSettings, expectedRevision?: string | null) => {
+      const targetRevision = expectedRevision !== undefined ? expectedRevision : revision;
+      if (targetRevision === null) return false;
+      return save(next, targetRevision);
     },
     [revision, save],
   );
