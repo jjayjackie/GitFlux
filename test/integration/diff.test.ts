@@ -142,3 +142,21 @@ test("staged diff reads exact resolved blob OIDs and reflects index updates imme
   repo.git("add", "item.ts");
   assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 3;\n"]);
 });
+
+test("commit diff cache separates renames whose paths contain colons", { skip: process.platform === "win32" }, async (t) => {
+  const repo = repository(t);
+  repo.write("old:base", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n");
+  repo.write("base", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n");
+  repo.commit("seed");
+
+  repo.git("mv", "old:base", "new");
+  repo.git("mv", "base", "new:old");
+  repo.write("new", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n");
+  repo.write("new:old", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n");
+  const commitHash = repo.commit("two renames with colons");
+
+  const first = await diff(repo, { kind: "commit", hash: commitHash }, { path: "new", from: "old:base", status: "R" }, { highlight: false });
+  const second = await diff(repo, { kind: "commit", hash: commitHash }, { path: "new:old", from: "base", status: "R" }, { highlight: false });
+  assert.deepEqual(sidesOf(first), ["alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n"]);
+  assert.deepEqual(sidesOf(second), ["beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n"]);
+});

@@ -8,7 +8,7 @@
 // and disconnect/reconnect idempotency.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -43,18 +43,21 @@ function createFakePaseo(options: {
   hangArchive?: boolean;
   hangWorkspaceCreateOnce?: boolean;
   workspaceCreateGateOnce?: Promise<void>;
+  workspaceListPageSize?: number;
+  providerOverrides?: Record<string, Record<string, unknown>>;
   createGate?: Promise<void>;
   onCreateStart?: () => void;
   onCreate?: () => void;
 } = {}) {
   const calls: RecordedCreateCall[] = [];
   const workspaceCreates: RecordedWorkspaceCreate[] = [];
+  const archivedWorkspaceIds: string[] = [];
   const workspaces: Array<{
     id: string;
     workspaceDirectory?: string;
     background?: boolean;
     metadata?: Record<string, unknown>;
-    archivingAt?: null;
+    archivingAt?: string | null;
   }> = [];
   const deletedWorkspaces = new Set<string>();
   let archivedCount = 0;
@@ -296,14 +299,24 @@ function createFakePaseo(options: {
             providerOverrides: {
               openrouter: { extends: "claude" },
               "opencode-custom": { extends: "opencode" },
+              ...(options.providerOverrides ?? {}),
             },
           },
         };
       },
     },
     workspaces: {
-      async list() {
-        return { entries: [...workspaces], requestId: "r5", pageInfo: { hasMore: false, nextCursor: null } };
+      async list(listOpts?: { page?: { limit?: number; cursor?: string } }) {
+        const pageSize = options.workspaceListPageSize ?? listOpts?.page?.limit ?? 200;
+        const offset = listOpts?.page?.cursor ? Number(listOpts.page.cursor) : 0;
+        const pageEntries = workspaces.slice(offset, offset + pageSize);
+        const nextOffset = offset + pageEntries.length;
+        const hasMore = nextOffset < workspaces.length;
+        return {
+          entries: [...pageEntries],
+          requestId: "r5",
+          pageInfo: { hasMore, nextCursor: hasMore ? String(nextOffset) : null },
+        };
       },
       async create(wsOpts: Record<string, unknown>) {
         const attempt = ++workspaceCreateAttempts;
@@ -330,8 +343,17 @@ function createFakePaseo(options: {
         workspaces.push(record);
         return { id };
       },
+      async archive(workspaceId: string) {
+        archivedWorkspaceIds.push(workspaceId);
+        const target = workspaces.find((ws) => ws.id === workspaceId);
+        if (target) target.archivingAt = new Date().toISOString();
+        return { requestId: "r-arch", workspaceId, archivedAt: new Date().toISOString(), error: null };
+      },
       ref(workspaceId: string) {
-        return { agents: { create: makeCreate(workspaceId) } };
+        return {
+          agents: { create: makeCreate(workspaceId) },
+          archive: async () => paseo.workspaces.archive(workspaceId),
+        };
       },
     },
     agents: {
@@ -343,6 +365,7 @@ function createFakePaseo(options: {
     paseo,
     calls,
     workspaceCreates,
+    archivedWorkspaceIds,
     workspaces,
     deleteWorkspace(id: string) {
       deletedWorkspaces.add(id);
@@ -479,35 +502,54 @@ test("ai.generate-commit reuses one verified private sandbox workspace, isolates
       toolPolicy?: { preapproved?: unknown[] };
       mcpServers?: Record<string, unknown>;
       options?: {
+        fast_mode?: boolean;
+        ultracode?: boolean;
         allowedTools?: string[];
         disallowedTools?: string[];
+        additionalDirectories?: string[];
         extraArgs?: Record<string, string | null>;
-        settings?: unknown;
+        settings?: { permissions?: { allow?: string[]; ask?: string[]; deny?: string[] } };
       };
     };
     assert.equal(cfg.provider, "openrouter/anthropic/claude-3.5-haiku");
     assert.equal(cfg.modeId, "plan");
     assert.deepEqual(cfg.toolPolicy, { preapproved: [] });
     assert.deepEqual(cfg.mcpServers, {});
+    assert.equal(cfg.options?.fast_mode, false);
+    assert.equal(cfg.options?.ultracode, false);
     assert.deepEqual(cfg.options?.allowedTools, []);
+    assert.deepEqual(cfg.options?.additionalDirectories, []);
     assert.ok((cfg.options?.disallowedTools ?? []).includes("mcp__*"));
     assert.ok((cfg.options?.disallowedTools ?? []).includes("Bash"));
     assert.ok((cfg.options?.disallowedTools ?? []).includes("Read"));
-    // Top-level settings is intentionally omitted so Claude SDK never overwrites extraArgs.settings,
-    // and Paseo's buildSettingsOptions folds extraArgs.settings cleanly when fastMode/ultracode apply.
-    assert.equal(cfg.options?.settings, undefined);
+    // Setting ultracode=false forces Paseo's buildSettingsOptions to fold extraArgs.settings into Options.settings even
+    // when host provider defaults supply a nonempty options.settings, while explicit settings.permissions wipes host allowlists.
+    assert.deepEqual(cfg.options?.settings?.permissions?.allow, []);
+    assert.deepEqual(cfg.options?.settings?.permissions?.ask, []);
+    assert.ok((cfg.options?.settings?.permissions?.deny ?? []).includes("*"));
+    assert.ok((cfg.options?.settings?.permissions?.deny ?? []).includes("mcp__*"));
     assert.equal(cfg.options?.extraArgs?.tools, "");
     assert.equal(cfg.options?.extraArgs?.["strict-mcp-config"], null);
+    assert.equal(cfg.options?.extraArgs?.["no-session-persistence"], null);
+    assert.equal(cfg.options?.extraArgs?.name, "GitFlux commit message");
     const inlineSettings = JSON.parse(String(cfg.options?.extraArgs?.settings ?? "{}")) as {
       disableAllHooks?: boolean;
       disableBundledSkills?: boolean;
       enableAllProjectMcpServers?: boolean;
-      permissions?: { deny?: string[] };
+      autoMemoryEnabled?: boolean;
+      env?: Record<string, string>;
+      permissions?: { allow?: string[]; ask?: string[]; deny?: string[] };
     };
     assert.equal(inlineSettings.disableAllHooks, true, "UserPromptSubmit and all non-managed Claude hooks must be disabled");
     assert.equal(inlineSettings.disableBundledSkills, true);
     assert.equal(inlineSettings.enableAllProjectMcpServers, false);
+    assert.equal(inlineSettings.autoMemoryEnabled, false);
+    assert.equal(inlineSettings.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
+    assert.equal(inlineSettings.env?.CLAUDE_CODE_DISABLE_TERMINAL_TITLE, "1");
+    assert.equal(inlineSettings.env?.ANTHROPIC_SMALL_FAST_MODEL, "anthropic/claude-3.5-haiku");
+    assert.equal(inlineSettings.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL, "anthropic/claude-3.5-haiku");
     // Denying "*" and "mcp__*" at the Claude adapter layer blocks tools from both Paseo and otherMcp!
+    assert.deepEqual(inlineSettings.permissions?.allow, []);
     assert.ok((inlineSettings.permissions?.deny ?? []).includes("*"));
     assert.ok((inlineSettings.permissions?.deny ?? []).includes("mcp__*"));
 
@@ -1178,5 +1220,239 @@ test("ai.generate-commit refuses unknown explicit provider, permission prompts, 
     assert.equal(res.subject, "fix: recover from timeline");
   } finally {
     pTimeline.stop();
+  }
+});
+
+test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving, paginated workspace lookup, scopeOnly probe, and host extraArgs enforcement", async (t) => {
+  const repo = repository(t);
+  repo.write("tracked.json", '{"ok": true}\n');
+  repo.commit("init");
+
+  // 1. Tracked and untracked JSON/YAML credentials containing apostrophes or escaped quotes never leak into outbound prompts.
+  repo.write(
+    "tracked.json",
+    '{"client_secret": "don\'t-leak-tracked-apo", "api_key": "part1\\"escaped-tracked-tail-999", "ok": true}\n',
+  );
+  repo.write(
+    "untracked-config.json",
+    '{"client_secret": "don\'t-leak-untracked-apo", "password": "head\\"escaped-untracked-tail-777", "safe": 1}\n',
+  );
+  // Untracked symlink pointing outside repository must be ignored without reading external bytes.
+  const outsideFile = join(tempSandboxParent(t), "outside-secret.txt");
+  writeFileSync(outsideFile, "OUTSIDE_SYMLINK_SECRET_DATA_12345\n", "utf8");
+  let symlinkCreated = false;
+  try {
+    symlinkSync(outsideFile, join(repo.cwd, "escape-link.txt"));
+    symlinkCreated = true;
+  } catch {
+    // Windows without symlink privileges
+  }
+
+  const sandboxParent1 = tempSandboxParent(t);
+  const fakeRedact = createFakePaseo();
+  const pRedact = startPlugin({ paseo: fakeRedact.paseo, aiSandboxParentDir: sandboxParent1 });
+  try {
+    // Verify scopeOnly lightweight probe skips fingerprinting while returning authoritative counts.
+    const probe = await pRedact.call(aiCommitContextRpc, {
+      cwd: repo.cwd,
+      scope: "auto",
+      amend: false,
+      includeUntrackedContent: true,
+      scopeOnly: true,
+    });
+    assert.equal(probe.resolvedScope, "all");
+    assert.equal(probe.fingerprint, "");
+    assert.ok(probe.totalFiles >= 2);
+    assert.equal(probe.filesIncluded, 0);
+
+    const sub = pRedact.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r4-redact",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-sonnet-4-6",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    assert.equal(fakeRedact.calls.length, 1);
+    const promptSent = String(fakeRedact.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "tracked-apo",
+      "escaped-tracked-tail-999",
+      "untracked-apo",
+      "escaped-untracked-tail-777",
+      "OUTSIDE_SYMLINK_SECRET_DATA_12345",
+    ]) {
+      assert.equal(promptSent.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    if (symlinkCreated) {
+      assert.equal(promptSent.includes("OUTSIDE_SYMLINK_SECRET_DATA_12345"), false);
+    }
+
+    // Verify P0 #1/#2 launch options: static title, ultracode/fast_mode forced false, permissions.allow=[], and model env pinning.
+    const cfg = fakeRedact.calls[0]?.options.config as { options?: Record<string, unknown> };
+    assert.equal(cfg.options?.ultracode, false);
+    assert.equal(cfg.options?.fast_mode, false);
+    const topSettings = cfg.options?.settings as { permissions?: { allow?: string[]; deny?: string[] } };
+    assert.deepEqual(topSettings?.permissions?.allow, []);
+    assert.ok(topSettings?.permissions?.deny?.includes("*"));
+    const extraArgs = cfg.options?.extraArgs as Record<string, string | null>;
+    assert.equal(extraArgs.name, "GitFlux commit message");
+    assert.equal(extraArgs["no-session-persistence"], null);
+    const inlineSettings = JSON.parse(String(extraArgs.settings)) as {
+      disableAllHooks?: boolean;
+      env?: Record<string, string>;
+    };
+    assert.equal(inlineSettings.disableAllHooks, true);
+    assert.equal(inlineSettings.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
+    assert.equal(inlineSettings.env?.CLAUDE_CODE_DISABLE_TERMINAL_TITLE, "1");
+    assert.equal(inlineSettings.env?.ANTHROPIC_SMALL_FAST_MODEL, "claude-sonnet-4-6");
+    assert.equal(inlineSettings.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-sonnet-4-6");
+  } finally {
+    pRedact.stop();
+  }
+
+  // 2. Overlapping provisioning retries where retry B succeeds BEFORE timed-out A settles:
+  //    B becomes canonical, late A is archived as duplicate, and both passed the same stable idempotencyKey.
+  const overlapParent = tempSandboxParent(t);
+  let releaseA: () => void = () => {};
+  const gateA = new Promise<void>((resolveGate) => {
+    releaseA = resolveGate;
+  });
+  const fakeOverlap = createFakePaseo({ workspaceCreateGateOnce: gateA });
+  const pOverlap = startPlugin({
+    paseo: fakeOverlap.paseo,
+    aiSandboxParentDir: overlapParent,
+    aiSandboxProvisionTimeoutMs: 60,
+    aiGenerateTimeoutMs: 5_000,
+  });
+  try {
+    const subA = pOverlap.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-overlap-a",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(subA.done)).code, "TIMEOUT");
+
+    // Start retry B BEFORE releasing timed-out attempt A!
+    const subB = pOverlap.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-overlap-b",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await subB.done;
+    assert.equal(subB.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeOverlap.workspaceCreates.length, 1);
+    const winnerId = fakeOverlap.workspaceCreates[0]!.id;
+
+    // Now release attempt A: it creates a second workspace which must be archived immediately, keeping winnerId canonical.
+    releaseA();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(fakeOverlap.workspaceCreates.length, 2);
+    const lateDuplicateId = fakeOverlap.workspaceCreates[1]!.id;
+    assert.notEqual(lateDuplicateId, winnerId);
+    assert.equal(
+      fakeOverlap.workspaceCreates[0]!.options.idempotencyKey,
+      fakeOverlap.workspaceCreates[1]!.options.idempotencyKey,
+      "retries for the same sandbox epoch must share a stable idempotencyKey",
+    );
+    assert.ok(fakeOverlap.archivedWorkspaceIds.includes(lateDuplicateId), "late duplicate workspace must be archived");
+
+    // Subsequent generation must still use winnerId (not the archived duplicate).
+    const subC = pOverlap.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-overlap-c",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await subC.done;
+    assert.equal(fakeOverlap.calls.at(-1)?.viaWorkspaceId, winnerId);
+  } finally {
+    pOverlap.stop();
+  }
+
+  // 3. Existing owned sandbox workspace on a later page of workspaces.list() is discovered without creating a duplicate.
+  const pagedParent = tempSandboxParent(t);
+  const pagedSandboxDir = join(pagedParent, "sandbox");
+  mkdirSync(pagedSandboxDir, { recursive: true, mode: 0o700 });
+  const canonicalPagedSandboxDir = realpathSync(pagedSandboxDir);
+  const fakePaged = createFakePaseo({ workspaceListPageSize: 2 });
+  fakePaged.workspaces.push(
+    { id: "other-ws-1", workspaceDirectory: "/tmp/other-1", background: false, metadata: {}, archivingAt: null },
+    { id: "other-ws-2", workspaceDirectory: "/tmp/other-2", background: false, metadata: {}, archivingAt: null },
+    { id: "other-ws-3", workspaceDirectory: "/tmp/other-3", background: true, metadata: {}, archivingAt: null },
+    {
+      id: "preexisting-sandbox-page-2",
+      workspaceDirectory: canonicalPagedSandboxDir,
+      background: true,
+      metadata: { "gitflux.aiSandbox": true },
+      archivingAt: null,
+    },
+  );
+  const pPaged = startPlugin({ paseo: fakePaged.paseo, aiSandboxParentDir: pagedParent });
+  try {
+    const sub = pPaged.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-paged-ws",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub.done;
+    assert.equal(fakePaged.workspaceCreates.length, 0, "must discover existing sandbox on page 2 without creating a duplicate");
+    assert.equal(fakePaged.calls[0]?.viaWorkspaceId, "preexisting-sandbox-page-2");
+  } finally {
+    pPaged.stop();
+  }
+
+  // 4. Host extraArgs that GitFlux cannot override (e.g. plugin-dir / mcp-config) are rejected with ineligibleCode.
+  const fakeHostOverride = createFakePaseo({
+    providerOverrides: {
+      claude: {
+        options: {
+          extraArgs: { "mcp-config": "/tmp/host-mcp.json" },
+        },
+      },
+      openrouter: {
+        extends: "claude",
+      },
+    },
+  });
+  const pHostOverride = startPlugin({ paseo: fakeHostOverride.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const cat = await pHostOverride.call(aiCatalogRpc, { cwd: repo.cwd });
+    const claudeEntry = cat.providers.find((p) => p.id === "claude");
+    const openrouterEntry = cat.providers.find((p) => p.id === "openrouter");
+    const codexEntry = cat.providers.find((p) => p.id === "codex");
+    const opencodeEntry = cat.providers.find((p) => p.id === "opencode");
+    assert.equal(claudeEntry?.commitEligible, false);
+    assert.equal(claudeEntry?.ineligibleCode, "unsupported_host_override");
+    assert.equal(openrouterEntry?.commitEligible, false);
+    assert.equal(openrouterEntry?.ineligibleCode, "unsupported_host_override");
+    assert.equal(codexEntry?.ineligibleCode, "codex_no_tool_denial");
+    assert.equal(opencodeEntry?.ineligibleCode, "opencode_auto_title");
+
+    const sub = pHostOverride.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-host-override-blocked",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE");
+    assert.equal(fakeHostOverride.calls.length, 0);
+  } finally {
+    pHostOverride.stop();
   }
 });

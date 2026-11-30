@@ -22,6 +22,7 @@ import {
   type AiGenerateEvent,
   type AiModelEntry,
   type AiProviderEntry,
+  type AiProviderIneligibleCode,
 } from "../shared/rpc/ai.ts";
 import { aiCommitSettingsSchema, type AiCommitSettings } from "../shared/settings.ts";
 import { buildClaudeCommitProviderOptions } from "./aiClaudeOptions.ts";
@@ -73,7 +74,8 @@ export function register(server: Registrar, deps: ServerDeps): void {
       scope: input.scope,
       amend: input.amend,
       includeUntrackedContent,
-      includePatches: true,
+      includePatches: !input.scopeOnly,
+      scopeOnly: input.scopeOnly,
     });
     return {
       resolvedScope: collected.resolvedScope,
@@ -156,6 +158,44 @@ interface ProviderConfigSpec {
   label?: string;
   enabled?: boolean;
   extends?: string;
+  options?: Record<string, unknown>;
+}
+
+const OVERRIDDEN_CLAUDE_EXTRA_ARGS = new Set([
+  "tools",
+  "strict-mcp-config",
+  "no-session-persistence",
+  "name",
+  "settings",
+]);
+
+/** Collects host-configured Claude `options.extraArgs` keys that GitFlux's launch options do not overwrite. */
+function findUnsupportedClaudeHostExtraArgs(providerId: string, configMap: ProviderConfigMap): string[] {
+  const unsupported = new Set<string>();
+  const visited = new Set<string>();
+  let current: string | null = providerId.trim();
+  for (let depth = 0; depth < 5 && current; depth++) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const specs = [configMap.providerOverrides[current], configMap.providers[current]];
+    let nextParent: string | null = null;
+    for (const spec of specs) {
+      if (!spec || typeof spec !== "object") continue;
+      if (typeof spec.extends === "string" && spec.extends.trim() !== "" && !nextParent) {
+        nextParent = spec.extends.trim();
+      }
+      const extraArgs = spec.options && typeof spec.options === "object" ? (spec.options as { extraArgs?: unknown }).extraArgs : undefined;
+      if (extraArgs && typeof extraArgs === "object" && !Array.isArray(extraArgs)) {
+        for (const key of Object.keys(extraArgs as Record<string, unknown>)) {
+          if (!OVERRIDDEN_CLAUDE_EXTRA_ARGS.has(key)) {
+            unsupported.add(key);
+          }
+        }
+      }
+    }
+    current = nextParent;
+  }
+  return [...unsupported].sort();
 }
 
 interface ProviderConfigMap {
@@ -203,13 +243,23 @@ function resolveAdapterFromMap(providerId: string, configMap: ProviderConfigMap)
 function evaluateAdapterEligibility(
   providerId: string,
   adapter: string,
-): { commitEligible: boolean; ineligibleReason: string | null } {
+  configMap?: ProviderConfigMap,
+): { commitEligible: boolean; ineligibleCode: AiProviderIneligibleCode | null; ineligibleReason: string | null } {
   if (adapter === "claude") {
-    return { commitEligible: true, ineligibleReason: null };
+    const blockedExtraArgs = configMap ? findUnsupportedClaudeHostExtraArgs(providerId, configMap) : [];
+    if (blockedExtraArgs.length > 0) {
+      return {
+        commitEligible: false,
+        ineligibleCode: "unsupported_host_override",
+        ineligibleReason: `Provider '${providerId}' configures host extraArgs (${blockedExtraArgs.join(", ")}) that GitFlux cannot safely override for isolated commit generation.`,
+      };
+    }
+    return { commitEligible: true, ineligibleCode: null, ineligibleReason: null };
   }
   if (adapter === "opencode") {
     return {
       commitEligible: false,
+      ineligibleCode: "opencode_auto_title",
       ineligibleReason:
         "OpenCode on Paseo 0.18.1 runs native session auto-titling that can send diffs to a secondary model (small_model); select Claude or a custom provider extending Claude.",
     };
@@ -217,12 +267,14 @@ function evaluateAdapterEligibility(
   if (adapter === "codex") {
     return {
       commitEligible: false,
+      ineligibleCode: "codex_no_tool_denial",
       ineligibleReason:
         "Codex on Paseo 0.18.1 does not expose schema-enforced tool-denial controls; select Claude or a custom provider extending Claude.",
     };
   }
   return {
     commitEligible: false,
+    ineligibleCode: "unsupported_provider",
     ineligibleReason: `Provider '${providerId}' (adapter '${adapter}') does not expose verified tool-denial and hook-isolation controls on Paseo 0.18.1; select Claude or a custom provider extending Claude.`,
   };
 }
@@ -231,7 +283,7 @@ function normalizeProvider(entry: RawProviderEntry, configMap: ProviderConfigMap
   const models = (entry.models ?? [])
     .filter((model) => model.isSelectable !== false && typeof model.id === "string" && model.id.trim() !== "")
     .map(normalizeModel);
-  const eligibility = evaluateAdapterEligibility(entry.provider, resolveAdapterFromMap(entry.provider, configMap));
+  const eligibility = evaluateAdapterEligibility(entry.provider, resolveAdapterFromMap(entry.provider, configMap), configMap);
   return {
     id: entry.provider,
     label: entry.label?.trim() || entry.provider,
@@ -240,6 +292,7 @@ function normalizeProvider(entry: RawProviderEntry, configMap: ProviderConfigMap
     enabled: entry.enabled !== false,
     error: entry.error ? redact(entry.error) : null,
     commitEligible: eligibility.commitEligible,
+    ineligibleCode: eligibility.ineligibleCode,
     ineligibleReason: eligibility.ineligibleReason,
     models,
   };
@@ -284,7 +337,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
       const avail = await providers.listAvailable();
       for (const item of avail?.providers ?? []) {
         if (typeof item?.provider !== "string" || !item.provider.trim() || byId.has(item.provider)) continue;
-        const eligibility = evaluateAdapterEligibility(item.provider, resolveAdapterFromMap(item.provider, configMap));
+        const eligibility = evaluateAdapterEligibility(item.provider, resolveAdapterFromMap(item.provider, configMap), configMap);
         byId.set(item.provider, {
           id: item.provider,
           label: item.provider,
@@ -293,6 +346,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
           enabled: item.available,
           error: item.error ? redact(item.error) : null,
           commitEligible: eligibility.commitEligible,
+          ineligibleCode: eligibility.ineligibleCode,
           ineligibleReason: eligibility.ineligibleReason,
           models: [],
         });
@@ -305,7 +359,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
   // Also surface custom providers declared in daemon config if snapshot hasn't hydrated them yet.
   for (const [id, spec] of Object.entries(configMap.providers)) {
     if (!id.trim() || byId.has(id)) continue;
-    const eligibility = evaluateAdapterEligibility(id, resolveAdapterFromMap(id, configMap));
+    const eligibility = evaluateAdapterEligibility(id, resolveAdapterFromMap(id, configMap), configMap);
     byId.set(id, {
       id,
       label: spec?.label?.trim() || id,
@@ -314,6 +368,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
       enabled: spec?.enabled !== false,
       error: null,
       commitEligible: eligibility.commitEligible,
+      ineligibleCode: eligibility.ineligibleCode,
       ineligibleReason: eligibility.ineligibleReason,
       models: [],
     });
@@ -538,7 +593,7 @@ async function buildRestrictedAgentConfig(
     listProviderModes(paseo, resolved.providerId, cwd),
   ]);
   const adapter = resolveAdapterFromMap(resolved.providerId, configMap);
-  const eligibility = evaluateAdapterEligibility(resolved.providerId, adapter);
+  const eligibility = evaluateAdapterEligibility(resolved.providerId, adapter, configMap);
   if (!eligibility.commitEligible) {
     throw new GitError(
       "AI_UNAVAILABLE",
@@ -559,17 +614,96 @@ async function buildRestrictedAgentConfig(
   return {
     ...base,
     ...(planMode ? { modeId: planMode.id } : defaultMode ? { modeId: defaultMode.id } : {}),
-    options: buildClaudeCommitProviderOptions(),
+    options: buildClaudeCommitProviderOptions(resolved.modelId),
   };
 }
 
 // --- owned isolated sandbox workspace (prevents workspaceAutoName prompt leaks & workspace accumulation) ---
 
 const SANDBOX_WORKSPACE_METADATA_KEY = "gitflux.aiSandbox";
-const sandboxWorkspaces = new WeakMap<
-  object,
-  { id?: string; dir?: string; pending?: Promise<string>; pendingDir?: string; epoch: number }
->();
+const SANDBOX_LIST_PAGE_LIMIT = 200;
+const SANDBOX_LIST_MAX_PAGES = 25;
+
+interface SandboxWorkspaceState {
+  id?: string;
+  dir?: string;
+  pending?: Promise<string>;
+  pendingDir?: string;
+  epoch: number;
+}
+
+const sandboxWorkspaces = new WeakMap<object, SandboxWorkspaceState>();
+
+function sandboxIdempotencyKey(sandboxDir: string, epoch: number): string {
+  const dirHash = createHash("sha256").update(sandboxDir).digest("hex").slice(0, 16);
+  return `gitflux-ai-sandbox:${dirHash}:${epoch}`;
+}
+
+function archiveWorkspaceBestEffort(paseo: PaseoApi, workspaceId: string): void {
+  try {
+    if (typeof paseo.workspaces.archive === "function") {
+      void Promise.resolve(paseo.workspaces.archive(workspaceId)).catch(() => {});
+      return;
+    }
+    const handle = paseo.workspaces.ref?.(workspaceId);
+    if (handle && typeof handle.archive === "function") {
+      void Promise.resolve(handle.archive()).catch(() => {});
+    }
+  } catch {
+    // best-effort cleanup of superseded duplicate sandbox workspace
+  }
+}
+
+/**
+ * Reconciles a resolved sandbox workspace ID against the current host state:
+ * - Adopts the first winner for `(sandboxDir, provisionEpoch)`.
+ * - If another overlapping provisioning attempt already won (or the epoch advanced), archives the duplicate best-effort
+ *   and returns the canonical workspace ID so at most one persistent sandbox workspace remains.
+ */
+function reconcileSandboxWorkspace(
+  paseo: PaseoApi,
+  state: SandboxWorkspaceState,
+  candidateId: string,
+  sandboxDir: string,
+  provisionEpoch: number,
+): string {
+  if (state.epoch !== provisionEpoch) {
+    if (state.id !== candidateId) archiveWorkspaceBestEffort(paseo, candidateId);
+    return state.id ?? candidateId;
+  }
+  if (state.id && state.dir === sandboxDir) {
+    if (state.id !== candidateId) archiveWorkspaceBestEffort(paseo, candidateId);
+    return state.id;
+  }
+  state.id = candidateId;
+  state.dir = sandboxDir;
+  return candidateId;
+}
+
+/** Paginates `workspaces.list` (beyond Paseo's 200-entry default page) to find an existing owned sandbox workspace. */
+async function findExistingSandboxWorkspace(paseo: PaseoApi, sandboxDir: string): Promise<string | null> {
+  if (typeof paseo.workspaces.list !== "function") return null;
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  for (let pageIndex = 0; pageIndex < SANDBOX_LIST_MAX_PAGES; pageIndex++) {
+    const listed = await paseo.workspaces.list({
+      includeBackground: true,
+      page: { limit: SANDBOX_LIST_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+    });
+    const existing = listed?.entries?.find(
+      (ws) =>
+        ws.metadata?.[SANDBOX_WORKSPACE_METADATA_KEY] === true &&
+        !ws.archivingAt &&
+        ws.workspaceDirectory === sandboxDir,
+    );
+    if (existing?.id) return existing.id;
+    const nextCursor = listed?.pageInfo?.hasMore ? (listed.pageInfo.nextCursor ?? undefined) : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return null;
+}
 
 function defaultSandboxParentDir(): string {
   return process.env.PASEO_HOME ? join(process.env.PASEO_HOME, "gitflux-ai") : join(homedir(), ".paseo", "gitflux-ai");
@@ -657,50 +791,34 @@ async function ensureSandboxWorkspace(
 
   const provisionEpoch = state.epoch;
   const work = (async () => {
-    if (typeof paseo.workspaces.list === "function") {
-      try {
-        const listed = await paseo.workspaces.list({ includeBackground: true });
-        const existing = listed?.entries?.find(
-          (ws) =>
-            ws.metadata?.[SANDBOX_WORKSPACE_METADATA_KEY] === true &&
-            !ws.archivingAt &&
-            ws.workspaceDirectory === sandboxDir,
-        );
-        if (existing?.id) {
-          if (state.epoch === provisionEpoch) {
-            state.id = existing.id;
-            state.dir = sandboxDir;
-          }
-          return existing.id;
+    try {
+      const existingId = await findExistingSandboxWorkspace(paseo, sandboxDir);
+      if (existingId) {
+        if (state.epoch === provisionEpoch && !state.id) {
+          state.id = existingId;
+          state.dir = sandboxDir;
         }
-      } catch {
-        // fall through to creating the owned sandbox workspace
+        return state.id && state.dir === sandboxDir ? state.id : existingId;
       }
+    } catch {
+      // fall through to creating the owned sandbox workspace
     }
     const createWs = paseo.workspaces.create({
       source: { kind: "directory", path: sandboxDir },
       background: true,
       title: "GitFlux AI Sandbox",
+      idempotencyKey: sandboxIdempotencyKey(sandboxDir, provisionEpoch),
       metadata: { [SANDBOX_WORKSPACE_METADATA_KEY]: true },
     });
-    // Reconcile a late-settling workspace creation so future generations adopt it instead of duplicating.
-    createWs
-      .then((late) => {
-        if (late?.id && !state.id && state.epoch === provisionEpoch) {
-          state.id = late.id;
-          state.dir = sandboxDir;
-        }
-      })
-      .catch(() => {});
-    const created = await createWs;
-    if (!created?.id) {
-      throw new GitError("AI_UNAVAILABLE", "Paseo did not return an ID for the isolated GitFlux AI sandbox workspace");
-    }
-    if (state.epoch === provisionEpoch) {
-      state.id = created.id;
-      state.dir = sandboxDir;
-    }
-    return created.id;
+    // Reconcile even if the outer provisioning race times out: adopts the first winner or archives any late duplicate.
+    const settled = createWs.then((created) => {
+      if (!created?.id) {
+        throw new GitError("AI_UNAVAILABLE", "Paseo did not return an ID for the isolated GitFlux AI sandbox workspace");
+      }
+      return reconcileSandboxWorkspace(paseo, state, created.id, sandboxDir, provisionEpoch);
+    });
+    settled.catch(() => {});
+    return settled;
   })();
   work.catch(() => {});
 

@@ -185,7 +185,7 @@ async function prepareDiffSides(
   from: Side | null,
   to: Side | null,
 ): Promise<{ key: string | null; readFrom: ReadSide | null; readTo: ReadSide | null }> {
-  const suffix = `${options.highlight ? "1" : "0"}:${options.whitespace}:${file.path}:${file.from ?? ""}:${file.status}`;
+  const suffix = `${options.highlight ? "1" : "0"}\0${options.whitespace}\0${file.path}\0${file.from ?? ""}\0${file.status}`;
   if ((source.kind === "commit" || source.kind === "stash") && HASH_RE.test(source.hash)) {
     return { key: `${tools.cwd}\0${source.kind}:${source.hash}\0${suffix}`, readFrom: from, readTo: to };
   }

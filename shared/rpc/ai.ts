@@ -27,6 +27,14 @@ export const aiModelEntrySchema = z.object({
 });
 export type AiModelEntry = z.infer<typeof aiModelEntrySchema>;
 
+export const aiProviderIneligibleCodeSchema = z.enum([
+  "opencode_auto_title",
+  "codex_no_tool_denial",
+  "unsupported_host_override",
+  "unsupported_provider",
+]);
+export type AiProviderIneligibleCode = z.infer<typeof aiProviderIneligibleCodeSchema>;
+
 export const aiProviderEntrySchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -36,6 +44,8 @@ export const aiProviderEntrySchema = z.object({
   error: z.string().nullable(),
   /** Whether this provider's Paseo adapter passes GitFlux's verified tool-denial and hook-isolation checks. */
   commitEligible: z.boolean().default(true),
+  /** Stable machine-readable code for localized UI messaging when `commitEligible` is false. */
+  ineligibleCode: aiProviderIneligibleCodeSchema.nullable().default(null),
   /** Human-readable explanation when `commitEligible` is false. */
   ineligibleReason: z.string().nullable().default(null),
   models: z.array(aiModelEntrySchema),
@@ -77,6 +87,8 @@ export const aiCommitContextRpc = defineRpc({
     scope: aiCommitScopeSchema.default("auto"),
     amend: z.boolean().default(false),
     includeUntrackedContent: z.boolean().default(true),
+    /** When true, performs a lightweight index/scope count probe only (skips content hashing and diff patches). */
+    scopeOnly: z.boolean().default(false),
   }),
   output: z.object({
     resolvedScope: aiResolvedScopeSchema,

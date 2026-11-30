@@ -6,7 +6,10 @@
 // redacts secrets with `redact()`, and computes a content-sensitive SHA-1 fingerprint so stale suggestions are detected.
 
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import type { Stats } from "node:fs";
 import { lstat, open, readlink } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { basename } from "node:path";
 import {
   AI_COLLECT_TIMEOUT_MS,
@@ -228,29 +231,81 @@ async function streamFilePatch(
   return { text: result.text, truncated: clipped || result.clipped };
 }
 
+const OPEN_NOFOLLOW_FLAGS =
+  fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+
+type VerifiedOpenResult =
+  | { kind: "file"; fd: FileHandle; stat: Stats; abs: string }
+  | { kind: "symlink"; abs: string }
+  | { kind: "outside" }
+  | { kind: "missing" }
+  | { kind: "other" };
+
+/**
+ * Opens a regular file inside `cwd` without following symlinks (`O_NOFOLLOW` where supported), then verifies
+ * descriptor identity (`dev`/`ino`, regular file) and post-open canonical containment so a concurrent symlink swap
+ * can never cause bytes from outside the repository to be read.
+ */
+async function openVerifiedRegularFile(cwd: string, repoPath: string): Promise<VerifiedOpenResult> {
+  let abs: string;
+  try {
+    abs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
+  } catch {
+    return { kind: "outside" };
+  }
+  let before: Stats;
+  try {
+    before = await lstat(abs);
+  } catch {
+    return { kind: "missing" };
+  }
+  if (before.isSymbolicLink()) return { kind: "symlink", abs };
+  if (!before.isFile()) return { kind: "other" };
+
+  let fd: FileHandle | undefined;
+  try {
+    fd = await open(abs, OPEN_NOFOLLOW_FLAGS);
+    const after = await fd.stat();
+    if (!after.isFile() || after.isSymbolicLink()) {
+      await fd.close().catch(() => {});
+      return { kind: "other" };
+    }
+    if ((before.ino !== 0 || after.ino !== 0) && (before.dev !== after.dev || before.ino !== after.ino)) {
+      await fd.close().catch(() => {});
+      return { kind: "other" };
+    }
+    const postAbs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
+    const postLstat = await lstat(postAbs);
+    if (
+      postAbs !== abs ||
+      !postLstat.isFile() ||
+      postLstat.isSymbolicLink() ||
+      ((postLstat.ino !== 0 || after.ino !== 0) && (postLstat.dev !== after.dev || postLstat.ino !== after.ino))
+    ) {
+      await fd.close().catch(() => {});
+      return { kind: "other" };
+    }
+    return { kind: "file", fd, stat: after, abs };
+  } catch (error) {
+    await fd?.close().catch(() => {});
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") return { kind: "symlink", abs };
+    if (code === "ENOENT") return { kind: "missing" };
+    return { kind: "other" };
+  }
+}
+
 /** Safely reads an untracked regular file inside `cwd`, skipping symlinks and binary files. */
 async function readUntrackedPreview(
   cwd: string,
   repoPath: string,
 ): Promise<{ binary: boolean; content: string; statKey: string; lines: number } | null> {
-  let abs: string;
-  try {
-    abs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
-  } catch {
-    return null;
-  }
-  let info;
-  try {
-    info = await lstat(abs);
-  } catch {
-    return null;
-  }
-  if (!info.isFile() || info.isSymbolicLink()) return null;
+  const opened = await openVerifiedRegularFile(cwd, repoPath);
+  if (opened.kind !== "file") return null;
+  const { fd, stat: info } = opened;
   const statKey = `${info.size}:${Math.trunc(info.mtimeMs)}`;
   const maxRead = Math.max(BINARY_SNIFF_BYTES, AI_FILE_MAX_CHARS * 2);
-  let fd;
   try {
-    fd = await open(abs, "r");
     const buffer = Buffer.alloc(Math.min(Math.max(info.size, 1), maxRead));
     const { bytesRead } = await fd.read(buffer, 0, buffer.length, 0);
     const slice = buffer.subarray(0, bytesRead);
@@ -264,7 +319,7 @@ async function readUntrackedPreview(
   } catch {
     return null;
   } finally {
-    await fd?.close().catch(() => {});
+    await fd.close().catch(() => {});
   }
 }
 
@@ -299,6 +354,8 @@ export interface CollectOptions {
   timeoutMs?: number;
   /** When false, collects metadata + file-level fingerprint without bounded diff patches. Defaults to true. */
   includePatches?: boolean;
+  /** Lightweight index/scope count probe only: skips file content hashing, untracked previews, and diff patches. */
+  scopeOnly?: boolean;
 }
 
 const SAFE_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"] as const;
@@ -390,6 +447,37 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     includeUntracked = true;
   }
 
+  if (options.scopeOnly) {
+    const nameStatusOut = await runRead([...diffBaseArgs, "--name-status", "-z"]);
+    const trackedEntries = parseNameStatusZ(nameStatusOut.stdout);
+    let totalFiles = trackedEntries.length;
+    if (includeUntracked) {
+      const trackedPaths = new Set(trackedEntries.map((entry) => entry.path));
+      for (const file of untrackedFiles) {
+        if (!trackedPaths.has(file.path)) totalFiles++;
+      }
+    }
+    return {
+      branch: status.branch,
+      head: status.head,
+      resolvedScope,
+      fingerprint: "",
+      hasChanges: totalFiles > 0,
+      totalFiles,
+      stagedCount: resolvedScope === "staged" ? trackedEntries.length : status.staged.length > 0 ? status.staged.length : stagedCount,
+      unstagedCount,
+      untrackedCount,
+      filesIncluded: 0,
+      filesSummarized: 0,
+      sensitiveSkipped: 0,
+      truncated: statusCut,
+      previousCommitMessage,
+      recentCommits: [],
+      files: [],
+      diffEvidence: "",
+    };
+  }
+
   const [nameStatusOut, numstatOut, rawHashOut, recentOut] = await Promise.all([
     runRead([...diffBaseArgs, "--name-status", "-z"]),
     runRead([...diffBaseArgs, "--numstat", "-z"]),
@@ -441,26 +529,16 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   const FINGERPRINT_TAIL_BYTES = 4_096;
   const contentFingerprint = async (repoPath: string): Promise<string> => {
     remainingMs();
-    let abs: string;
-    try {
-      abs = await resolveInside(tools.cwd, repoPath, { real: true, followLast: false });
-    } catch {
-      return "outside";
-    }
-    let info;
-    try {
-      info = await lstat(abs);
-    } catch {
-      return "missing";
-    }
-    if (info.isSymbolicLink()) {
-      const target = await readlink(abs).catch(() => "");
+    const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
+    if (opened.kind === "outside") return "outside";
+    if (opened.kind === "missing") return "missing";
+    if (opened.kind === "symlink") {
+      const target = await readlink(opened.abs).catch(() => "");
       return `L:${target}`;
     }
-    if (!info.isFile()) return "other";
-    let fd;
+    if (opened.kind !== "file") return "other";
+    const { fd, stat: info } = opened;
     try {
-      fd = await open(abs, "r");
       const hash = createHash("sha1");
       hash.update(`${info.size}:`);
       const headLen = Math.min(info.size, FINGERPRINT_SAMPLE_BYTES);
@@ -479,7 +557,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     } catch {
       return "unreadable";
     } finally {
-      await fd?.close().catch(() => {});
+      await fd.close().catch(() => {});
     }
   };
 
