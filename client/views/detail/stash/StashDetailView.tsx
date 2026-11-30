@@ -10,6 +10,7 @@ import type { FileChange, StashEntry } from "../../../../shared/schemas.ts";
 import { DropStashDialog } from "../../../dialogs/refs/DropStashDialog.tsx";
 import type { DropStashDialogProps } from "../../../dialogs/refs/DropStashDialog.tsx";
 import { useT } from "../../../i18n/messages.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { NO_DETAIL, useDetail } from "../../../state/selection.ts";
@@ -49,11 +50,25 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
   const dialogs = useDialogs();
   const formatTime = useFormatTime();
   const [, setDetail] = useDetail();
+  const { diffPlacement, openFileDiff } = useOpenViewer();
   const [chosen, setChosen] = useState<string | null>(null);
   const [split, setSplit] = useState<number | null>(null);
   const show = useGitQuery(stashShowRpc, { cwd, hash: stash.hash }, { staleTime: 60_000 });
   const files = show.data?.files ?? [];
-  const selected: FileChange | undefined = files.find((file) => file.path === chosen) ?? files[0];
+  const workspaceMode = diffPlacement === "workspace";
+  const selected: FileChange | undefined = files.find((file) => file.path === chosen) ?? (workspaceMode ? undefined : files[0]);
+  const openStashFile = (file: FileChange) => {
+    setChosen(file.path);
+    if (workspaceMode) {
+      const source = { kind: "stash", hash: stash.hash } as const;
+      openFileDiff(
+        cwd,
+        source,
+        file,
+        files.map((entry) => ({ kind: "file", cwd, source, file: entry })),
+      );
+    }
+  };
 
   const apply = useGitMutation(stashApplyRpc, { cwd, label: "stashing" });
   const pop = useGitMutation(stashPopRpc, { cwd, label: "stashing" });
@@ -119,10 +134,39 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
     </View>
   );
 
+  const fileList = (
+    <View style={FILL}>
+      <View
+        style={{
+          flexDirection: "row",
+          paddingHorizontal: th.space.md,
+          height: th.row,
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: th.space.sm,
+          backgroundColor: workspaceMode ? th.c.surface1 : undefined,
+          borderBottomWidth: workspaceMode ? 1 : 0,
+          borderColor: th.c.border,
+        }}
+      >
+        <T size={th.small} tone="muted" lines={1}>
+          {show.data?.truncated ? t("stash.detail.truncated", { count: files.length }) : t("stash.detail.files", { count: files.length })}
+        </T>
+        {workspaceMode && (
+          <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 1 }}>
+            {t("detail.commitPane.openInWorkspaceHint")}
+          </T>
+        )}
+      </View>
+      <FileTree treeId={`stash-${stash.hash}`} files={files} selectedPath={selected?.path ?? null} onOpen={openStashFile} testID="ag-stash-files" />
+    </View>
+  );
+
   let body;
   if (show.error && !show.data) body = <ErrorNotice error={show.error} onRetry={() => void show.refetch()} testID="ag-stash-detail-files-error" />;
   else if (!show.data) body = <Spinner />;
   else if (files.length === 0) body = <EmptyState title={t("stash.detail.noFiles")} testID="ag-stash-detail-empty" />;
+  else if (workspaceMode) body = fileList;
   else
     body = (
       <SplitPane
@@ -135,16 +179,7 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
         label={t("stash.detail.resize")}
         hint={t("shell.resetSize")}
         testID="ag-stash-detail-split"
-        first={
-          <View style={FILL}>
-            <View style={{ flexDirection: "row", paddingHorizontal: th.space.md, height: th.row, alignItems: "center" }}>
-              <T size={th.small} tone="muted" lines={1}>
-                {show.data.truncated ? t("stash.detail.truncated", { count: files.length }) : t("stash.detail.files", { count: files.length })}
-              </T>
-            </View>
-            <FileTree treeId={`stash-${stash.hash}`} files={files} selectedPath={selected?.path ?? null} onOpen={(file) => setChosen(file.path)} testID="ag-stash-files" />
-          </View>
-        }
+        first={fileList}
         second={
           <View style={FILL}>
             {selected ? (

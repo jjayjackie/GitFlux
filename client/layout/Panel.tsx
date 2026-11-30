@@ -17,8 +17,10 @@ import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
+import { clearWorkspaceViewer, openWorkspaceViewer } from "../state/diffTabStore.ts";
 import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
 import { keys } from "../state/keys.ts";
+import { usePrefs } from "../state/prefs.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
 import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
 import { deliver } from "../state/selectionStore.ts";
@@ -100,6 +102,8 @@ function Workspace({ workspaceId }: { workspaceId: string }) {
 function Repositories({ directory }: { directory: string }) {
   const { t } = useT();
   const host = useHost();
+  const { hostId, workspaceId } = useScope();
+  const { prefs } = usePrefs();
   const { view, setView } = useView();
   const [chosen, choose] = useSelectedRepository();
   const [detail, setDetail] = useDetail();
@@ -112,6 +116,23 @@ function Repositories({ directory }: { directory: string }) {
   const list = data ? (view.includeParent && data.parent ? [...data.repositories, data.parent] : data.repositories) : [];
   const wanted = chosen ?? view.repository;
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
+  const selectedRoot = selected?.root ?? null;
+
+  // When switching from inline "panel" mode to "workspace" mode while a file/conflict/blame is open in `detail`,
+  // promote it to the main-window Diff tab and clear the inline pane.
+  useEffect(() => {
+    if (prefs.diffPlacement !== "workspace" || !selectedRoot) return;
+    if (detail.kind === "file") {
+      openWorkspaceViewer(hostId, workspaceId, { kind: "file", cwd: selectedRoot, source: detail.source, file: detail.file });
+      setDetail(NO_DETAIL);
+    } else if (detail.kind === "conflict") {
+      openWorkspaceViewer(hostId, workspaceId, { kind: "conflict", cwd: selectedRoot, path: detail.path });
+      setDetail(NO_DETAIL);
+    } else if (detail.kind === "blame") {
+      openWorkspaceViewer(hostId, workspaceId, detail.rev === undefined ? { kind: "blame", cwd: selectedRoot, path: detail.path } : { kind: "blame", cwd: selectedRoot, path: detail.path, rev: detail.rev });
+      setDetail(NO_DETAIL);
+    }
+  }, [prefs.diffPlacement, detail, selectedRoot, hostId, workspaceId, setDetail]);
 
   useCommand(["refresh"], () => {
     const discoveryKey = keys.repositories(host.id, directory, { includeParent: true });
@@ -170,6 +191,7 @@ function Repositories({ directory }: { directory: string }) {
 
   const cwd = selected.root;
   const select = (root: string) => {
+    if (root !== cwd) clearWorkspaceViewer(hostId, workspaceId);
     choose(root);
     setView({ repository: root });
   };
@@ -191,6 +213,7 @@ function Repositories({ directory }: { directory: string }) {
       detail={<DetailView key={cwd} cwd={cwd} />}
       detailOpen={detail.kind !== "none"}
       onCloseDetail={() => setDetail(NO_DETAIL)}
+      diffPlacement={prefs.diffPlacement}
       />
       </RefMenuProvider>
     </>

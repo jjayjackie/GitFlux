@@ -87,7 +87,7 @@ export function GraphView({ cwd }: GraphViewProps) {
   });
   return (
     <View testID="ag-graph" style={{ flex: 1, minHeight: 0 }}>
-      {pane.collapsible && <Heading title={t("shell.graph")} collapsed={pane.collapsed} onToggle={pane.toggle} testID="ag-pane-graph" />}
+      {pane.titled && <Heading title={t("shell.graph")} collapsed={pane.collapsed} onToggle={pane.toggle} collapsible={pane.collapsible} testID="ag-pane-graph" />}
       {!pane.collapsed && <Graph cwd={cwd} searchRef={search} focusToken={focusToken} />}
     </View>
   );

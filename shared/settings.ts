@@ -81,7 +81,11 @@ export function isProtectedBranch(name: string, patterns: readonly string[]): bo
 
 // --- view -------------------------------------------------------------------------------
 
+export const diffPlacementSchema = z.enum(["workspace", "panel"]);
+export type DiffPlacement = z.infer<typeof diffPlacementSchema>;
+
 export const viewPreferencesSchema = z.object({
+  diffPlacement: diffPlacementSchema.default("workspace"),
   diffMode: z.enum(["split", "unified"]).default("split"),
   diffWrap: z.boolean().default(true), // wrap long lines
   diffHideUnchanged: z.boolean().default(true), // fold unchanged regions, as VS Code's hideUnchangedRegions

@@ -23,6 +23,8 @@ export interface HeadingProps {
   title: string;
   collapsed: boolean;
   onToggle: () => void;
+  /** Whether the heading toggles collapse (false draws a static section title bar without a fold chevron). */
+  collapsible?: boolean;
   /** How many things it holds. */
   count?: number;
   /** A group of rows inside a section: a step in, in plain text, a tree item. */
@@ -34,7 +36,7 @@ export interface HeadingProps {
   testID?: string;
 }
 
-export function Heading({ title, collapsed, onToggle, count, group, onChevron, children, testID }: HeadingProps) {
+export function Heading({ title, collapsed, onToggle, collapsible = true, count, group, onChevron, children, testID }: HeadingProps) {
   const th = useTheme();
   const style = group
     ? ({ flexDirection: "row", alignItems: "center", gap: 4, height: th.row, paddingLeft: 12, paddingRight: 8 } as const)
@@ -87,16 +89,18 @@ export function Heading({ title, collapsed, onToggle, count, group, onChevron, c
     );
   return (
     <View style={style} testID={testID}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={title}
-        aria-expanded={!collapsed}
-        onPress={onToggle}
-        style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
-        testID={testID ? `${testID}-toggle` : undefined}
-      />
-      <View aria-hidden style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4, pointerEvents: "none" }}>
-        <Chevron collapsed={collapsed} label={title} />
+      {collapsible && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={title}
+          aria-expanded={!collapsed}
+          onPress={onToggle}
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+          testID={testID ? `${testID}-toggle` : undefined}
+        />
+      )}
+      <View aria-hidden={collapsible ? true : undefined} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4, pointerEvents: collapsible ? "none" : "auto" }}>
+        {collapsible && <Chevron collapsed={collapsed} label={title} />}
         <T size={th.small} weight="600" tone="muted" lines={1} style={{ flex: 1, minWidth: 0, textTransform: "uppercase", letterSpacing: 0.4 }}>
           {title}
         </T>

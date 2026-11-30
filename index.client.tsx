@@ -8,17 +8,30 @@ import { GITFLUX_ICON } from "./client/icon.ts";
 import { Panel } from "./client/layout/Panel.tsx";
 import { SettingsScreen } from "./client/settings/SettingsScreen.tsx";
 import { clearBusy } from "./client/state/busyStore.ts";
+import { bindWorkspacePanels, clearAllWorkspaceViewers, DIFF_PANEL_ID, MAIN_PANEL_ID } from "./client/state/diffTabStore.ts";
 import { clearAll } from "./client/state/selectionStore.ts";
 import { WorkspaceGitBadge } from "./client/views/badge/WorkspaceGitBadge.tsx";
+import { DiffTabPanel } from "./client/views/diffTab/DiffTabPanel.tsx";
 
 export default function contribute(client: PluginClientContext) {
+  const unbindPanels = bindWorkspacePanels({
+    openDiffTab: (workspaceId) => client.openPanel(DIFF_PANEL_ID, { workspaceId, location: "workspace" }),
+    openMainPanel: (workspaceId) => client.openPanel(MAIN_PANEL_ID, { workspaceId, location: "workspace" }),
+  });
   const removers = [
     client.addWorkspacePanel({
-      id: "gitflux",
+      id: MAIN_PANEL_ID,
       title: messages.message("panel.title"),
       icon: GITFLUX_ICON,
       locations: ["workspace", "explorer"],
       Component: Panel,
+    }),
+    client.addWorkspacePanel({
+      id: DIFF_PANEL_ID,
+      title: messages.message("diff.tabTitle"),
+      icon: "FileDiff",
+      locations: ["workspace"],
+      Component: DiffTabPanel,
     }),
     client.addWorkspaceRowBadgeItem({
       id: "gitflux-status",
@@ -36,8 +49,10 @@ export default function contribute(client: PluginClientContext) {
   const removeCommands = registerCommands(client);
   return () => {
     removeCommands();
+    unbindPanels();
     for (const remove of removers) void remove();
     clearAll();
+    clearAllWorkspaceViewers();
     clearBusy();
   };
 }

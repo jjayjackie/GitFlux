@@ -9,6 +9,7 @@ import { LOG_PAGE, LOG_PAGE_MAX } from "../../../../shared/limits.ts";
 import { historyFileRpc } from "../../../../shared/rpc/history.ts";
 import type { FileCommit } from "../../../../shared/rpc/history.ts";
 import { useT } from "../../../i18n/messages.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
@@ -29,6 +30,7 @@ import { FileDiffView } from "../diff/FileDiffView.tsx";
 export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   const th = useTheme();
   const { t } = useT();
+  const { diffPlacement, openFileDiff } = useOpenViewer();
   const [limit, setLimit] = useState(LOG_PAGE);
   const [selected, setSelected] = useState<string | null>(null);
   const [size, setSize] = useSplitSize("detail.historyList");
@@ -36,6 +38,24 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   const commits = history.data?.commits ?? [];
   const more = history.data?.more ?? false;
   const shown = commits.find((commit) => commit.hash === selected) ?? null;
+  const workspaceMode = diffPlacement === "workspace";
+
+  const openHistoryCommit = (commit: FileCommit) => {
+    setSelected(commit.hash);
+    if (workspaceMode) {
+      openFileDiff(
+        cwd,
+        { kind: "commit", hash: commit.hash },
+        { path: commit.path, status: commit.status },
+        commits.map((entry) => ({
+          kind: "file",
+          cwd,
+          source: { kind: "commit", hash: entry.hash },
+          file: { path: entry.path, status: entry.status },
+        })),
+      );
+    }
+  };
 
   const list = (
     <View style={{ flex: 1, minHeight: 0 }}>
@@ -48,7 +68,7 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
         data={commits}
         keyOf={(commit) => commit.hash}
         selectedKey={selected}
-        renderRow={(commit, info) => <HistoryRow path={path} commit={commit} selected={info.selected} onPress={() => setSelected(commit.hash)} />}
+        renderRow={(commit, info) => <HistoryRow cwd={cwd} path={path} commit={commit} selected={info.selected} onPress={() => openHistoryCommit(commit)} />}
         loading={history.isPending}
         error={history.error ?? undefined}
         onRetry={() => void history.refetch()}
@@ -70,34 +90,39 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   );
   return (
     <View testID="ag-file-history" style={{ flex: 1, minHeight: 0 }}>
-      <SplitPane
-        direction="vertical"
-        first={list}
-        second={
-          shown ? (
-            <FileDiffView key={shown.hash} embedded cwd={cwd} source={{ kind: "commit", hash: shown.hash }} file={{ path: shown.path, status: shown.status }} />
-          ) : (
-            <EmptyState compact title={t("history.file.selectCommit")} />
-          )
-        }
-        size={size}
-        onSize={setSize}
-        defaultRatio={0.4}
-        min={th.row * 4}
-        minOther={th.row * 4}
-        label={t("history.file.resize")}
-        hint={t("shell.resetSize")}
-        testID="ag-file-history-split"
-      />
+      {workspaceMode ? (
+        list
+      ) : (
+        <SplitPane
+          direction="vertical"
+          first={list}
+          second={
+            shown ? (
+              <FileDiffView key={shown.hash} embedded cwd={cwd} source={{ kind: "commit", hash: shown.hash }} file={{ path: shown.path, status: shown.status }} />
+            ) : (
+              <EmptyState compact title={t("history.file.selectCommit")} />
+            )
+          }
+          size={size}
+          onSize={setSize}
+          defaultRatio={0.4}
+          min={th.row * 4}
+          minOther={th.row * 4}
+          label={t("history.file.resize")}
+          hint={t("shell.resetSize")}
+          testID="ag-file-history-split"
+        />
+      )}
     </View>
   );
 }
 
-function HistoryRow({ path, commit, selected, onPress }: { path: string; commit: FileCommit; selected: boolean; onPress: () => void }) {
+function HistoryRow({ cwd, path, commit, selected, onPress }: { cwd: string; path: string; commit: FileCommit; selected: boolean; onPress: () => void }) {
   const th = useTheme();
   const { t } = useT();
   const formatTime = useFormatTime();
   const [, setDetail] = useDetail();
+  const { openBlame } = useOpenViewer();
   const copy = useCopy();
   const [hovered, setHovered] = useState(false);
   const items = (): MenuItem[] => [
@@ -107,7 +132,7 @@ function HistoryRow({ path, commit, selected, onPress }: { path: string; commit:
       label: t("detail.commitPane.blameAt"),
       disabled: commit.status === "D",
       reason: commit.status === "D" ? t("detail.commitPane.deleted") : null,
-      onPress: () => setDetail({ kind: "blame", path: commit.path, rev: commit.hash }),
+      onPress: () => openBlame(cwd, commit.path, commit.hash),
     },
     { id: "copy-hash", label: t("graph.menu.copyHash"), icon: codicon.copy, onPress: () => copy(commit.hash, t("graph.copiedHash")) },
   ];

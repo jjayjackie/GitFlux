@@ -10,6 +10,7 @@ import { COMMIT_FILES_MAX } from "../../../../shared/limits.ts";
 import { historyShowRpc } from "../../../../shared/rpc/history.ts";
 import type { CommitDetail, FileChange, Person } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
@@ -64,6 +65,7 @@ export function tidyMenu(items: readonly MenuItem[]): MenuItem[] {
 export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const th = useTheme();
   const { t } = useT();
+  const { diffPlacement, openFileDiff } = useOpenViewer();
   const detail = useGitQuery(historyShowRpc, { cwd, hash }, { staleTime: 30_000 });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [infoSize, setInfoSize] = useSplitSize("detail.commitInfo");
@@ -74,10 +76,42 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   if (!detail.data) return <Spinner label={t("common.loading")} />;
   const data = detail.data;
   const files = data.files;
-  const selected = files.find((file) => file.path === selectedPath) ?? files[0] ?? null;
+  const workspaceMode = diffPlacement === "workspace";
+  const selected = files.find((file) => file.path === selectedPath) ?? (workspaceMode ? null : (files[0] ?? null));
+  const openCommitFile = (file: FileChange) => {
+    setSelectedPath(file.path);
+    if (workspaceMode) {
+      const source = { kind: "commit", hash: data.hash } as const;
+      openFileDiff(
+        cwd,
+        source,
+        file,
+        files.map((entry) => ({ kind: "file", cwd, source, file: entry })),
+      );
+    }
+  };
 
   const list = (
     <View style={{ flex: 1, minHeight: 0 }}>
+      {workspaceMode && files.length > 0 && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: th.space.sm,
+            minHeight: th.row,
+            paddingHorizontal: th.space.md,
+            backgroundColor: th.c.surface1,
+            borderBottomWidth: 1,
+            borderColor: th.c.border,
+          }}
+        >
+          <T size={th.small} tone="muted" lines={1} style={{ flex: 1, minWidth: 0 }}>
+            {t("detail.commitPane.openInWorkspaceHint")}
+          </T>
+        </View>
+      )}
       {data.filesTruncated && (
         <T size={th.small} tone="warning" style={{ paddingHorizontal: th.space.md, paddingVertical: th.space.xs }}>
           {t("detail.commitPane.filesTruncated", { count: COMMIT_FILES_MAX })}
@@ -87,7 +121,7 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
         treeId={`commit-${hash}`}
         files={files}
         selectedPath={selected?.path ?? null}
-        onOpen={(file: FileChange) => setSelectedPath(file.path)}
+        onOpen={openCommitFile}
         fileMenu={fileMenu}
         empty={<EmptyState compact title={t("detail.commitPane.noFiles")} />}
         testID="ag-commit-files"
@@ -109,23 +143,27 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
           </ScrollView>
         }
         second={
-          <SplitPane
-            direction="vertical"
-            first={list}
-            second={diff}
-            size={filesSize}
-            onSize={setFilesSize}
-            defaultRatio={0.32}
-            min={th.row * 3}
-            minOther={th.row * 4}
-            label={t("detail.commitPane.resizeFiles")}
-            hint={t("shell.resetSize")}
-            testID="ag-commit-split-files"
-          />
+          workspaceMode ? (
+            list
+          ) : (
+            <SplitPane
+              direction="vertical"
+              first={list}
+              second={diff}
+              size={filesSize}
+              onSize={setFilesSize}
+              defaultRatio={0.32}
+              min={th.row * 3}
+              minOther={th.row * 4}
+              label={t("detail.commitPane.resizeFiles")}
+              hint={t("shell.resetSize")}
+              testID="ag-commit-split-files"
+            />
+          )
         }
         size={infoSize}
         onSize={setInfoSize}
-        defaultRatio={0.28}
+        defaultRatio={workspaceMode ? 0.38 : 0.28}
         min={th.row * 3}
         minOther={th.row * 6}
         label={t("detail.commitPane.resizeInfo")}

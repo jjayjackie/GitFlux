@@ -12,6 +12,7 @@ import { historyBlameRpc } from "../../../../shared/rpc/history.ts";
 import type { BlameCommit } from "../../../../shared/rpc/history.ts";
 import { useT } from "../../../i18n/messages.ts";
 import { useLayoutMode } from "../../../layout/pane.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { usePrefs } from "../../../state/prefs.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
@@ -92,6 +93,7 @@ export function BlameView({ cwd, path, rev }: { cwd: string; path: string; rev?:
               height={rowHeight}
               gutter={narrow ? 120 : 240}
               digits={digits}
+              cwd={cwd}
               path={path}
             />
           )}
@@ -115,19 +117,21 @@ interface BlameRowProps {
   height: number;
   gutter: number;
   digits: number;
+  cwd: string;
   path: string;
 }
 
-function BlameRow({ row, commit, level, height, gutter, digits, path }: BlameRowProps) {
+function BlameRow({ row, commit, level, height, gutter, digits, cwd, path }: BlameRowProps) {
   const th = useTheme();
   const { t } = useT();
   const { prefs } = usePrefs();
   const formatTime = useFormatTime();
   const [, setDetail] = useDetail();
+  const { openBlame } = useOpenViewer();
   const copy = useCopy();
   const hash = row.line.hash;
   const uncommitted = isZeroHash(hash);
-  const before = () => setDetail({ kind: "blame", path: commit?.path ?? path, rev: `${hash}^` });
+  const before = () => openBlame(cwd, commit?.path ?? path, `${hash}^`);
   const items = (): MenuItem[] =>
     uncommitted
       ? []

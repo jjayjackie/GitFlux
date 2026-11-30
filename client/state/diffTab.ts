@@ -1,0 +1,96 @@
+// React hooks over ./diffTabStore.ts and `prefs.diffPlacement`: routes file diffs, conflicts and blame either to
+// Paseo's main workspace Diff tab (`"workspace"`, the default) or to GitFlux's inline detail column (`"panel"`).
+
+import { useCallback, useSyncExternalStore } from "react";
+import type { DiffSource, FileChange } from "../../shared/schemas.ts";
+import type { DiffPlacement } from "../../shared/settings.ts";
+import { getWorkspaceViewer, openWorkspaceViewer, subscribeWorkspaceViewer } from "./diffTabStore.ts";
+import type { ViewerState, ViewerTarget } from "./diffTabStore.ts";
+import { usePrefs } from "./prefs.ts";
+import { useDetail, useScope } from "./selection.ts";
+
+/** Subscribes to the main-window Diff tab's active target for this host and workspace. */
+export function useWorkspaceViewer(): ViewerState {
+  const { hostId, workspaceId } = useScope();
+  const read = useCallback(() => getWorkspaceViewer(hostId, workspaceId), [hostId, workspaceId]);
+  return useSyncExternalStore(subscribeWorkspaceViewer, read, read);
+}
+
+export interface ViewerOpener {
+  diffPlacement: DiffPlacement;
+  openFileDiff(cwd: string, source: DiffSource, file: FileChange, siblings?: readonly ViewerTarget[]): void;
+  openConflict(cwd: string, path: string, siblings?: readonly ViewerTarget[]): void;
+  openBlame(cwd: string, path: string, rev?: string): void;
+  /** The currently highlighted file path for a working/staged section, matching whichever placement is active. */
+  selectedFileIn(cwd: string, sourceKind: "staged" | "changes"): string | null;
+  /** The currently highlighted conflict path, matching whichever placement is active. */
+  selectedConflictIn(cwd: string): string | null;
+}
+
+export function useOpenViewer(): ViewerOpener {
+  const { hostId, workspaceId } = useScope();
+  const { prefs } = usePrefs();
+  const [detail, setDetail] = useDetail();
+  const viewer = useWorkspaceViewer();
+  const diffPlacement = prefs.diffPlacement;
+
+  const openFileDiff = useCallback(
+    (cwd: string, source: DiffSource, file: FileChange, siblings?: readonly ViewerTarget[]) => {
+      if (diffPlacement === "workspace") {
+        openWorkspaceViewer(hostId, workspaceId, { kind: "file", cwd, source, file }, siblings);
+      } else {
+        setDetail({ kind: "file", source, file });
+      }
+    },
+    [diffPlacement, hostId, workspaceId, setDetail],
+  );
+
+  const openConflict = useCallback(
+    (cwd: string, path: string, siblings?: readonly ViewerTarget[]) => {
+      if (diffPlacement === "workspace") {
+        openWorkspaceViewer(hostId, workspaceId, { kind: "conflict", cwd, path }, siblings);
+      } else {
+        setDetail({ kind: "conflict", path });
+      }
+    },
+    [diffPlacement, hostId, workspaceId, setDetail],
+  );
+
+  const openBlame = useCallback(
+    (cwd: string, path: string, rev?: string) => {
+      if (diffPlacement === "workspace") {
+        openWorkspaceViewer(hostId, workspaceId, rev === undefined ? { kind: "blame", cwd, path } : { kind: "blame", cwd, path, rev });
+      } else {
+        setDetail(rev === undefined ? { kind: "blame", path } : { kind: "blame", path, rev });
+      }
+    },
+    [diffPlacement, hostId, workspaceId, setDetail],
+  );
+
+  const selectedFileIn = useCallback(
+    (cwd: string, sourceKind: "staged" | "changes"): string | null => {
+      if (diffPlacement === "workspace") {
+        const target = viewer.target;
+        if (target?.kind === "file" && target.cwd === cwd && target.source.kind === sourceKind) return target.file.path;
+        return null;
+      }
+      if (detail.kind === "file" && detail.source.kind === sourceKind) return detail.file.path;
+      return null;
+    },
+    [diffPlacement, viewer.target, detail],
+  );
+
+  const selectedConflictIn = useCallback(
+    (cwd: string): string | null => {
+      if (diffPlacement === "workspace") {
+        const target = viewer.target;
+        if (target?.kind === "conflict" && target.cwd === cwd) return target.path;
+        return null;
+      }
+      return detail.kind === "conflict" ? detail.path : null;
+    },
+    [diffPlacement, viewer.target, detail],
+  );
+
+  return { diffPlacement, openFileDiff, openConflict, openBlame, selectedFileIn, selectedConflictIn };
+}

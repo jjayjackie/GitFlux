@@ -6,6 +6,7 @@
 import { useCallback } from "react";
 import type { FileChange } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useDetail } from "../../../state/selection.ts";
 import * as codicon from "../../../ui/codicons.ts";
 import type { MenuItem } from "../../../ui/floating/context.ts";
@@ -16,6 +17,7 @@ import { useCopy } from "../../graph/commitActions.ts";
 export function useFileMenu(cwd: string, rev?: string): (file: FileChange) => MenuItem[] {
   const { t } = useT();
   const [, setDetail] = useDetail();
+  const { openBlame } = useOpenViewer();
   const openFile = useOpenFile();
   const copy = useCopy();
   return useCallback(
@@ -27,13 +29,13 @@ export function useFileMenu(cwd: string, rev?: string): (file: FileChange) => Me
           label: rev === undefined ? t("detail.commitPane.blame") : t("detail.commitPane.blameAt"),
           disabled: file.status === "D",
           reason: file.status === "D" ? t("detail.commitPane.deleted") : null,
-          onPress: () => setDetail(rev === undefined ? { kind: "blame", path: file.path } : { kind: "blame", path: file.path, rev }),
+          onPress: () => openBlame(cwd, file.path, rev),
         },
       ];
       if (openFile) items.push({ id: "open", label: t("detail.commitPane.openFile"), icon: codicon.goToFile, onPress: () => openFile(`${cwd}/${file.path}`) });
       items.push({ id: "copy-path", label: t("detail.commitPane.copyPath"), icon: codicon.copy, onPress: () => copy(file.path, t("detail.commitPane.pathCopied")) });
       return items;
     },
-    [t, setDetail, openFile, copy, cwd, rev],
+    [t, setDetail, openBlame, openFile, copy, cwd, rev],
   );
 }

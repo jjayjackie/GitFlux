@@ -111,6 +111,7 @@ const settingsScreens = new Map<string, PluginSettingsScreenContribution<PluginT
 const commands = new Map<string, PluginCommandCenterItemContribution<PluginText>>();
 const workspaceRowBadges = new Map<string, PluginWorkspaceRowBadgeItemContribution<PluginText>>();
 const view = createStore<PreviewView>(preview.screen === "settings" ? { kind: "settings", id: preview.settingsId } : { kind: "panel", id: preview.panelId ?? "gitflux", location: preview.location });
+const companionWorkspacePanel = createStore<string | null>(null);
 
 function note(method: string, args: unknown[]) {
   record.calls.push({ method, args });
@@ -178,7 +179,14 @@ const implemented = {
     note("openPanel", [id, options]);
     if (!panels.has(id)) throw new Error(`openPanel: no panel ${id} is registered`);
     if (options?.workspaceId !== WORKSPACE_ID) throw new Error(`openPanel: unknown workspace ${options?.workspaceId}`);
-    view.set({ kind: "panel", id, location: options.location ?? "workspace" });
+    const targetLocation = options.location ?? "workspace";
+    const current = view.get();
+    if (current.kind === "panel" && current.location === "explorer" && targetLocation === "workspace") {
+      companionWorkspacePanel.set(id === current.id ? null : id);
+      return;
+    }
+    companionWorkspacePanel.set(null);
+    view.set({ kind: "panel", id, location: targetLocation });
   },
   playAudio() {
     throw new Error("playAudio is not available in the preview");
@@ -307,9 +315,25 @@ function Message({ children }: { children: string }) {
   );
 }
 
+function CompanionPanelView({ id }: { id: string }) {
+  const contribution = panels.get(id);
+  const tab = useTab(`${id}:workspace`);
+  if (!contribution || !workspace) return null;
+  const Panel = contribution.Component as ComponentType<PluginWorkspacePanelProps>;
+  const props: PluginWorkspacePanelProps = { theme, host, layout, workspaceId: WORKSPACE_ID, params: {}, revision: 0, tab, context: "workspace" };
+  return (
+    <View testID="preview-workspace-panel" style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: colors.surface0 }}>
+      <Boundary name={`Panel ${id}`}>
+        <Panel key={`${host.id}:${id}`} {...props} />
+      </Boundary>
+    </View>
+  );
+}
+
 function PanelView({ id, location: panelLocation }: { id: string; location: "workspace" | "explorer" }) {
   const contribution = panels.get(id);
   const tab = useTab(`${id}:${panelLocation}`);
+  const companionId = useSyncExternalStore(companionWorkspacePanel.subscribe, companionWorkspacePanel.get, companionWorkspacePanel.get);
   if (!contribution) return <Message>{`No workspace panel "${id}" is registered. Registered: ${[...panels.keys()].join(", ") || "none"}`}</Message>;
   if (!workspace) return <Message>{"Add ?cwd=/absolute/path/to/a/workspace to the address."}</Message>;
   if (contribution.locations && !contribution.locations.includes(panelLocation)) return <Message>{`Panel "${id}" does not offer the ${panelLocation} location.`}</Message>;
@@ -323,7 +347,7 @@ function PanelView({ id, location: panelLocation }: { id: string; location: "wor
           <Panel key={host.id} {...props} />
         </Boundary>
       </View>
-      {width ? <View testID="preview-empty-area" style={{ flex: 1, backgroundColor: colors.surface1 }} /> : null}
+      {panelLocation === "explorer" && companionId ? <CompanionPanelView key={companionId} id={companionId} /> : width ? <View testID="preview-empty-area" style={{ flex: 1, backgroundColor: colors.surface1 }} /> : null}
     </View>
   );
 }
@@ -398,7 +422,7 @@ function App() {
   let body: ReactNode;
   if (current.kind === "error") body = <Message>{current.message}</Message>;
   else if (current.kind === "settings") body = <SettingsView id={current.id} />;
-  else body = <PanelView id={current.id} location={current.location} />;
+  else body = <PanelView key={`${current.id}:${current.location}`} id={current.id} location={current.location} />;
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
       {preview.chrome ? <Chrome /> : null}

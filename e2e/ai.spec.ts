@@ -36,8 +36,6 @@ test("ai: generates from staged changes, switches scope to all, and guards manua
   const problems = watchProblems(page);
   await openAi(page, "e2e-ai-scopes");
 
-  await page.getByTestId("ag-changes-staged-file-src/app.js").click();
-  await expect(page.getByTestId("ag-diff-body")).toBeVisible();
   await page.getByTestId("ag-ai-generate").click();
   await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
   await expect(page.getByTestId("ag-ai-suggestion-model")).toContainText("claude-3.5-haiku");
@@ -564,10 +562,12 @@ test("contributions and icon geometry: workspace badge, unified branch codicons,
 
   const registered = await page.evaluate(() => {
     const win = window as unknown as {
-      __preview?: { registered?: { workspaceRowBadges?: string[]; commands?: string[] } };
+      __preview?: { registered?: { panels?: string[]; workspaceRowBadges?: string[]; commands?: string[] } };
     };
     return win.__preview?.registered ?? null;
   });
+  expect(registered?.panels).toContain("gitflux");
+  expect(registered?.panels).toContain("gitflux-diff");
   expect(registered?.workspaceRowBadges).toContain("gitflux-status");
   expect(registered?.commands).toContain("generate-commit-message");
 

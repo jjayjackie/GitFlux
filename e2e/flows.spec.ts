@@ -37,16 +37,27 @@ async function rowAction(row: Locator, action: Locator) {
 test("changes: staged, unstaged and untracked files are listed, and a file opens its diff", async ({ page }) => {
   const problems = watchProblems(page);
   await open(page);
+  await expect(page.getByTestId("ag-split-workspace")).toBeVisible();
+  await expect(page.getByTestId("ag-detail")).toHaveCount(0);
   await expect(page.getByTestId("ag-changes-staged-file-src/app.js")).toBeVisible();
   await expect(page.getByTestId("ag-changes-staged-file-src/flags.js")).toBeVisible();
   await expect(page.getByTestId("ag-changes-unstaged-file-README.md")).toBeVisible();
   await expect(page.getByTestId("ag-changes-unstaged-file-notes.txt")).toBeVisible();
 
   await page.getByTestId("ag-changes-unstaged-file-README.md").click();
-  await expect(page.getByTestId("ag-detail")).toBeVisible();
+  await expect(page.getByTestId("ag-diff-panel")).toBeVisible();
+  await expect(page.getByTestId("ag-diff-tab-title")).toContainText("README.md");
   await expect(page.getByTestId("ag-diff")).toBeVisible();
   await expect(page.getByTestId("ag-diff-body")).toBeVisible();
   await page.screenshot({ path: join(SCREENSHOTS, "flow-diff.png") });
+
+  const pos = page.getByTestId("ag-diff-tab-file-position");
+  await expect(pos).toBeVisible();
+  const initialPos = await pos.innerText();
+  await page.getByTestId("ag-diff-tab-next-file").click();
+  await expect(pos).not.toHaveText(initialPos);
+  await page.getByTestId("ag-diff-tab-back").click();
+  await expect(page.getByTestId("ag-shell")).toBeVisible();
   expect(problems).toEqual([]);
 });
 
@@ -78,9 +89,13 @@ test("graph: commits are listed, and a commit opens its details", async ({ page 
   await expect(page.getByTestId("ag-commit-detail")).toBeVisible();
   await expect(page.getByTestId("ag-commit-subject")).not.toBeEmpty();
   await expect(page.getByTestId("ag-commit-files")).toBeVisible();
-  await expect(page.getByTestId("ag-diff-body")).toBeVisible();
+  await expect(page.getByTestId("ag-diff-body")).toHaveCount(0);
   await page.mouse.move(0, 0);
   await page.screenshot({ path: join(SCREENSHOTS, "flow-commit.png") });
+
+  await page.locator('[data-testid^="ag-commit-files-file-"]').first().click();
+  await expect(page.getByTestId("ag-diff-panel")).toBeVisible();
+  await expect(page.getByTestId("ag-diff-body")).toBeVisible();
   expect(problems).toEqual([]);
 });
 
@@ -155,11 +170,63 @@ test("a merge stopped on a conflict: the banner, the conflicted file and the con
   const file = page.getByTestId("ag-changes-conflicts-file-greeting.txt");
   await expect(file).toBeVisible();
   await file.click();
+  await expect(page.getByTestId("ag-diff-panel")).toBeVisible();
   await expect(page.getByTestId("ag-conflict")).toBeVisible();
   await expect(page.getByTestId("ag-conflict-ours-label")).toBeVisible();
   await expect(page.getByTestId("ag-conflict-theirs-label")).toBeVisible();
   await page.mouse.move(0, 0);
   await page.screenshot({ path: join(SCREENSHOTS, "flow-conflict.png") });
+  expect(problems).toEqual([]);
+});
+
+test("explorer sidebar opens diffs and commit files in the main workspace window, and toggles back to inline panel mode", async ({ page }) => {
+  const problems = watchProblems(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(
+    `/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "380", host: "e2e-explorer-diff-mode" }).toString()}`,
+  );
+  const sidebar = page.getByTestId("preview-panel");
+  const mainWindow = page.getByTestId("preview-workspace-panel");
+  await expect(sidebar).toBeVisible();
+  await expect(page.getByTestId("preview-empty-area")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-changes-unstaged-file-README.md")).toBeVisible();
+
+  // Clicking a changed file in the Explorer sidebar opens its diff in Paseo's main workspace window, leaving the sidebar on the file list.
+  await sidebar.getByTestId("ag-changes-unstaged-file-README.md").click();
+  await expect(sidebar.getByTestId("ag-detail-overlay")).toHaveCount(0);
+  await expect(mainWindow).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-diff-panel")).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-diff-tab-title")).toContainText("README.md");
+  await expect(mainWindow.getByTestId("ag-diff-body")).toBeVisible();
+
+  // Clicking a commit in the Explorer sidebar shows only commit metadata and files (no embedded diff); selecting a file updates the main window.
+  await sidebar.getByTestId("ag-narrow-tabs-graph").click();
+  const commits = sidebar.locator(
+    '[data-testid^="ag-graph-row-"]:not([data-testid$="-more"]):not([data-testid*="-refs"]):not([data-testid="ag-graph-row-incoming"]):not([data-testid="ag-graph-row-outgoing"])',
+  );
+  await expect(commits.first()).toBeVisible();
+  await commits.first().click();
+  await expect(sidebar.getByTestId("ag-commit-detail")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-commit-files")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-diff-body")).toHaveCount(0);
+
+  await sidebar.locator('[data-testid^="ag-commit-files-file-"]').first().click();
+  await expect(sidebar.getByTestId("ag-commit-files")).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-diff-body")).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-diff-tab-title")).not.toContainText("README.md");
+
+  // Toggle back to classic inline panel mode from the toolbar menu; clicking a file now opens the inline detail overlay inside the sidebar.
+  await sidebar.getByTestId("ag-detail-back").click();
+  await sidebar.getByTestId("ag-toolbar-more").click();
+  const saved = page.waitForResponse((res) => res.url().includes("/rpc/e2e-explorer-diff-mode/settings.view.write"));
+  await page.getByTestId("ag-toolbar-diff-placement").click();
+  await saved;
+  await expect(page.getByTestId("ag-menu")).toHaveCount(0);
+
+  await sidebar.getByTestId("ag-narrow-tabs-changes").click();
+  await sidebar.getByTestId("ag-changes-unstaged-file-README.md").click();
+  await expect(sidebar.getByTestId("ag-detail-overlay")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-diff-body")).toBeVisible();
   expect(problems).toEqual([]);
 });
 

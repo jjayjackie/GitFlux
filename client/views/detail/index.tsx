@@ -14,6 +14,7 @@ import { useLayoutMode } from "../../layout/pane.ts";
 import { NO_DETAIL, useDetail } from "../../state/selection.ts";
 import type { DetailTarget } from "../../state/selection.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
+import { FileIcon } from "../../ui/FileIcon.tsx";
 import { IconButton } from "../../ui/IconButton.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
@@ -116,18 +117,18 @@ function Title({ detail }: { detail: Exclude<DetailTarget, { kind: "none" }> }) 
     case "file": {
       const { name, folder } = splitPath(detail.file.path);
       const where = detail.file.from !== undefined ? `${detail.file.from} → ${detail.file.path}` : folder;
-      return <Heading main={name} rest={where} tag={compared(detail.source, detail.file)} />;
+      return <Heading filePath={detail.file.path} main={name} rest={where} tag={compared(detail.source, detail.file)} />;
     }
     case "conflict": {
       const { name, folder } = splitPath(detail.path);
-      return <Heading main={name} rest={folder} tag={t("detail.header.conflict")} />;
+      return <Heading filePath={detail.path} main={name} rest={folder} tag={t("detail.header.conflict")} />;
     }
     case "commit":
       return <Heading main={t("detail.header.commit")} tag={shortRev(detail.hash)} />;
     case "fileHistory":
-      return <Heading main={t("detail.header.fileHistory")} rest={detail.path} />;
+      return <Heading filePath={detail.path} main={t("detail.header.fileHistory")} rest={detail.path} />;
     case "blame":
-      return <Heading main={t("detail.header.blame")} rest={detail.path} tag={detail.rev !== undefined ? shortRev(detail.rev) : undefined} />;
+      return <Heading filePath={detail.path} main={t("detail.header.blame")} rest={detail.path} tag={detail.rev !== undefined ? shortRev(detail.rev) : undefined} />;
     case "compare":
       return <Heading main={t("detail.header.compare")} tag={t("detail.source.compare", { from: shortRev(detail.from), to: shortRev(detail.to) })} />;
     case "stash":
@@ -135,11 +136,12 @@ function Title({ detail }: { detail: Exclude<DetailTarget, { kind: "none" }> }) 
   }
 }
 
-/** A title in one line: the main words, what they are about dimmed after them, and a tag (what is compared). */
-function Heading({ main, rest, tag }: { main: string; rest?: string; tag?: string }) {
+/** A title in one line: an optional file icon, the main words, what they are about dimmed after them, and a tag (what is compared). */
+function Heading({ filePath, main, rest, tag }: { filePath?: string; main: string; rest?: string; tag?: string }) {
   const th = useTheme();
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm, minWidth: 0 }}>
+      {filePath !== undefined && <FileIcon path={filePath} size={th.small + 4} />}
       <T weight="600" lines={1} selectable style={{ flexShrink: 1 }}>
         {main}
       </T>

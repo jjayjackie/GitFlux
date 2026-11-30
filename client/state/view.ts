@@ -30,8 +30,9 @@ export const viewStateSchema = z.object({
       nav: size.catch(null), // the navigation column's width (wide), or the drawer's (medium)
       detail: size.catch(null), // the detail column's width
       changes: size.catch(null), // the Changes pane's height in the centre column
+      changesWidth: size.catch(null), // the Changes column's width when Changes and Graph sit side by side
     })
-    .catch({ nav: null, detail: null, changes: null }),
+    .catch({ nav: null, detail: null, changes: null, changesWidth: null }),
   /** Folded sections and panes: "pane.changes", "pane.graph", "nav.branches", … */
   collapsed: ids.catch([]),
   /** Expanded tree nodes, each key prefixed with its tree's id ("changes.tree:src/app"). */
@@ -63,7 +64,7 @@ export const viewStateSchema = z.object({
 export type ViewState = z.infer<typeof viewStateSchema>;
 
 export const DEFAULT_VIEW: ViewState = {
-  sizes: { nav: null, detail: null, changes: null },
+  sizes: { nav: null, detail: null, changes: null, changesWidth: null },
   collapsed: [],
   expanded: [],
   narrowTab: "changes",

@@ -12,6 +12,7 @@ import { useCollapsed } from "../state/view.ts";
 import type { LayoutMode } from "./layoutMode.ts";
 
 export const LayoutModeContext = createContext<LayoutMode>("wide");
+export const SideBySidePanesContext = createContext<boolean>(false);
 
 /** The panel's layout: views tighten themselves in "narrow". */
 export function useLayoutMode(): LayoutMode {
@@ -22,16 +23,20 @@ export function useLayoutMode(): LayoutMode {
 export type PaneId = "changes" | "graph";
 
 export interface Pane {
-  /** Folded: draw only the heading. Never folded in the narrow layout, where the pane fills the panel. */
+  /** Folded: draw only the heading. Never folded in narrow or side-by-side layouts. */
   collapsed: boolean;
-  /** Whether folding means anything here (false in the narrow layout: hide the chevron). */
+  /** Whether folding means anything here (false in narrow and side-by-side layouts: hide the chevron). */
   collapsible: boolean;
+  /** Whether the pane draws its top heading bar (true on wide/medium; false on narrow where segmented tabs name it). */
+  titled: boolean;
   toggle: () => void;
 }
 
 export function usePane(id: PaneId): Pane {
   const mode = useLayoutMode();
+  const sideBySide = useContext(SideBySidePanesContext);
   const [collapsed, toggle] = useCollapsed(`pane.${id}`);
-  const collapsible = mode !== "narrow";
-  return { collapsed: collapsible && collapsed, collapsible, toggle };
+  const titled = mode !== "narrow";
+  const collapsible = titled && !sideBySide;
+  return { collapsed: collapsible && collapsed, collapsible, titled, toggle };
 }

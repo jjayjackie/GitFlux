@@ -16,6 +16,7 @@ import { repoStatusRpc } from "../../../../shared/rpc/repo.ts";
 import type { DiffSource, FileChange, Status } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
 import type { Translate } from "../../../i18n/messages.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { usePrefs } from "../../../state/prefs.ts";
 import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { useCommand, useDetail } from "../../../state/selection.ts";
@@ -28,6 +29,7 @@ import {
   copyText,
   EmptyState,
   ErrorNotice,
+  FileIcon,
   IconButton,
   Loading,
   MoreButton,
@@ -152,7 +154,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
   const actions = useFileActions(cwd, source, file);
 
   const body = (() => {
-    if (gone || stale) return <NoLongerChanged source={source} file={file} status={status.data} embedded={embedded} />;
+    if (gone || stale) return <NoLongerChanged cwd={cwd} source={source} file={file} status={status.data} embedded={embedded} />;
     if (hunks) return <HunkView cwd={cwd} file={file} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
     if (query.error) return <ErrorNotice error={query.error} onRetry={() => void query.refetch()} testID="ag-diff-error" />;
     if (!data || !width) return <Loading />;
@@ -175,7 +177,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
           testID="ag-diff-too-large"
         />
       );
-    if (data.kind === "diff" && data.changes.length === 0 && working && sameText(data)) return <NoLongerChanged source={source} file={file} status={status.data} embedded={embedded} />;
+    if (data.kind === "diff" && data.changes.length === 0 && working && sameText(data)) return <NoLongerChanged cwd={cwd} source={source} file={file} status={status.data} embedded={embedded} />;
     return (
       <>
         {data.truncated && <Banner tone="warning" text={t("diff.truncated")} testID="ag-diff-truncated" />}
@@ -273,7 +275,8 @@ function PathLabel({ file }: { file: FileChange }) {
   const { name, folder } = splitPath(file.path);
   const where = file.from !== undefined ? `${file.from} → ${file.path}` : folder;
   return (
-    <View style={{ flexDirection: "row", alignItems: "baseline", gap: th.space.sm, flexShrink: 1, minWidth: 80 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm, flexShrink: 1, minWidth: 80 }}>
+      <FileIcon path={file.path} size={th.small + 4} />
       <T weight="600" lines={1} selectable style={{ flexShrink: 1 }}>
         {name}
       </T>
@@ -290,9 +293,9 @@ function PathLabel({ file }: { file: FileChange }) {
  * Shown when the file was opened from the working tree or the index and is no longer changed there: it was committed,
  * staged, unstaged or discarded. Neutral, not a failure; the other list is offered when the file is in it now.
  */
-function NoLongerChanged({ source, file, status, embedded }: { source: DiffSource; file: FileChange; status: Status | undefined; embedded: boolean }) {
+function NoLongerChanged({ cwd, source, file, status, embedded }: { cwd: string; source: DiffSource; file: FileChange; status: Status | undefined; embedded: boolean }) {
   const { t } = useT();
-  const [, setDetail] = useDetail();
+  const { openFileDiff } = useOpenViewer();
   const other: DiffSource | null = source.kind === "staged" ? { kind: "changes" } : source.kind === "changes" ? { kind: "staged" } : null;
   const there = other && status ? (other.kind === "staged" ? status.staged : status.changes).find((entry) => entry.path === file.path) : undefined;
   return (
@@ -304,7 +307,7 @@ function NoLongerChanged({ source, file, status, embedded }: { source: DiffSourc
         there && other && !embedded ? (
           <Button
             label={other.kind === "staged" ? t("diff.showStaged") : t("diff.showChanges")}
-            onPress={() => setDetail({ kind: "file", source: other, file: there })}
+            onPress={() => openFileDiff(cwd, other, there)}
             testID="ag-diff-show-other"
           />
         ) : undefined
@@ -325,6 +328,7 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
   const open = useOpenFile();
   const { prefs, setPref } = usePrefs();
   const [, setDetail] = useDetail();
+  const { openBlame } = useOpenViewer();
   const stage = useGitMutation(changesStageRpc, { cwd, label: "staging" });
   const unstage = useGitMutation(changesUnstageRpc, { cwd, label: "unstaging" });
   const discard = useGitMutation(changesDiscardRpc, { cwd, label: "discarding" });
@@ -363,7 +367,7 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
   const menu: MenuItem[] = [
     { id: "open", label: t("diff.openFile"), icon: codicon.goToFile, disabled: openFile === null, reason: open ? null : t("diff.openFileUnavailable"), onPress: openFile ?? undefined },
     { id: "history", label: t("diff.fileHistory"), icon: codicon.history, onPress: () => setDetail({ kind: "fileHistory", path: file.path }) },
-    { id: "blame", label: t("diff.blame"), icon: codicon.account, onPress: () => setDetail({ kind: "blame", path: file.path, rev: source.kind === "commit" ? source.hash : undefined }) },
+    { id: "blame", label: t("diff.blame"), icon: codicon.account, onPress: () => openBlame(cwd, file.path, source.kind === "commit" ? source.hash : undefined) },
     { id: "copy", label: t("diff.copyPath"), icon: codicon.copy, onPress: copyPath },
     separator("view"),
     { id: "syntax", label: t("diff.syntaxColours"), checked: prefs.syntaxHighlight, onPress: () => void setPref("syntaxHighlight", !prefs.syntaxHighlight) },

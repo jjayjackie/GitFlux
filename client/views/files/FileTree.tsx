@@ -22,11 +22,10 @@ import type { FileChange } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useExpanded } from "../../state/view.ts";
 import { Badge } from "../../ui/Badge.tsx";
-import * as codicon from "../../ui/codicons.ts";
+import { FileIcon, FolderIcon } from "../../ui/FileIcon.tsx";
 import { MoreButton, useContextMenu } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
 import { useHint } from "../../ui/floating/Tooltip.tsx";
-import { Glyph } from "../../ui/Glyph.tsx";
 import { Row } from "../../ui/Row.tsx";
 import { T, useToneColor } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
@@ -233,7 +232,7 @@ function FolderRow({ node, row, actions, onPress, testID }: { node: FolderNode; 
     <View {...reveal.boxProps}>
       <Row indent={row.indent} selected={row.selected} focused={row.focused} onPress={onPress} accessibilityLabel={label} testID={testID}>
         <TreeTwistie row={row} label={node.path} />
-        <Glyph icon={row.expanded ? codicon.folderOpened : codicon.folder} size={th.small + 5} />
+        <FolderIcon name={node.name} expanded={row.expanded} size={th.small + 5} />
         <T lines={1} style={{ flex: 1, minWidth: 0 }}>
           {shownName}
         </T>
@@ -287,7 +286,7 @@ function FileRow({
         testID={testID}
       >
         {mode === "tree" && <TreeTwistie row={row} label={file.path} />}
-        <Glyph icon={codicon.file} size={th.small + 5} />
+        <FileIcon path={file.path} size={th.small + 5} />
         <T lines={1} style={[{ flexShrink: 1, minWidth: 0 }, file.status === "D" ? { textDecorationLine: "line-through" } : null]}>
           {node.name}
         </T>

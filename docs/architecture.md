@@ -46,7 +46,7 @@ Upstream code is reused wherever it fits: keep its file headers and third-party 
 | Icon | `assets/icon.png`, a 512 × 512 PNG named by the manifest `icon` and packaged through `files` |
 | Contribution icon | `client/icon.ts`: the app icon's three nodes as inline SVG on Lucide's grid, for the panel, workspace row badge, settings screen and branch Command Center items |
 | `requirements.paseo` | `>=0.18.1` |
-| Panels & badges | `gitflux` workspace panel (locations `workspace` and `explorer`) and `gitflux-status` workspace row badge |
+| Panels & badges | `gitflux` workspace panel (locations `workspace` and `explorer`), `gitflux-diff` main-window diff workspace panel (location `workspace`), and `gitflux-status` workspace row badge |
 | Settings documents | `safety`, `view`, and `ai`, all scope `host` (per-tab layout lives in `useTabState`) |
 | Query-key prefix | `"gitflux"` |
 | Runtime dependencies (daemon half only) | `vscode-diff`, `strip-json-comments`, `prismjs` |
@@ -93,15 +93,16 @@ client/                  app half: React Native only, no DOM outside web.ts
   i18n/locales/en.json   every string, English (canonical keys)
   i18n/locales/zh-CN.json  every string, 简体中文
   i18n/messages.ts       defineTranslations
-  ui/                    the component kit (§9)
-  state/                 query keys, rpc hooks, per-host stores, view state
-  layout/                the responsive three-column shell
+  ui/                    the component kit (§9), plus extension/filename vector file & folder icons (fileIcons.ts, FileIcon.tsx)
+  state/                 query keys, rpc hooks, per-host stores, view state, main-window diff viewer store (diffTabStore.ts, diffTab.ts)
+  layout/                the responsive shell (balanced Changes | Graph default in workspace diff mode + classic 3-column mode)
   views/nav/             left column: repositories, branches, remotes, tags, stashes, worktrees, submodules
   views/changes/         centre top: commit composer, AI commit bar & settings dialog, staged / unstaged / conflicts
   views/graph/           centre bottom: commit graph, search and filters
-  views/toolbar/         centre top bar: repository, branch, fetch / pull / push / sync, auto-fetch
+  views/toolbar/         centre top bar: repository, branch, fetch / pull / push / sync, auto-fetch, diff placement toggle
   views/files/           the changed-files tree used by changes, commit, stash and comparison
-  views/detail/          right column: a router over diff, conflict, commit, comparison, stash, file history, blame
+  views/detail/          inspector column: commit, comparison, stash, file history, plus inline diff/conflict/blame in panel mode
+  views/diffTab/         dedicated main-window workspace tab (DiffTabPanel.tsx) for full-width diffs, conflicts and blame
   views/actions/         command-bus handlers always mounted, whatever the layout shows
   dialogs/refs/          branch, remote, tag, stash, worktree, submodule dialogs and their command handlers;
                          refMenus.ts: a ref's menu, shared by the navigation rows and the graph's badges

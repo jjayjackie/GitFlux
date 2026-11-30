@@ -15,6 +15,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import type { LayoutChangeEvent } from "react-native";
+import type { DiffPlacement } from "../../shared/settings.ts";
 import { useT } from "../i18n/messages.ts";
 import { useCommand } from "../state/selection.ts";
 import type { NarrowTab } from "../state/selection.ts";
@@ -26,7 +27,7 @@ import { Segmented } from "../ui/Segmented.tsx";
 import { SplitPane } from "../ui/SplitPane.tsx";
 import { useHostValue, useTheme } from "../ui/theme.ts";
 import { CENTRE_MIN, DETAIL, layoutMode, NAV, navWidth, PANE_MIN } from "./layoutMode.ts";
-import { LayoutModeContext } from "./pane.ts";
+import { LayoutModeContext, SideBySidePanesContext } from "./pane.ts";
 
 export interface ShellProps {
   nav: ReactNode;
@@ -38,13 +39,15 @@ export interface ShellProps {
   detailOpen: boolean;
   /** The narrow layout's back control. */
   onCloseDetail: () => void;
+  /** Where diffs open: "workspace" balances Changes | Graph side by side until an inspector opens; "panel" uses the classic layout. */
+  diffPlacement?: DiffPlacement;
   /** Across the top of the panel, above everything (the offline banner). */
   banner?: ReactNode;
 }
 
 const FILL = { flex: 1, minWidth: 0, minHeight: 0 } as const;
 
-export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onCloseDetail, banner }: ShellProps) {
+export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onCloseDetail, diffPlacement = "workspace", banner }: ShellProps) {
   const th = useTheme();
   const { t } = useT();
   const { layout } = useHostValue();
@@ -101,42 +104,89 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
 
   const collapsedChanges = view.collapsed.includes("pane.changes");
   const collapsedGraph = view.collapsed.includes("pane.graph");
+  const stackedPanes = (
+    <SplitPane
+      direction="vertical"
+      first={<CardArea style={FILL}>{changes}</CardArea>}
+      second={<CardArea style={FILL}>{graph}</CardArea>}
+      size={sizes.changes}
+      onSize={(changesSize) => setView({ sizes: { ...view.sizes, changes: changesSize } })}
+      defaultRatio={0.5}
+      min={PANE_MIN}
+      minOther={PANE_MIN}
+      collapsed={collapsedChanges ? "first" : collapsedGraph ? "second" : null}
+      label={t("shell.resizeChanges")}
+      hint={t("shell.resetSize")}
+      testID="ag-split-centre"
+    />
+  );
+  const sideBySidePanes = (
+    <SideBySidePanesContext.Provider value={true}>
+      <SplitPane
+        direction="horizontal"
+        first={<CardArea style={FILL}>{changes}</CardArea>}
+        second={<CardArea style={FILL}>{graph}</CardArea>}
+        size={sizes.changesWidth}
+        onSize={(changesWidth) => setView({ sizes: { ...view.sizes, changesWidth } })}
+        defaultRatio={mode === "wide" ? 0.38 : 0.44}
+        min={280}
+        minOther={320}
+        label={t("shell.resizeChanges")}
+        hint={t("shell.resetSize")}
+        testID="ag-split-workspace"
+      />
+    </SideBySidePanesContext.Provider>
+  );
+
   const centre = (
     <View testID="ag-column-centre" style={[FILL, { backgroundColor: th.c.surface0 }]}>
       {toolbarRow}
-      <SplitPane
-        direction="vertical"
-        first={<CardArea style={FILL}>{changes}</CardArea>}
-        second={<CardArea style={FILL}>{graph}</CardArea>}
-        size={sizes.changes}
-        onSize={(changesSize) => setView({ sizes: { ...view.sizes, changes: changesSize } })}
-        defaultRatio={0.5}
-        min={PANE_MIN}
-        minOther={PANE_MIN}
-        collapsed={collapsedChanges ? "first" : collapsedGraph ? "second" : null}
-        label={t("shell.resizeChanges")}
-        hint={t("shell.resetSize")}
-        testID="ag-split-centre"
-      />
+      {stackedPanes}
     </View>
   );
 
-  const centreAndDetail = (
-    <SplitPane
-      direction="horizontal"
-      sized="second"
-      first={centre}
-      second={column("detail", detail)}
-      size={sizes.detail}
-      onSize={(detailSize) => setView({ sizes: { ...view.sizes, detail: detailSize } })}
-      defaultRatio={DETAIL.defaultShare}
-      min={DETAIL.min}
-      minOther={CENTRE_MIN}
-      label={t("shell.resizeDetail")}
-      hint={t("shell.resetSize")}
-      testID="ag-split-detail"
-    />
-  );
+  // In "workspace" diff mode (the default), diffs open in Paseo's main workspace window instead of taking up a
+  // permanent 40% empty column. Give Changes and Graph full height side by side, and open the right-hand Inspector
+  // column only when a commit, comparison, stash or file history is selected.
+  const mainArea =
+    diffPlacement === "workspace" ? (
+      <View testID="ag-column-centre" style={[FILL, { backgroundColor: th.c.surface0 }]}>
+        {toolbarRow}
+        {detailOpen ? (
+          <SplitPane
+            direction="horizontal"
+            sized="second"
+            first={stackedPanes}
+            second={column("detail", detail)}
+            size={sizes.detail}
+            onSize={(detailSize) => setView({ sizes: { ...view.sizes, detail: detailSize } })}
+            defaultRatio={0.36}
+            min={DETAIL.min}
+            minOther={CENTRE_MIN}
+            label={t("shell.resizeDetail")}
+            hint={t("shell.resetSize")}
+            testID="ag-split-detail"
+          />
+        ) : (
+          sideBySidePanes
+        )}
+      </View>
+    ) : (
+      <SplitPane
+        direction="horizontal"
+        sized="second"
+        first={centre}
+        second={column("detail", detail)}
+        size={sizes.detail}
+        onSize={(detailSize) => setView({ sizes: { ...view.sizes, detail: detailSize } })}
+        defaultRatio={DETAIL.defaultShare}
+        min={DETAIL.min}
+        minOther={CENTRE_MIN}
+        label={t("shell.resizeDetail")}
+        hint={t("shell.resetSize")}
+        testID="ag-split-detail"
+      />
+    );
 
   let body: ReactNode = null;
   if (mode === "wide") {
@@ -144,10 +194,10 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
       <SplitPane
         direction="horizontal"
         first={column("nav", nav)}
-        second={centreAndDetail}
+        second={mainArea}
         size={sizes.nav}
         onSize={(navSize) => setView({ sizes: { ...view.sizes, nav: navSize } })}
-        defaultSize={NAV.default}
+        defaultSize={diffPlacement === "workspace" ? 248 : NAV.default}
         min={NAV.min}
         minOther={CENTRE_MIN + DETAIL.min}
         label={t("shell.resizeNavigation")}
@@ -155,12 +205,12 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
         testID="ag-split-nav"
       />
     ) : (
-      centreAndDetail
+      mainArea
     );
   } else if (mode === "medium") {
     body = (
       <View style={FILL}>
-        {centreAndDetail}
+        {mainArea}
         {navShown && (
           <>
             <Pressable accessibilityRole="button" accessibilityLabel={t("shell.hideNavigation")} onPress={() => setDrawer(false)} style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }} />
