@@ -132,18 +132,35 @@ test("paths that leave the repository are refused before git runs", async (t) =>
   }
 });
 
-test("discard reclassifies paths under lock so a newly staged file is restored rather than deleted", async (t) => {
+test("discard refuses STALE_STATE when confirmed file state, tracked descendants, or ignore rules changed", async (t) => {
   const repo = repository(t);
   repo.write("base.txt", "base\n");
   repo.commit("root");
+
+  // 1. Confirmed as untracked ("?"), but staged and edited before execution -> STALE_STATE, edit preserved.
   repo.write("fresh.txt", "staged version\n");
   repo.git("add", "fresh.txt");
   repo.write("fresh.txt", "dirty worktree edit\n");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "fresh.txt", status: "?" }], trash: false, confirm: true }))).code, "STALE_STATE");
+  assert.equal(lf(repo.read("fresh.txt")), "dirty worktree edit\n");
 
-  // Even if a stale client sends status: "?", discard checks git ls-files under lock and restores instead of trashing.
-  await plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "fresh.txt", status: "?" }], trash: false, confirm: true });
-  assert.equal(existsSync(repo.path("fresh.txt")), true);
-  assert.equal(lf(repo.read("fresh.txt")), "staged version\n");
+  // 2. Confirmed as untracked ("?"), but now a directory containing a tracked child -> STALE_STATE, child untouched.
+  repo.write("dir/tracked.txt", "keep me\n");
+  repo.git("add", "dir/tracked.txt");
+  repo.commit("track dir child");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "dir", status: "?" }], trash: true, confirm: true }))).code, "STALE_STATE");
+  assert.equal(existsSync(repo.path("dir/tracked.txt")), true);
+
+  // 3. Confirmed as untracked ("?"), but now matched by .gitignore -> STALE_STATE, file untouched.
+  repo.write(".gitignore", "ignored.log\n");
+  repo.write("ignored.log", "do not delete\n");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "ignored.log", status: "?" }], trash: true, confirm: true }))).code, "STALE_STATE");
+  assert.equal(existsSync(repo.path("ignored.log")), true);
+
+  // 4. Confirmed as tracked ("M"), but no longer tracked -> STALE_STATE, file untouched.
+  repo.write("only-untracked.txt", "untracked\n");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "only-untracked.txt", status: "M" }], trash: false, confirm: true }))).code, "STALE_STATE");
+  assert.equal(existsSync(repo.path("only-untracked.txt")), true);
 });
 
 test("legacy refs/advanced-git/snapshots/ entries remain listed and restorable", async (t) => {
