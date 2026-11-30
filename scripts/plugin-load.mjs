@@ -405,7 +405,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
         const stream = Boolean(parsed?.stream);
         recordedMessages.push({ path: urlPath, model, toolsCount, stream });
         if (overloadTargetModel !== null && model === overloadTargetModel) {
-          res.writeHead(529, { "content-type": "application/json", "retry-after": "0" });
+          res.writeHead(529, { "content-type": "application/json", "retry-after-ms": "10" });
           res.end(
             JSON.stringify({
               type: "error",
@@ -583,6 +583,10 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
           HOME: fakeHome,
           USERPROFILE: fakeHome,
           CLAUDE_CONFIG_DIR: fakeClaudeDir,
+          CLAUDE_CODE_MAX_RETRIES: "4",
+          CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS: "10",
+          CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS: "20",
+          CLAUDE_CODE_OVERLOADED_RETRY_MAX_WAIT_MS: "200",
         },
       },
     );
@@ -627,9 +631,14 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
         "overloaded primary model must surface a generation error",
       );
       if (overloadError instanceof Error && overloadError.message === "live Claude overload check timed out") {
-        throw overloadError;
+        throw new Error(
+          `live Claude overload check timed out (recorded ${recordedMessages.length} call(s): ${recordedMessages.map((c) => c.model).join(", ")})`,
+        );
       }
       assert.equal(existsSync(hookSentinelPath), false, "UserPromptSubmit hook must NOT fire during overload test");
+      log(
+        `verified LIVE overload error without fallback (${recordedMessages.length} primary HTTP 529 call(s) to ${overloadModel}, 0 to ${trapFallbackModel})`,
+      );
     } finally {
       unsubOverload?.();
       overloadTargetModel = null;

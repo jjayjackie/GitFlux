@@ -33,6 +33,8 @@ interface RecordedWorkspaceCreate {
   options: Record<string, unknown>;
 }
 
+let fakeWorkspaceSeq = 0;
+
 function createFakePaseo(options: {
   delayMs?: number;
   responseText?: string;
@@ -354,7 +356,7 @@ function createFakePaseo(options: {
           if (attempt === 1 && options.workspaceCreateGateOnce) {
             await options.workspaceCreateGateOnce;
           }
-          const id = `sandbox-ws-${workspaceCreates.length + 1}`;
+          const id = `sandbox-ws-${++fakeWorkspaceSeq}`;
           const source = wsOpts.source as { kind?: string; path?: string } | undefined;
           const record = {
             id,
