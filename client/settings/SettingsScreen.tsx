@@ -154,11 +154,11 @@ function SafetyControls({ settings }: { settings: Loaded<SafetyPolicy> }) {
       </SettingsCard>
       <SettingsCard>
         <SettingsInput
-          key={`patterns-${patternsInputKey}`}
+          key={`patterns-${patternsInputKey}-${draft === null ? storedPatternsText : draft.baseValue}`}
           label={t("settings.safety.protectedBranches.label")}
           hint={t("settings.safety.protectedBranches.hint")}
           error={tooMany ? t("settings.safety.protectedBranches.tooMany", { count: PROTECTED_BRANCHES_MAX }) : patternsState.conflict ? t("commit.ai.dialog.conflict") : null}
-          initialValue={storedPatternsText}
+          initialValue={draft !== null ? draft.text : storedPatternsText}
           placeholder={t("settings.safety.protectedBranches.placeholder")}
           disabled={settings.saving}
           onChangeText={(text) => {
@@ -369,7 +369,10 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
             { value: "custom", label: t("settings.ai.modelSource.custom") },
           ]}
           disabled={disabled || !values.enabled}
-          onValueChange={(source) => change("modelSource", source)}
+          onValueChange={(source) => {
+            setCustomModelDraft(null);
+            change("modelSource", source);
+          }}
           testID="ag-setting-ai-modelSource"
         />
         {values.modelSource === "catalog" && models.length > 0 ? (
@@ -379,17 +382,20 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
             value={values.modelId}
             options={modelOptions}
             disabled={disabled || !values.enabled}
-            onValueChange={(modelId) => void settings.save({ ...values, modelId, thinkingOptionId: "" }, settings.revision)}
+            onValueChange={(modelId) => {
+              setCustomModelDraft(null);
+              void settings.save({ ...values, modelId, thinkingOptionId: "" }, settings.revision);
+            }}
             testID="ag-setting-ai-modelId"
           />
         ) : (
           <>
             <SettingsInput
-              key={`model-${customModelInputKey}`}
+              key={`model-${customModelInputKey}-${customModelDraft === null ? values.modelId : customModelDraft.baseValue}`}
               label={t("settings.ai.modelId.label")}
               hint={t("settings.ai.modelId.hint")}
               error={customModelState.conflict ? t("commit.ai.dialog.conflict") : null}
-              initialValue={values.modelId}
+              initialValue={customModelDraft !== null ? customModelDraft.text : values.modelId}
               placeholder={t("settings.ai.modelId.placeholder")}
               disabled={disabled || !values.enabled}
               onChangeText={(text) => {
@@ -493,11 +499,11 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
 
       <SettingsCard>
         <SettingsInput
-          key={`prompt-${promptInputKey}`}
+          key={`prompt-${promptInputKey}-${promptDraft === null ? values.customPrompt : promptDraft.baseValue}`}
           label={t("settings.ai.customPrompt.label")}
           hint={t("settings.ai.customPrompt.hint")}
           error={promptTooLong ? t("settings.ai.customPrompt.tooLong", { count: AI_PROMPT_MAX }) : promptState.conflict ? t("commit.ai.dialog.conflict") : null}
-          initialValue={values.customPrompt}
+          initialValue={promptDraft !== null ? promptDraft.text : values.customPrompt}
           placeholder={t("settings.ai.customPrompt.placeholder")}
           disabled={disabled || !values.enabled}
           onChangeText={(text) => {

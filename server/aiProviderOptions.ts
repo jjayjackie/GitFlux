@@ -90,23 +90,23 @@ export type MuseCommitProviderOptions = {
   trustWorkspace: false;
 };
 
-/** Built-in Paseo adapters that cannot be shadowed by `extends` in `provider-registry.js`. */
+/** Built-in Paseo manifest adapters (plus the `acp` base) that cannot be shadowed by `extends`. */
 const BUILTIN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
   claude: "claude",
   codex: "codex",
   opencode: "opencode",
   copilot: "copilot",
   acp: "acp",
-  cursor: "acp",
-  kimi: "acp",
-  kiro: "acp",
-  traecli: "acp",
   omp: "omp",
   pi: "pi",
 };
 
-/** Plugin-registered Paseo adapters that CAN be shadowed by a configured provider with `extends`. */
-const PLUGIN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
+/** Plugin-registered and configured ACP adapters that CAN be shadowed by a configured provider with `extends`. */
+const SHADOWABLE_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
+  cursor: "acp",
+  kimi: "acp",
+  kiro: "acp",
+  traecli: "acp",
   muse: "muse",
   antigravity: "plugin-acp",
   fx: "plugin-acp",
@@ -150,7 +150,7 @@ export function resolveAdapterFamily(providerId: string, configMap?: ProviderCon
       current = extended.trim();
       continue;
     }
-    const plugin = PLUGIN_ADAPTER_BY_ID[lower];
+    const plugin = SHADOWABLE_ADAPTER_BY_ID[lower];
     if (plugin) return plugin;
     break;
   }

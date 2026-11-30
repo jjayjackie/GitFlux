@@ -1634,18 +1634,21 @@ test("resolveAdapterFamily and buildProviderCommitLaunch cover all Paseo provide
   assert.equal(codexLaunch.useOutputSchema, true);
   assert.equal(opencodeLaunch.useOutputSchema, false);
 
-  // Shadowed plugin provider IDs (e.g. `muse` with `extends: "codex"`) follow `extends` like Paseo's ProviderRegistry,
-  // while built-in provider IDs (`claude`, `codex`, etc.) cannot be shadowed.
+  // Shadowed plugin and configured ACP provider IDs (`muse`, `antigravity`, `cursor`, `kimi`, `kiro`, `traecli`)
+  // follow `extends` like Paseo's ProviderRegistry, while manifest built-ins (`claude`, `codex`, etc.) cannot be shadowed.
   const shadowedMap = {
     providerOverrides: {
       muse: { extends: "codex" },
       antigravity: { extends: "claude" },
+      cursor: { extends: "codex" },
       claude: { extends: "codex" },
     },
     providers: {},
   };
   assert.equal(resolveAdapterFamily("muse", shadowedMap), "codex");
   assert.equal(resolveAdapterFamily("antigravity", shadowedMap), "claude");
+  assert.equal(resolveAdapterFamily("cursor", shadowedMap), "codex");
+  assert.equal(resolveAdapterFamily("cursor", { providerOverrides: {}, providers: {} }), "acp");
   assert.equal(resolveAdapterFamily("claude", shadowedMap), "claude");
 });
 

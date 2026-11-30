@@ -3737,4 +3737,47 @@ test("ai lightweight review fixes: shadowed plugin extends, snapshot-first fast 
   } finally {
     pFast.stop();
   }
+
+  // 3. Cold-start timeout: initial snapshot has only loading entries, codex becomes ready while another provider keeps
+  //    loading, waitForReady times out -> fresh follow-up snapshot discovers codex and Auto succeeds.
+  const coldFake = createFakePaseo();
+  const coldOrigSnap = coldFake.paseo.providers.snapshot.bind(coldFake.paseo.providers);
+  let coldSnapCount = 0;
+  coldFake.paseo.providers.snapshot = async () => {
+    coldSnapCount += 1;
+    const snap = await coldOrigSnap();
+    if (coldSnapCount === 1) {
+      return {
+        entries: snap.entries
+          .filter((entry) => entry.provider === "codex" || entry.provider === "copilot")
+          .map((entry) => ({ ...entry, status: "loading", models: [] })),
+      };
+    }
+    return {
+      entries: snap.entries
+        .filter((entry) => entry.provider === "codex" || entry.provider === "copilot")
+        .map((entry) => (entry.provider === "copilot" ? { ...entry, status: "loading", models: [] } : entry)),
+    };
+  };
+  coldFake.paseo.providers.waitForReady = async () => {
+    throw new Error("Timed out waiting for providers: copilot");
+  };
+
+  const pCold = startPlugin({ paseo: coldFake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const subCold = pCold.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-cold-timeout-recover",
+      scope: "all",
+      amend: false,
+    });
+    await subCold.done;
+    const res = subCold.events.find((e) => e.type === "result");
+    assert.ok(res && res.type === "result", "Auto must succeed via fresh snapshot after waitForReady timeout");
+    assert.equal(res.provider, "codex");
+    assert.equal(res.model, "gpt-5-mini");
+    assert.equal(coldSnapCount, 2, "must re-read snapshot after waitForReady times out");
+  } finally {
+    pCold.stop();
+  }
 });

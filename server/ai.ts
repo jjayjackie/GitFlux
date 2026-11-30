@@ -402,7 +402,14 @@ async function fetchSnapshotEntries(
       const readyEntries = (ready?.entries ?? []) as readonly RawProviderEntry[];
       if (readyEntries.length > 0) rawEntries = readyEntries;
     } catch {
-      // Keep the snapshot entries already read above when waitForReady times out or fails.
+      // Re-read the live snapshot on timeout/failure so providers that became ready during waitForReady are visible.
+      try {
+        const freshSnap = await providers.snapshot(cwd ? { cwd } : undefined);
+        const freshEntries = (freshSnap?.entries ?? []) as readonly RawProviderEntry[];
+        if (freshEntries.length > 0) rawEntries = freshEntries;
+      } catch {
+        // Keep the initial snapshot entries if the follow-up snapshot also fails.
+      }
     }
   }
 
