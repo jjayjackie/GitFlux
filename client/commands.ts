@@ -33,6 +33,7 @@ const ITEMS: readonly Item[] = [
   { id: "push", title: "commands.push", icon: "ArrowUpFromLine", keywords: ["git", "push"], command: { type: "push" } },
   { id: "sync", title: "commands.sync", icon: "RefreshCw", keywords: ["git", "sync"], command: { type: "sync" } },
   { id: "commit", title: "commands.commit", icon: "GitCommitHorizontal", keywords: ["git", "commit"], command: { type: "commit" } },
+  { id: "generate-commit-message", title: "commands.generateCommit", icon: "Sparkles", keywords: ["git", "ai", "commit", "message", "generate"], command: { type: "generate-commit-message" } },
   { id: "create-branch", title: "commands.createBranch", icon: GITFLUX_BRANCH_PLUS_ICON, keywords: ["git", "branch", "create"], command: { type: "create-branch" } },
   { id: "switch-branch", title: "commands.switchBranch", icon: GITFLUX_ICON, keywords: ["git", "branch", "checkout", "switch"], command: { type: "switch-branch" } },
   { id: "stash", title: "commands.stash", icon: "Archive", keywords: ["git", "stash"], command: { type: "stash" } },

@@ -92,6 +92,7 @@ export type GitCommand =
   | { type: "push" }
   | { type: "sync" }
   | { type: "commit" }
+  | { type: "generate-commit-message" }
   | { type: "create-branch"; startPoint?: string } // handled by the navigation's dialogs; startPoint: a revision
   | { type: "switch-branch" }
   | { type: "stash" }
@@ -120,6 +121,7 @@ export const GIT_COMMAND_TYPES: readonly GitCommandType[] = [
   "push",
   "sync",
   "commit",
+  "generate-commit-message",
   "create-branch",
   "switch-branch",
   "stash",

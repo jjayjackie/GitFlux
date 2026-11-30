@@ -33,6 +33,7 @@ import { IconButton } from "../../ui/IconButton.tsx";
 import { TextField } from "../../ui/TextField.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { isMac, isWeb } from "../../web.ts";
+import { AiCommitBar } from "./AiCommitBar.tsx";
 import { registerComposer } from "./commitRequests.ts";
 import { commitAvailability, composerState, continueAvailability, primaryAction, smartNeedsStaging, SUBJECT_HARD, SUBJECT_SOFT, subjectHint } from "./composer.ts";
 import type { Availability, CommitKind } from "./composer.ts";
@@ -215,6 +216,17 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
         plain={false}
         hint={subject ? tx(subject.level === "tooLong" ? "commit.subjectTooLong" : "commit.subjectLong", { length: subject.length, limit: subject.level === "tooLong" ? SUBJECT_HARD : SUBJECT_SOFT }) : undefined}
         testID="ag-commit-message"
+      />
+      <AiCommitBar
+        cwd={cwd}
+        status={status}
+        draft={message}
+        busy={create.pending || operation.pending}
+        onApplyMessage={(next) => {
+          if (error !== null) setError(null);
+          write(next);
+          input.current?.focus();
+        }}
       />
       <View style={{ flexDirection: "row", alignItems: "stretch", gap: 1 }}>
         <Button

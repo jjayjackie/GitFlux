@@ -196,6 +196,22 @@
       "title": "A Git hook failed",
       "hint": "A hook in the repository refused the operation. Read its message below and fix what it reports."
     },
+    "AI_UNAVAILABLE": {
+      "title": "AI commit generation is unavailable",
+      "hint": "Enable and configure a Paseo provider on this host, or turn on AI commit messages in GitFlux settings."
+    },
+    "AI_PROVIDER_NOT_FOUND": {
+      "title": "AI provider or model not found",
+      "hint": "Choose an available Paseo provider and model (or enter a valid custom model ID) in AI settings."
+    },
+    "AI_GENERATION_FAILED": {
+      "title": "Could not generate a commit message",
+      "hint": "The selected model failed or returned unusable output. Check the provider details below or try another model."
+    },
+    "AI_CANCELLED": {
+      "title": "Commit message generation cancelled",
+      "hint": "Generation was stopped before the model finished."
+    },
     "UNKNOWN": {
       "title": "Git failed",
       "hint": "Read Git's message below. If it does not explain the problem, try the same command in a terminal."
@@ -331,6 +347,7 @@
   },
   "settings": {
     "title": "GitFlux",
+    "hostScope": "Settings for host {{host}}",
     "loading": "Loading settings…",
     "loadFailed": "The settings could not be read.",
     "invalid": "The stored settings are not valid. They are kept as they are until you reset them.",
@@ -435,6 +452,87 @@
         "absolute": "Absolute (2026-01-31 14:05)"
       }
     },
+    "ai": {
+      "title": "AI Commit Message",
+      "info": "Generate commit messages using a Paseo provider and model on this host (including custom providers and custom model IDs). Sensitive files are skipped and secrets are redacted before sending diffs.",
+      "unavailable": {
+        "label": "Paseo AI providers are unavailable here",
+        "hint": "Open GitFlux in a connected Paseo host with at least one enabled provider to list models and generate messages."
+      },
+      "refresh": {
+        "label": "Refresh Paseo providers",
+        "hint": "Reload the available built-in and custom providers and models from this host.",
+        "action": "Refresh"
+      },
+      "enabled": {
+        "label": "Enable AI commit generation",
+        "hint": "Show the AI scope picker and generate action in the commit composer."
+      },
+      "providerId": {
+        "label": "Paseo provider",
+        "hint": "Pick a built-in or custom provider configured in Paseo, or leave on Auto to use the first ready provider.",
+        "auto": "Auto (first ready)",
+        "customBadge": "{{name}} (Custom)",
+        "customInput": "Provider ID (optional override)",
+        "placeholder": "e.g. codex, claude, openrouter"
+      },
+      "modelSource": {
+        "label": "Model selection",
+        "hint": "Pick a model reported by Paseo or enter any custom model ID manually.",
+        "catalog": "Catalog",
+        "custom": "Custom model ID"
+      },
+      "modelId": {
+        "label": "Model",
+        "hint": "Leave blank to use the provider's default model. Slash-separated custom IDs (e.g. anthropic/claude-3.5-haiku) are supported.",
+        "default": "Provider default",
+        "placeholder": "e.g. gpt-5-mini or anthropic/claude-3.5-haiku",
+        "saveLabel": "Save custom model ID",
+        "saved": "Custom model ID saved",
+        "save": "Save"
+      },
+      "thinkingOptionId": {
+        "label": "Reasoning effort",
+        "hint": "Optional thinking level passed to Paseo when supported by the chosen model.",
+        "default": "Default",
+        "placeholder": "e.g. low, medium, high"
+      },
+      "defaultScope": {
+        "label": "Default change scope",
+        "hint": "Choose whether AI reads staged changes, all working-tree changes, or unstaged changes by default.",
+        "auto": "Auto (staged first)",
+        "staged": "Staged only",
+        "all": "All changes",
+        "unstaged": "Unstaged only"
+      },
+      "style": {
+        "label": "Message style",
+        "hint": "Choose the structure GitFlux asks the model to follow.",
+        "conventional": "Conventional",
+        "concise": "Concise",
+        "detailed": "Detailed"
+      },
+      "language": {
+        "label": "Output language",
+        "hint": "Language used for generated commit messages.",
+        "followUi": "Follow UI",
+        "en": "English",
+        "zhCN": "简体中文"
+      },
+      "includeUntrackedContent": {
+        "label": "Include untracked file contents",
+        "hint": "When generating from All or Unstaged changes, include previews of new text files (excluding sensitive and binary files)."
+      },
+      "customPrompt": {
+        "label": "Custom prompt injection",
+        "hint": "Appended inside <user_instructions> on top of GitFlux's built-in commit prompt (for ticket IDs, team rules, scopes, or tone). Cannot override safety or JSON format rules.",
+        "placeholder": "e.g. Always include a scope from the top-level folder and end with Refs: PROJ-123 when relevant.",
+        "tooLong": "At most {{count}} characters are allowed.",
+        "saveLabel": "Save custom prompt",
+        "saved": "Custom prompt saved",
+        "save": "Save"
+      }
+    },
     "gate": {
       "disabled": "Turned off by “{{setting}}” in the safety settings.",
       "protected": "{{branch}} is a protected branch.",
@@ -448,6 +546,7 @@
     "push": "GitFlux: Push",
     "sync": "GitFlux: Sync",
     "commit": "GitFlux: Commit",
+    "generateCommit": "GitFlux: Generate Commit Message (AI)",
     "createBranch": "GitFlux: Create Branch…",
     "switchBranch": "GitFlux: Switch Branch…",
     "stash": "GitFlux: Stash Changes…",
@@ -458,6 +557,7 @@
     "intro": "Shortcuts work while GitFlux has focus.",
     "nativeLimit": "Keyboard shortcuts are available in the browser and the desktop app only.",
     "commit": "Commit",
+    "generateCommit": "Generate commit message (AI)",
     "fetch": "Fetch",
     "pull": "Pull",
     "push": "Push",
@@ -697,6 +797,61 @@
       "body": "The last commit is already on {{upstream}}. Amending replaces it here, and the branch can then only be pushed by force.",
       "lost": "{{hash}} as published on {{upstream}}",
       "confirm": "Amend"
+    },
+    "ai": {
+      "generate": "AI Message",
+      "cancel": "Cancel generation",
+      "settings": "AI commit settings",
+      "apply": "Use message",
+      "regenerate": "Regenerate",
+      "truncated": "Diff summarized",
+      "sensitiveSkipped_one": "{{count}} sensitive file omitted",
+      "sensitiveSkipped_other": "{{count}} sensitive files omitted",
+      "staleWarning": "Working tree changed since this message was generated.",
+      "scopeHint": "Choose which changes AI reads (staged vs working tree)",
+      "generateHint": "Generate a commit message with Paseo AI",
+      "generateHintChord": "Generate a commit message with Paseo AI ({{chord}})",
+      "generateHintModel": "Generate with {{model}}",
+      "generateHintModelChord": "Generate with {{model}} ({{chord}})",
+      "phaseWithModel": "{{phase}} · {{model}}",
+      "phase": {
+        "collecting": "Reading diff…",
+        "resolving-model": "Selecting model…",
+        "generating": "Generating…",
+        "parsing": "Formatting…"
+      },
+      "scopeMenu": {
+        "auto": "Auto (Staged first · {{count}})",
+        "staged": "Staged changes ({{count}})",
+        "all": "All changes ({{count}})",
+        "unstaged": "Unstaged & untracked ({{count}})"
+      },
+      "scopePill": {
+        "staged": "Staged · {{count}}",
+        "all": "All · {{count}}",
+        "unstaged": "Unstaged · {{count}}"
+      },
+      "scopeBadge": {
+        "staged": "Staged · {{count}}",
+        "all": "All · {{count}}",
+        "unstaged": "Unstaged · {{count}}",
+        "amend": "Amend · {{count}}"
+      },
+      "emptyScope": {
+        "staged": "Stage at least one file or switch scope to All changes.",
+        "all": "There are no changes to describe.",
+        "unstaged": "There are no unstaged or untracked changes."
+      },
+      "replace": {
+        "title": "Replace current commit message?",
+        "body": "Your commit message box already has text. Replace it with the AI suggestion?",
+        "confirm": "Replace"
+      },
+      "dialog": {
+        "title": "AI Commit Settings",
+        "save": "Save",
+        "unavailable": "Paseo AI providers are unavailable in this host. You can still configure a custom provider/model ID and prompt injection for when Paseo AI is connected."
+      }
     }
   },
   "graph": {

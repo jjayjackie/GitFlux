@@ -10,11 +10,14 @@ import type { SettingsState } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { View } from "react-native";
-import { PROTECTED_BRANCHES_MAX } from "../../shared/limits.ts";
-import { SAFETY_SWITCHES, safetySettings, viewSettings } from "../../shared/settings.ts";
-import type { SafetyPolicy, SafetySwitch, ViewPreferences } from "../../shared/settings.ts";
+import { AI_PROMPT_MAX, PROTECTED_BRANCHES_MAX } from "../../shared/limits.ts";
+import { aiCatalogRpc, aiModelsRpc } from "../../shared/rpc/ai.ts";
+import type { AiModelEntry } from "../../shared/rpc/ai.ts";
+import { aiSettings, SAFETY_SWITCHES, safetySettings, viewSettings } from "../../shared/settings.ts";
+import type { AiCommitLanguage, AiCommitScope, AiCommitSettings, AiCommitStyle, AiModelSource, SafetyPolicy, SafetySwitch, ViewPreferences } from "../../shared/settings.ts";
 import { useT } from "../i18n/messages.ts";
 import { HostProvider } from "../state/host.ts";
+import { useGitQuery } from "../state/rpc.ts";
 import { T } from "../ui/Text.tsx";
 import { useTheme } from "../ui/theme.ts";
 
@@ -22,18 +25,40 @@ export function SettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
   const value = useMemo(() => ({ theme, layout, host: { id: host.id, label: host.label } }), [theme, layout, host.id, host.label]);
   return (
     <HostProvider value={value}>
-      <View testID="ag-settings" key={host.id}>
-        <SafetySection />
-        <ViewSection />
-      </View>
+      <SettingsBody hostLabel={host.label} hostId={host.id} />
     </HostProvider>
+  );
+}
+
+function SettingsBody({ hostLabel, hostId }: { hostLabel: string; hostId: string }) {
+  const th = useTheme();
+  const { t } = useT();
+  return (
+    <View testID="ag-settings" key={hostId} style={{ gap: th.space.md }}>
+      <View style={{ paddingHorizontal: th.space.xs, paddingBottom: th.space.xs }}>
+        <T size={th.small + 1} tone="muted">
+          {t("settings.hostScope", { host: hostLabel })}
+        </T>
+      </View>
+      <SafetySection />
+      <AiSection />
+      <ViewSection />
+    </View>
   );
 }
 
 type Loaded<Values> = { status: "ready"; values: Values; revision: string; saving: boolean; saveError: string | null; save(values: Values, revision: string): Promise<boolean> };
 
 /** A document that is not ready: loading, unreadable, or invalid (with a way to reset it). */
-function NotReady({ state, title, testID }: { state: SettingsState<typeof safetySettings.schema> | SettingsState<typeof viewSettings.schema>; title: string; testID: string }) {
+function NotReady({
+  state,
+  title,
+  testID,
+}: {
+  state: SettingsState<typeof safetySettings.schema> | SettingsState<typeof viewSettings.schema> | SettingsState<typeof aiSettings.schema>;
+  title: string;
+  testID: string;
+}) {
   const { t } = useT();
   if (state.status === "loading") {
     return (
@@ -158,6 +183,295 @@ function SafetyControls({ settings }: { settings: Loaded<SafetyPolicy> }) {
   );
 }
 
+// --- AI commit message ----------------------------------------------------------------------------------------------
+
+function AiSection() {
+  const { t } = useT();
+  const settings = useSettings(aiSettings);
+  if (settings.status !== "ready") return <NotReady state={settings} title={t("settings.ai.title")} testID="ag-settings-ai" />;
+  return <AiControls settings={settings} />;
+}
+
+function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
+  const th = useTheme();
+  const { t } = useT();
+  const values = settings.values;
+  const catalog = useGitQuery(aiCatalogRpc, {}, { staleTime: 30_000 });
+  const providers = useMemo(() => catalog.data?.providers ?? [], [catalog.data]);
+  const selectedProvider = useMemo(
+    () => providers.find((entry) => entry.id === values.providerId) ?? null,
+    [providers, values.providerId],
+  );
+  const needLiveModels = Boolean(catalog.data?.available && values.providerId !== "" && (selectedProvider?.models.length ?? 0) === 0);
+  const liveModels = useGitQuery(
+    aiModelsRpc,
+    needLiveModels ? { providerId: values.providerId } : null,
+    { staleTime: 30_000 },
+  );
+  const models: readonly AiModelEntry[] = useMemo(() => {
+    if (selectedProvider && selectedProvider.models.length > 0) return selectedProvider.models;
+    return liveModels.data?.models ?? [];
+  }, [selectedProvider, liveModels.data]);
+  const selectedModel = useMemo(
+    () => models.find((entry) => entry.id === values.modelId) ?? null,
+    [models, values.modelId],
+  );
+
+  const [customModelDraft, setCustomModelDraft] = useState<{ text: string; revision: string } | null>(null);
+  const [customModelSaved, setCustomModelSaved] = useState(false);
+  const [promptDraft, setPromptDraft] = useState<{ text: string; revision: string } | null>(null);
+  const [promptSaved, setPromptSaved] = useState(false);
+  const disabled = settings.saving;
+
+  const change = <Key extends keyof AiCommitSettings>(key: Key, value: AiCommitSettings[Key]) => {
+    setPromptSaved(false);
+    setCustomModelSaved(false);
+    void settings.save({ ...values, [key]: value }, settings.revision);
+  };
+
+  const changeProvider = (providerId: string) => {
+    const entry = providers.find((item) => item.id === providerId);
+    const nextModel =
+      values.modelSource === "catalog"
+        ? (entry?.models.find((item) => item.isDefault)?.id ?? entry?.models[0]?.id ?? "")
+        : values.modelId;
+    void settings.save({ ...values, providerId, modelId: nextModel, thinkingOptionId: "" }, settings.revision);
+  };
+
+  const providerOptions = useMemo(() => {
+    const list: Array<{ value: string; label: string }> = [{ value: "", label: t("settings.ai.providerId.auto") }];
+    for (const provider of providers) {
+      list.push({
+        value: provider.id,
+        label: provider.source === "custom" ? t("settings.ai.providerId.customBadge", { name: provider.label }) : provider.label,
+      });
+    }
+    if (values.providerId !== "" && !list.some((opt) => opt.value === values.providerId)) {
+      list.push({ value: values.providerId, label: values.providerId });
+    }
+    return list;
+  }, [providers, values.providerId, t]);
+
+  const modelOptions = useMemo(() => {
+    const list: Array<{ value: string; label: string }> = [{ value: "", label: t("settings.ai.modelId.default") }];
+    for (const model of models) {
+      list.push({ value: model.id, label: model.label });
+    }
+    if (values.modelId !== "" && !list.some((opt) => opt.value === values.modelId)) {
+      list.push({ value: values.modelId, label: values.modelId });
+    }
+    return list;
+  }, [models, values.modelId, t]);
+
+  const thinkingOptions = useMemo(() => {
+    const base = selectedModel?.thinkingOptions ?? [];
+    if (base.length === 0) return [];
+    const list: Array<{ value: string; label: string }> = [{ value: "", label: t("settings.ai.thinkingOptionId.default") }];
+    for (const option of base) list.push({ value: option.id, label: option.label });
+    if (values.thinkingOptionId !== "" && !list.some((opt) => opt.value === values.thinkingOptionId)) {
+      list.push({ value: values.thinkingOptionId, label: values.thinkingOptionId });
+    }
+    return list;
+  }, [selectedModel, values.thinkingOptionId, t]);
+
+  const promptText = promptDraft === null ? values.customPrompt : promptDraft.text;
+  const promptTooLong = promptText.length > AI_PROMPT_MAX;
+
+  const saveCustomModel = async () => {
+    if (customModelDraft === null) return;
+    const ok = await settings.save({ ...values, modelId: customModelDraft.text.trim(), modelSource: "custom" }, customModelDraft.revision);
+    if (ok) {
+      setCustomModelDraft(null);
+      setCustomModelSaved(true);
+    }
+  };
+
+  const savePrompt = async () => {
+    if (promptDraft === null || promptTooLong) return;
+    const ok = await settings.save({ ...values, customPrompt: promptDraft.text }, promptDraft.revision);
+    if (ok) {
+      setPromptDraft(null);
+      setPromptSaved(true);
+    }
+  };
+
+  return (
+    <SettingsSection title={t("settings.ai.title")} info={t("settings.ai.info")} testID="ag-settings-ai">
+      <SettingsCard>
+        <SettingsSwitch
+          label={t("settings.ai.enabled.label")}
+          hint={t("settings.ai.enabled.hint")}
+          value={values.enabled}
+          disabled={disabled}
+          onValueChange={(on) => change("enabled", on)}
+          testID="ag-setting-ai-enabled"
+        />
+        {catalog.data && !catalog.data.available && (
+          <SettingsRow label={t("settings.ai.unavailable.label")} hint={t("settings.ai.unavailable.hint")} testID="ag-setting-ai-unavailable" />
+        )}
+        <SettingsSelect
+          label={t("settings.ai.providerId.label")}
+          hint={t("settings.ai.providerId.hint")}
+          value={values.providerId}
+          options={providerOptions}
+          disabled={disabled || !values.enabled}
+          onValueChange={changeProvider}
+          testID="ag-setting-ai-providerId"
+        />
+        <SettingsSelect<AiModelSource>
+          label={t("settings.ai.modelSource.label")}
+          hint={t("settings.ai.modelSource.hint")}
+          value={values.modelSource}
+          options={[
+            { value: "catalog", label: t("settings.ai.modelSource.catalog") },
+            { value: "custom", label: t("settings.ai.modelSource.custom") },
+          ]}
+          disabled={disabled || !values.enabled}
+          onValueChange={(source) => change("modelSource", source)}
+          testID="ag-setting-ai-modelSource"
+        />
+        {values.modelSource === "catalog" && models.length > 0 ? (
+          <SettingsSelect
+            label={t("settings.ai.modelId.label")}
+            hint={t("settings.ai.modelId.hint")}
+            value={values.modelId}
+            options={modelOptions}
+            disabled={disabled || !values.enabled}
+            onValueChange={(modelId) => void settings.save({ ...values, modelId, thinkingOptionId: "" }, settings.revision)}
+            testID="ag-setting-ai-modelId"
+          />
+        ) : (
+          <>
+            <SettingsInput
+              label={t("settings.ai.modelId.label")}
+              hint={t("settings.ai.modelId.hint")}
+              initialValue={values.modelId}
+              placeholder={t("settings.ai.modelId.placeholder")}
+              disabled={disabled || !values.enabled}
+              onChangeText={(text) => {
+                setCustomModelSaved(false);
+                setCustomModelDraft((current) => ({ text, revision: current?.revision ?? settings.revision }));
+              }}
+              testID="ag-setting-ai-modelId-input"
+            />
+            <SettingsAction
+              label={customModelSaved ? t("settings.ai.modelId.saved") : t("settings.ai.modelId.saveLabel")}
+              actionLabel={t("settings.ai.modelId.save")}
+              disabled={disabled || !values.enabled || customModelDraft === null}
+              onPress={() => void saveCustomModel()}
+              testID="ag-setting-ai-modelId-save"
+            />
+          </>
+        )}
+        {thinkingOptions.length > 0 && (
+          <SettingsSelect
+            label={t("settings.ai.thinkingOptionId.label")}
+            hint={t("settings.ai.thinkingOptionId.hint")}
+            value={values.thinkingOptionId}
+            options={thinkingOptions}
+            disabled={disabled || !values.enabled}
+            onValueChange={(option) => change("thinkingOptionId", option)}
+            testID="ag-setting-ai-thinkingOptionId"
+          />
+        )}
+        <SettingsAction
+          label={t("settings.ai.refresh.label")}
+          hint={t("settings.ai.refresh.hint")}
+          actionLabel={t("settings.ai.refresh.action")}
+          disabled={catalog.isFetching}
+          onPress={() => void catalog.refetch()}
+          testID="ag-setting-ai-refresh"
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsSelect<AiCommitScope>
+          label={t("settings.ai.defaultScope.label")}
+          hint={t("settings.ai.defaultScope.hint")}
+          value={values.defaultScope}
+          options={[
+            { value: "auto", label: t("settings.ai.defaultScope.auto") },
+            { value: "staged", label: t("settings.ai.defaultScope.staged") },
+            { value: "all", label: t("settings.ai.defaultScope.all") },
+            { value: "unstaged", label: t("settings.ai.defaultScope.unstaged") },
+          ]}
+          disabled={disabled || !values.enabled}
+          onValueChange={(scope) => change("defaultScope", scope)}
+          testID="ag-setting-ai-defaultScope"
+        />
+        <SettingsSelect<AiCommitStyle>
+          label={t("settings.ai.style.label")}
+          hint={t("settings.ai.style.hint")}
+          value={values.style}
+          options={[
+            { value: "conventional", label: t("settings.ai.style.conventional") },
+            { value: "concise", label: t("settings.ai.style.concise") },
+            { value: "detailed", label: t("settings.ai.style.detailed") },
+          ]}
+          disabled={disabled || !values.enabled}
+          onValueChange={(style) => change("style", style)}
+          testID="ag-setting-ai-style"
+        />
+        <SettingsSelect<AiCommitLanguage>
+          label={t("settings.ai.language.label")}
+          hint={t("settings.ai.language.hint")}
+          value={values.language}
+          options={[
+            { value: "follow-ui", label: t("settings.ai.language.followUi") },
+            { value: "en", label: t("settings.ai.language.en") },
+            { value: "zh-CN", label: t("settings.ai.language.zhCN") },
+          ]}
+          disabled={disabled || !values.enabled}
+          onValueChange={(language) => change("language", language)}
+          testID="ag-setting-ai-language"
+        />
+        <SettingsSwitch
+          label={t("settings.ai.includeUntrackedContent.label")}
+          hint={t("settings.ai.includeUntrackedContent.hint")}
+          value={values.includeUntrackedContent}
+          disabled={disabled || !values.enabled}
+          onValueChange={(on) => change("includeUntrackedContent", on)}
+          testID="ag-setting-ai-includeUntrackedContent"
+        />
+      </SettingsCard>
+
+      <SettingsCard>
+        <SettingsInput
+          label={t("settings.ai.customPrompt.label")}
+          hint={t("settings.ai.customPrompt.hint")}
+          error={promptTooLong ? t("settings.ai.customPrompt.tooLong", { count: AI_PROMPT_MAX }) : null}
+          initialValue={values.customPrompt}
+          placeholder={t("settings.ai.customPrompt.placeholder")}
+          disabled={disabled || !values.enabled}
+          onChangeText={(text) => {
+            setPromptSaved(false);
+            setPromptDraft((current) => ({ text, revision: current?.revision ?? settings.revision }));
+          }}
+          testID="ag-setting-ai-customPrompt"
+        />
+        <SettingsAction
+          label={promptSaved ? t("settings.ai.customPrompt.saved") : t("settings.ai.customPrompt.saveLabel")}
+          actionLabel={t("settings.ai.customPrompt.save")}
+          disabled={disabled || !values.enabled || promptDraft === null || promptTooLong}
+          onPress={() => void savePrompt()}
+          testID="ag-setting-ai-customPrompt-save"
+        />
+      </SettingsCard>
+
+      {settings.saveError !== null && (
+        <View style={{ paddingTop: th.space.sm }}>
+          <T tone="danger" accessibilityRole="alert">
+            {t("settings.saveFailed")}
+          </T>
+          <T tone="muted" size={th.small} selectable>
+            {settings.saveError}
+          </T>
+        </View>
+      )}
+    </SettingsSection>
+  );
+}
+
 // --- view -----------------------------------------------------------------------------------------------------------
 
 function ViewSection() {
@@ -167,8 +481,8 @@ function ViewSection() {
   return <ViewControls settings={settings} />;
 }
 
-const FONT_SIZES = [10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24] as const;
-const FETCH_MINUTES = [1, 2, 3, 5, 10, 15, 30, 60, 120] as const;
+const FONT_SIZES = [11, 12, 13, 14, 16, 18] as const;
+const FETCH_MINUTES = [1, 3, 5, 10, 15, 30, 60] as const;
 
 function ViewControls({ settings }: { settings: Loaded<ViewPreferences> }) {
   const th = useTheme();
