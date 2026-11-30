@@ -349,14 +349,15 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(redactContent(cpOut), cpOut, "closing-line and passphrase redaction must be idempotent");
 
   // YAML passphrases with parentheses, semicolons, and trailing commas + unquoted second credential on closing line
-  // in YAML flow mapping (config mode vs code mode).
+  // (both inline and wrapping across lines before its flow delimiter) in YAML flow mapping.
   const yamlPunctAndFlow = [
     "service:",
     "  password: my (parenthesized); passphrase,",
     "  public_after_punct: KEEP_AFTER_PUNCT",
     "flow: {",
     '  client_secret: "FLOW_LINE_1_SECRET',
-    '    FLOW_LINE_2_SECRET", api_key: UNQUOTED_FLOW_SECOND_SECRET, public_flow: KEEP_FLOW_PUBLIC',
+    '    FLOW_LINE_2_SECRET", api_key: UNQUOTED_FLOW_WRAP_PART_1',
+    "    UNQUOTED_FLOW_WRAP_PART_2, public_flow: KEEP_FLOW_PUBLIC",
     "}",
   ].join("\n");
   const punctOut = redactContent(yamlPunctAndFlow, { mode: "config" });
@@ -365,7 +366,8 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
     "passphrase",
     "FLOW_LINE_1_SECRET",
     "FLOW_LINE_2_SECRET",
-    "UNQUOTED_FLOW_SECOND_SECRET",
+    "UNQUOTED_FLOW_WRAP_PART_1",
+    "UNQUOTED_FLOW_WRAP_PART_2",
   ]) {
     assert.equal(punctOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${punctOut}`);
   }

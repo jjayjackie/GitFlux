@@ -229,13 +229,42 @@ function hasIndentedPlainContinuation(
   return false;
 }
 
+function updateFlowDepth(depth: number, text: string): number {
+  let d = depth;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const closeIdx = findClosingQuoteIndex(text, i + 1, ch);
+      if (closeIdx === -1) break;
+      i = closeIdx;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t")) break;
+    if (ch === "{" || ch === "[") d += 1;
+    else if (ch === "}" || ch === "]") d = Math.max(0, d - 1);
+  }
+  return d;
+}
+
+function findFlowTerminatorIndex(text: string): number {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "," || ch === "}" || ch === "]") return i;
+  }
+  return -1;
+}
+
 /**
- * Forward-only scan of credential assignments in a single line (or the tail remaining after a closing multiline quote),
- * including optional YAML tags/anchors. Handles BOTH quoted/triple-quoted values (redacting closed values immediately
- * and reporting `enteredQuote` when unclosed) AND unquoted flow-mapping credential values (e.g. YAML flow mappings
- * `{ client_secret: "a\n b", api_key: unquoted_secret, public: keep }`).
+ * Forward-only scan of credential assignments in a single line (or the tail remaining after a closing multiline quote
+ * or flow terminator), including optional YAML tags/anchors. Handles BOTH quoted/triple-quoted values (redacting closed
+ * values immediately and reporting `enteredQuote` when unclosed) AND unquoted flow-mapping credential values,
+ * carrying `enteredFlowPlain` forward when an unquoted flow scalar wraps across lines before `,`, `}`, or `]`.
  */
-function scanLineAssignments(input: string, mode: RedactMode): { text: string; enteredQuote: QuoteDelimiter | null } {
+function scanLineAssignments(
+  input: string,
+  mode: RedactMode,
+  initialFlowDepth: number,
+): { text: string; enteredQuote: QuoteDelimiter | null; enteredFlowPlain: boolean } {
   SECRET_ASSIGNMENT_RE.lastIndex = 0;
   let working = input;
   let aMatch = SECRET_ASSIGNMENT_RE.exec(working);
@@ -247,7 +276,7 @@ function scanLineAssignments(input: string, mode: RedactMode): { text: string; e
       const valStart = qStart + quote.length;
       const closeIdx = findClosingQuoteIndex(working, valStart, quote);
       if (closeIdx === -1) {
-        return { text: `${working.slice(0, valStart)}${MASK}`, enteredQuote: quote };
+        return { text: `${working.slice(0, valStart)}${MASK}`, enteredQuote: quote, enteredFlowPlain: false };
       }
       const inner = working.slice(valStart, closeIdx);
       if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
@@ -260,25 +289,42 @@ function scanLineAssignments(input: string, mode: RedactMode): { text: string; e
       continue;
     }
 
-    // Unquoted scalar after `key:` / `key=` (e.g. YAML flow mapping entry on a closing line).
-    if (mode === "config" && qStart < working.length) {
-      const first = working[qStart]!;
-      if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
-        let endIdx = qStart;
-        while (endIdx < working.length) {
-          const ch = working[endIdx]!;
-          if (ch === "," || ch === "}" || ch === "]" || ch === "\r" || ch === "\n") break;
-          if (ch === "#" && endIdx > qStart && (working[endIdx - 1] === " " || working[endIdx - 1] === "\t")) break;
-          endIdx++;
+    // Unquoted scalar after `key:` / `key=` (e.g. YAML flow mapping entry on a closing line or inside `{ ... }`).
+    if (mode === "config") {
+      const prefixFlowDepth = updateFlowDepth(initialFlowDepth, working.slice(0, aMatch.index));
+      const inFlowContext = prefixFlowDepth > 0;
+      if (qStart >= working.length || working[qStart] === "#") {
+        if (inFlowContext) {
+          return { text: working, enteredQuote: null, enteredFlowPlain: true };
         }
-        let valEnd = endIdx;
-        while (valEnd > qStart && (working[valEnd - 1] === " " || working[valEnd - 1] === "\t")) valEnd--;
-        const trimmed = working.slice(qStart, valEnd).trim();
-        if (trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
-          working = `${working.slice(0, qStart)}${MASK}${working.slice(valEnd)}`;
-          SECRET_ASSIGNMENT_RE.lastIndex = qStart + MASK.length;
-          aMatch = SECRET_ASSIGNMENT_RE.exec(working);
-          continue;
+      } else {
+        const first = working[qStart]!;
+        if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
+          let endIdx = qStart;
+          while (endIdx < working.length) {
+            const ch = working[endIdx]!;
+            if (ch === "," || ch === "}" || ch === "]" || ch === "\r" || ch === "\n") break;
+            if (ch === "#" && endIdx > qStart && (working[endIdx - 1] === " " || working[endIdx - 1] === "\t")) break;
+            endIdx++;
+          }
+          const terminatedByFlow =
+            endIdx < working.length && (working[endIdx] === "," || working[endIdx] === "}" || working[endIdx] === "]");
+          let valEnd = endIdx;
+          while (valEnd > qStart && (working[valEnd - 1] === " " || working[valEnd - 1] === "\t")) valEnd--;
+          const trimmed = working.slice(qStart, valEnd).trim();
+          const isRealValue =
+            (trimmed.length >= 4 || (inFlowContext && !terminatedByFlow && trimmed.length > 0)) &&
+            !SAFE_PLACEHOLDER_VALUE.test(trimmed) &&
+            !TS_TYPE_UNION.test(trimmed);
+          if (isRealValue) {
+            working = `${working.slice(0, qStart)}${MASK}${working.slice(valEnd)}`;
+            if (inFlowContext && !terminatedByFlow) {
+              return { text: working, enteredQuote: null, enteredFlowPlain: true };
+            }
+            SECRET_ASSIGNMENT_RE.lastIndex = qStart + MASK.length;
+            aMatch = SECRET_ASSIGNMENT_RE.exec(working);
+            continue;
+          }
         }
       }
     }
@@ -286,7 +332,7 @@ function scanLineAssignments(input: string, mode: RedactMode): { text: string; e
     SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
     aMatch = SECRET_ASSIGNMENT_RE.exec(working);
   }
-  return { text: working, enteredQuote: null };
+  return { text: working, enteredQuote: null, enteredFlowPlain: false };
 }
 
 /**
@@ -295,7 +341,7 @@ function scanLineAssignments(input: string, mode: RedactMode): { text: string; e
  * - YAML plain-scalar continuations across blank lines (YAML 1.2.2 folding rules) and single-line YAML scalars
  *   (including spaces and punctuation such as parentheses, semicolons, and commas in config/YAML mode),
  * - Single-line and multiline quoted/triple-quoted credential values (including after YAML tags/anchors and
- *   both quoted & unquoted follow-on credentials on closing lines),
+ *   both quoted & unquoted/wrapped follow-on credentials in YAML flow mappings),
  * - Unterminated values truncated at EOF/clip boundaries.
  * Always returns an array of the exact same length as `rawLines`.
  */
@@ -306,9 +352,11 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
     | { kind: "none" }
     | { kind: "yaml-block"; keyIndent: number; sourceMarker: string }
     | { kind: "yaml-plain"; keyIndent: number; sourceMarker: string }
+    | { kind: "flow-plain"; sourceMarker: string }
     | { kind: "quoted"; quote: QuoteDelimiter; sourceMarker: string };
 
   let state: MultilineState = { kind: "none" };
+  let flowDepth = 0;
 
   for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
     const rawLine = rawLines[lineIdx]!;
@@ -317,6 +365,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
 
     if (isDiff && DIFF_HEADER_LINE.test(line)) {
       state = { kind: "none" };
+      flowDepth = 0;
       outLines.push(rawLine);
       continue;
     }
@@ -350,16 +399,46 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
         continue;
       }
       state = { kind: "none" };
+    } else if (state.kind === "flow-plain") {
+      if (body.trim() === "") {
+        outLines.push(rawLine);
+        continue;
+      }
+      const { ws } = indentInfo(body);
+      const termIdx = findFlowTerminatorIndex(body);
+      if (termIdx !== -1) {
+        const tail = body.slice(termIdx);
+        const tailDepth = Math.max(flowDepth, 1);
+        const scannedTail = scanLineAssignments(tail, mode, tailDepth);
+        outLines.push(`${marker}${ws}${MASK}${scannedTail.text}${cr}`);
+        flowDepth = updateFlowDepth(flowDepth, scannedTail.text);
+        if (scannedTail.enteredQuote) {
+          state = { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker };
+        } else if (scannedTail.enteredFlowPlain) {
+          state = { kind: "flow-plain", sourceMarker: marker };
+        } else {
+          state = { kind: "none" };
+        }
+      } else {
+        outLines.push(`${marker}${ws}${MASK}${cr}`);
+      }
+      continue;
     } else if (state.kind === "quoted") {
       const { ws } = indentInfo(body);
       const closeIdx = findClosingQuoteIndex(body, 0, state.quote);
       if (closeIdx !== -1) {
         const tail = body.slice(closeIdx + state.quote.length);
-        const scannedTail = scanLineAssignments(tail, mode);
+        const tailDepth = flowDepth > 0 || tail.trimStart().startsWith(",") ? Math.max(flowDepth, 1) : 0;
+        const scannedTail = scanLineAssignments(tail, mode, tailDepth);
         outLines.push(`${marker}${ws}${MASK}${state.quote}${scannedTail.text}${cr}`);
-        state = scannedTail.enteredQuote
-          ? { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker }
-          : { kind: "none" };
+        flowDepth = updateFlowDepth(flowDepth, scannedTail.text);
+        if (scannedTail.enteredQuote) {
+          state = { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker };
+        } else if (scannedTail.enteredFlowPlain) {
+          state = { kind: "flow-plain", sourceMarker: marker };
+        } else {
+          state = { kind: "none" };
+        }
       } else {
         outLines.push(`${marker}${ws}${MASK}${cr}`);
       }
@@ -368,7 +447,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
 
     // State 0: inspect YAML key-at-line-start constructs first using forward-only tag/anchor scanning.
     const yamlKeyMatch = YAML_KEY_PREFIX_RE.exec(body);
-    if (yamlKeyMatch) {
+    if (yamlKeyMatch && flowDepth === 0) {
       const keyIndent = yamlKeyIndent(body);
       const afterColon = yamlKeyMatch[0].length;
       const nextIsIndented = hasIndentedPlainContinuation(rawLines, lineIdx, keyIndent, isDiff, marker);
@@ -404,10 +483,16 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       }
     }
 
-    const scanned = scanLineAssignments(body, mode);
+    const scanned = scanLineAssignments(body, mode, flowDepth);
+    flowDepth = updateFlowDepth(flowDepth, scanned.text);
     if (scanned.enteredQuote) {
       outLines.push(`${marker}${scanned.text}${cr}`);
       state = { kind: "quoted", quote: scanned.enteredQuote, sourceMarker: marker };
+      continue;
+    }
+    if (scanned.enteredFlowPlain) {
+      outLines.push(`${marker}${scanned.text}${cr}`);
+      state = { kind: "flow-plain", sourceMarker: marker };
       continue;
     }
 

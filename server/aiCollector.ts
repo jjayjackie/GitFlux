@@ -500,6 +500,7 @@ type VerifiedOpenResult =
   | { kind: "symlink"; abs: string }
   | { kind: "outside" }
   | { kind: "missing" }
+  | { kind: "unreadable" }
   | { kind: "other" };
 
 /**
@@ -517,8 +518,10 @@ async function openVerifiedRegularFile(cwd: string, repoPath: string): Promise<V
   let before: Stats;
   try {
     before = await lstat(abs);
-  } catch {
-    return { kind: "missing" };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
+    return { kind: "unreadable" };
   }
   if (before.isSymbolicLink()) return { kind: "symlink", abs };
   if (!before.isFile()) return { kind: "other" };
@@ -551,8 +554,8 @@ async function openVerifiedRegularFile(cwd: string, repoPath: string): Promise<V
     await fd?.close().catch(() => {});
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ELOOP") return { kind: "symlink", abs };
-    if (code === "ENOENT") return { kind: "missing" };
-    return { kind: "other" };
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
+    return { kind: "unreadable" };
   }
 }
 
@@ -797,41 +800,66 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   fingerprintHash.update(rawHashOut.stdout);
 
   // Stream-hash complete working-tree file contents (and exact symlink targets) through the verified O_NOFOLLOW
-  // descriptor where `git diff --raw` prints 0000..., so same-length edits anywhere in a file (even in the middle
-  // of lines longer than the patch read budget) invalidate stale suggestions. Files over 32 MiB mark the fingerprint
-  // incomplete (`""`) so Apply prompts for explicit confirmation instead of silently trusting a partial sample.
-  const FINGERPRINT_FULL_HASH_MAX_BYTES = 32 * 1024 * 1024;
+  // descriptor where `git diff --raw` prints 0000..., subject to per-file (16 MiB) and aggregate (32 MiB) budgets.
+  // Any unreadable entry, failed readlink, premature EOF / concurrent size change, truncated untracked status list,
+  // or exceeded byte budget marks verification incomplete (`""`) and stops hashing immediately so generation still
+  // retains bounded diff evidence while Apply prompts for explicit confirmation.
+  const FINGERPRINT_FULL_HASH_MAX_BYTES = 16 * 1024 * 1024;
+  const FINGERPRINT_TOTAL_MAX_BYTES = 32 * 1024 * 1024;
   const FINGERPRINT_CHUNK_BYTES = 64 * 1024;
-  let fingerprintIncomplete = false;
+  let fingerprintIncomplete = includeUntracked && statusCut;
+  let totalFingerprintBytes = 0;
+
   const contentFingerprint = async (repoPath: string): Promise<string> => {
+    if (fingerprintIncomplete) return "skipped";
     remainingMs();
+    if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
-    if (opened.kind === "outside") return "outside";
     if (opened.kind === "missing") return "missing";
     if (opened.kind === "symlink") {
-      const target = await readlink(opened.abs).catch(() => "");
-      return `L:${target}`;
+      try {
+        const target = await readlink(opened.abs);
+        return `L:${target}`;
+      } catch {
+        fingerprintIncomplete = true;
+        return "unreadable";
+      }
     }
-    if (opened.kind !== "file") return "other";
+    if (opened.kind !== "file") {
+      fingerprintIncomplete = true;
+      return opened.kind;
+    }
     const { fd, stat: info } = opened;
     try {
-      if (info.size > FINGERPRINT_FULL_HASH_MAX_BYTES) {
+      if (info.size > FINGERPRINT_FULL_HASH_MAX_BYTES || totalFingerprintBytes + info.size > FINGERPRINT_TOTAL_MAX_BYTES) {
         fingerprintIncomplete = true;
         return "oversized";
       }
+      totalFingerprintBytes += info.size;
       const hash = createHash("sha1");
       hash.update(`${info.size}:`);
       const buf = Buffer.allocUnsafe(Math.min(Math.max(info.size, 1), FINGERPRINT_CHUNK_BYTES));
       let offset = 0;
       while (offset < info.size) {
+        remainingMs();
+        if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
         const toRead = Math.min(buf.length, info.size - offset);
         const { bytesRead } = await fd.read(buf, 0, toRead, offset);
-        if (bytesRead <= 0) break;
+        if (bytesRead <= 0) {
+          fingerprintIncomplete = true;
+          return "incomplete";
+        }
         hash.update(buf.subarray(0, bytesRead));
         offset += bytesRead;
       }
+      const postStat = await fd.stat();
+      if (offset !== info.size || postStat.size !== info.size) {
+        fingerprintIncomplete = true;
+        return "incomplete";
+      }
       return `F:${info.size}:${hash.digest("hex")}`;
-    } catch {
+    } catch (error) {
+      if (isGitError(error)) throw error;
       fingerprintIncomplete = true;
       return "unreadable";
     } finally {
@@ -839,8 +867,9 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     }
   };
 
-  if (includeUntracked) {
+  if (includeUntracked && !fingerprintIncomplete) {
     for (const entry of allEntries) {
+      if (fingerprintIncomplete) break;
       if (entry.untracked && !options.includeUntrackedContent) {
         // Opted-out untracked files appear in the manifest by path only; never open/hash their bodies.
         fingerprintHash.update(`U:${entry.status}:${entry.path}\0`);

@@ -8,7 +8,7 @@
 // and disconnect/reconnect idempotency.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -2248,7 +2248,7 @@ test("ai Round 8 hardening: YAML punctuation passphrases (tracked & untracked), 
     ].join("\n") + "\n",
   );
   // 2. P0 #1 + P0 #2: Untracked YAML with punctuated passphrase + flow mapping whose closing line carries an
-  //    UNQUOTED second `api_key` credential alongside an adjacent public field.
+  //    UNQUOTED second `api_key` credential wrapping across lines before its flow delimiter, alongside a public field.
   repo.write(
     "config/untracked-flow.yaml",
     [
@@ -2257,7 +2257,8 @@ test("ai Round 8 hardening: YAML punctuation passphrases (tracked & untracked), 
       "  public_untracked: KEEP_UNTRACKED_PUBLIC",
       "flow: {",
       '  client_secret: "FLOW_HEAD_SECRET_111',
-      '    FLOW_TAIL_SECRET_222", api_key: UNQUOTED_CLOSING_FLOW_KEY_888, public_flow: KEEP_FLOW_PUBLIC',
+      '    FLOW_TAIL_SECRET_222", api_key: UNQUOTED_CLOSING_WRAP_PART_1',
+      "    UNQUOTED_CLOSING_WRAP_PART_2, public_flow: KEEP_FLOW_PUBLIC",
       "}",
     ].join("\n") + "\n",
   );
@@ -2291,7 +2292,8 @@ test("ai Round 8 hardening: YAML punctuation passphrases (tracked & untracked), 
       "untracked-paren",
       "FLOW_HEAD_SECRET_111",
       "FLOW_TAIL_SECRET_222",
-      "UNQUOTED_CLOSING_FLOW_KEY_888",
+      "UNQUOTED_CLOSING_WRAP_PART_1",
+      "UNQUOTED_CLOSING_WRAP_PART_2",
     ]) {
       assert.equal(prompt1.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
     }
@@ -2316,5 +2318,79 @@ test("ai Round 8 hardening: YAML punctuation passphrases (tracked & untracked), 
     );
   } finally {
     plugin.stop();
+  }
+
+  // 4. Round 9 P1: Unreadable opted-in untracked file produces empty fingerprint `""` (triggers Apply confirmation).
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    const unreadableRepo = repository(t);
+    unreadableRepo.write("app.ts", "export const a = 1;\n");
+    unreadableRepo.commit("init");
+    unreadableRepo.write("app.ts", "export const a = 2;\n");
+    const unreadablePath = join(unreadableRepo.cwd, "unreadable-note.txt");
+    writeFileSync(unreadablePath, "cannot read me\n", "utf8");
+    chmodSync(unreadablePath, 0o000);
+    t.after(() => {
+      try {
+        chmodSync(unreadablePath, 0o600);
+      } catch {
+        // best-effort cleanup
+      }
+    });
+    const fakeUnreadable = createFakePaseo();
+    const pUnreadable = startPlugin({ paseo: fakeUnreadable.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+    try {
+      const ctx = await pUnreadable.call(aiCommitContextRpc, {
+        cwd: unreadableRepo.cwd,
+        scope: "all",
+        amend: false,
+        includeUntrackedContent: true,
+      });
+      assert.equal(ctx.fingerprint, "", "unreadable opted-in untracked file must mark fingerprint incomplete");
+    } finally {
+      pUnreadable.stop();
+    }
+  }
+
+  // 5. Round 9 P1: Aggregate worktree hash budget (32 MiB) stops hashing once exceeded (3 x 11 MiB files, each under
+  //    the 16 MiB per-file limit), returns empty fingerprint `""`, and still delivers bounded diff evidence on generate.
+  const aggRepo = repository(t);
+  aggRepo.write("src/app.ts", "export const version = 1;\n");
+  aggRepo.commit("init");
+  aggRepo.write("src/app.ts", "export const version = 2; // AGG_BUDGET_TRACKED_DIFF_SURVIVES\n");
+  const elevenMib = Buffer.alloc(11 * 1024 * 1024, 0x61);
+  for (let i = 1; i <= 3; i++) {
+    writeFileSync(join(aggRepo.cwd, `blob-${i}.dat`), elevenMib);
+  }
+  const fakeAgg = createFakePaseo();
+  const pAgg = startPlugin({ paseo: fakeAgg.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const ctx = await pAgg.call(aiCommitContextRpc, {
+      cwd: aggRepo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+    assert.equal(ctx.fingerprint, "", "exceeding aggregate 32 MiB fingerprint budget must return empty incomplete fingerprint");
+
+    const sub = pAgg.subscribe(aiGenerateCommitSub, {
+      cwd: aggRepo.cwd,
+      requestId: "req-r9-agg-budget",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const result = sub.events.find((e) => e.type === "result");
+    assert.ok(result && result.type === "result");
+    assert.equal(result.fingerprint, "");
+    const aggPrompt = String(fakeAgg.calls[0]?.options.prompt ?? "");
+    assert.ok(
+      aggPrompt.includes("AGG_BUDGET_TRACKED_DIFF_SURVIVES"),
+      "generation must still retain bounded diff evidence when aggregate fingerprint budget is exceeded",
+    );
+  } finally {
+    pAgg.stop();
   }
 });
