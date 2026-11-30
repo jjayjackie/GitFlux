@@ -132,6 +132,12 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(out.includes("abc123def456ghi789"), false);
   assert.ok(out.includes('"token": "placeholder"'));
   assert.ok(out.includes("token: true"));
+
+  // Truncated/unterminated PEM blocks and quoted secrets crossing a cutoff boundary must still be redacted.
+  const truncatedPem = `${"-".repeat(5)}BEGIN PRIVATE KEY${"-".repeat(5)}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw`;
+  assert.equal(redactContent(truncatedPem).includes("MIIEvQIBADAN"), false);
+  const truncatedQuoted = '{"api_key": "super-secret-value-cut-before-closing';
+  assert.equal(redactContent(truncatedQuoted).includes("super-secret-value"), false);
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

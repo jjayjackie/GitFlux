@@ -6,7 +6,7 @@
 // redacts secrets with `redact()`, and computes a content-sensitive SHA-1 fingerprint so stale suggestions are detected.
 
 import { createHash } from "node:crypto";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, readlink } from "node:fs/promises";
 import { basename } from "node:path";
 import {
   AI_COLLECT_TIMEOUT_MS,
@@ -166,6 +166,20 @@ function parseNumstatZ(output: string): Map<string, { additions?: number; deleti
 }
 
 /** Streams one file's literal-path unified diff up to `charCap`, stopping git early if the file is huge. */
+/** Clips already-redacted text cleanly to `cap` (preferring a newline boundary) and re-redacts any split edge. */
+function clipRedactedText(rawText: string, cap: number): { text: string; clipped: boolean } {
+  const safe = redactContent(rawText);
+  if (safe.length <= cap) return { text: safe, clipped: false };
+  const slice = safe.slice(0, cap);
+  const lastNewline = slice.lastIndexOf("\n");
+  const bounded = lastNewline > Math.floor(cap / 2) ? slice.slice(0, lastNewline) : slice;
+  return { text: redactContent(bounded), clipped: true };
+}
+
+/**
+ * Streams a single tracked file's patch from Git, stopping once we have read enough lines past `charCap` to redact
+ * credentials safely before clipping, so oversized diffs never hit OUTPUT_TOO_LARGE or leak partial credentials.
+ */
 async function streamFilePatch(
   tools: GitTools,
   diffBaseArgs: readonly string[],
@@ -176,6 +190,7 @@ async function streamFilePatch(
 ): Promise<{ text: string; truncated: boolean }> {
   const literalPaths = entry.from && entry.from !== entry.path ? [entry.from, entry.path] : [entry.path];
   const args = ["-c", "core.quotepath=false", "--literal-pathspecs", ...diffBaseArgs, "-U3", "--", ...literalPaths];
+  const readBudget = charCap + 2_048;
   const lines: string[] = [];
   let chars = 0;
   let clipped = false;
@@ -184,15 +199,13 @@ async function streamFilePatch(
       kind: "read",
       delimiter: "\n",
       timeoutMs: remainingMs(),
-      maxBytes: Math.max(AI_FILE_PATCH_MAX_BYTES, charCap * 4),
+      maxBytes: Math.max(AI_FILE_PATCH_MAX_BYTES, readBudget * 4),
       signal,
       onRecord: (rawLine) => {
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
         if (line.startsWith("index ") && lines.length <= 2) return true;
         const nextChars = chars + line.length + 1;
-        if (nextChars > charCap) {
-          const room = Math.max(0, charCap - chars);
-          if (room > 0) lines.push(line.slice(0, room));
+        if (nextChars > readBudget) {
           clipped = true;
           return false;
         }
@@ -210,7 +223,9 @@ async function streamFilePatch(
     }
   }
   const joined = lines.join("\n").trimEnd();
-  return { text: joined, truncated: clipped };
+  if (!joined) return { text: "", truncated: clipped };
+  const result = clipRedactedText(joined, charCap);
+  return { text: result.text, truncated: clipped || result.clipped };
 }
 
 /** Safely reads an untracked regular file inside `cwd`, skipping symlinks and binary files. */
@@ -408,26 +423,60 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   }
 
   const fingerprintHash = createHash("sha1");
-  fingerprintHash.update(`${resolvedScope}\0${status.head ?? ""}\0${status.branch ?? ""}\0`);
+  fingerprintHash.update(`${resolvedScope}\0${status.head ?? ""}\0${status.branch ?? ""}\0${options.includeUntrackedContent ? "1" : "0"}\0`);
   fingerprintHash.update(rawHashOut.stdout);
 
-  // Include file mtime+size for working-tree files (where `git diff --raw` prints 0000... for the worktree side)
-  // so fingerprints stay identical between `includePatches: false` and `includePatches: true` AND detect edits.
-  const statForFingerprint = async (repoPath: string): Promise<string> => {
+  // Hash bounded file contents (and exact symlink targets) for working-tree files where `git diff --raw` prints
+  // 0000... so same-size edits with preserved mtime and symlink target changes always produce a fresh fingerprint.
+  const FINGERPRINT_SAMPLE_BYTES = Math.max(BINARY_SNIFF_BYTES, AI_FILE_MAX_CHARS * 2);
+  const FINGERPRINT_TAIL_BYTES = 4_096;
+  const contentFingerprint = async (repoPath: string): Promise<string> => {
     remainingMs();
+    let abs: string;
     try {
-      const abs = await resolveInside(tools.cwd, repoPath, { real: true, followLast: false });
-      const info = await lstat(abs);
-      if (info.isFile() && !info.isSymbolicLink()) return `${info.size}:${Math.trunc(info.mtimeMs)}`;
-      return info.isSymbolicLink() ? "symlink" : "other";
+      abs = await resolveInside(tools.cwd, repoPath, { real: true, followLast: false });
+    } catch {
+      return "outside";
+    }
+    let info;
+    try {
+      info = await lstat(abs);
     } catch {
       return "missing";
+    }
+    if (info.isSymbolicLink()) {
+      const target = await readlink(abs).catch(() => "");
+      return `L:${target}`;
+    }
+    if (!info.isFile()) return "other";
+    let fd;
+    try {
+      fd = await open(abs, "r");
+      const hash = createHash("sha1");
+      hash.update(`${info.size}:`);
+      const headLen = Math.min(info.size, FINGERPRINT_SAMPLE_BYTES);
+      if (headLen > 0) {
+        const buf = Buffer.alloc(headLen);
+        const { bytesRead } = await fd.read(buf, 0, headLen, 0);
+        hash.update(buf.subarray(0, bytesRead));
+      }
+      if (info.size > FINGERPRINT_SAMPLE_BYTES) {
+        const tailLen = Math.min(FINGERPRINT_TAIL_BYTES, info.size - FINGERPRINT_SAMPLE_BYTES);
+        const tailBuf = Buffer.alloc(tailLen);
+        const { bytesRead } = await fd.read(tailBuf, 0, tailLen, info.size - tailLen);
+        hash.update(tailBuf.subarray(0, bytesRead));
+      }
+      return `F:${info.size}:${hash.digest("hex")}`;
+    } catch {
+      return "unreadable";
+    } finally {
+      await fd?.close().catch(() => {});
     }
   };
 
   if (includeUntracked) {
     for (const entry of allEntries) {
-      fingerprintHash.update(`W:${entry.status}:${entry.path}:${await statForFingerprint(entry.path)}\0`);
+      fingerprintHash.update(`W:${entry.status}:${entry.path}:${await contentFingerprint(entry.path)}\0`);
     }
   }
 
@@ -516,10 +565,10 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
           filesSummarized++;
           continue;
         }
-        const rawPreview = redactContent(preview.content);
         const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
-        const clipped = rawPreview.length > cap ? `${rawPreview.slice(0, cap)}\n... [truncated]` : rawPreview;
-        if (rawPreview.length > cap) truncated = true;
+        const bounded = clipRedactedText(preview.content, cap);
+        const clipped = bounded.clipped ? `${bounded.text}\n... [truncated]` : bounded.text;
+        if (bounded.clipped) truncated = true;
         const formatted = [
           `diff --git a/${entry.path} b/${entry.path}`,
           entry.note ? `file (${entry.note})` : "new file (untracked)",
@@ -544,14 +593,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
           filesSummarized++;
           continue;
         }
-        const safePatch = redactContent(streamed.text);
-        const clipped =
-          safePatch.length > cap
-            ? `${safePatch.slice(0, cap)}\n... [truncated]`
-            : streamed.truncated
-              ? `${safePatch}\n... [truncated]`
-              : safePatch;
-        if (safePatch.length > cap) truncated = true;
+        const clipped = streamed.truncated ? `${streamed.text}\n... [truncated]` : streamed.text;
         diffBlocks.push(clipped);
         remainingBudget -= clipped.length;
         filesIncluded++;

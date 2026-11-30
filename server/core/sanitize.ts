@@ -53,6 +53,10 @@ const PEM_PRIVATE_KEY = new RegExp(
   `${PEM_EDGE}BEGIN [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}[\\s\\S]*?${PEM_EDGE}END [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}`,
   "g",
 );
+const PEM_UNTERMINATED = new RegExp(
+  `${PEM_EDGE}BEGIN [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}[\\s\\S]*$`,
+  "g",
+);
 const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{35}\b/g;
 const STRIPE_KEY = /\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g;
@@ -65,6 +69,12 @@ const SECRET_FIELD_NAME =
 const QUOTED_SECRET_ASSIGNMENT = new RegExp(
   `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]{4,256})\\2`,
   "gi",
+);
+
+// Handles quoted secret assignments clipped mid-value (no closing quote on the line).
+const QUOTED_SECRET_UNTERMINATED = new RegExp(
+  `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]+)$`,
+  "gim",
 );
 
 const UNQUOTED_YAML_ENV_SECRET = new RegExp(
@@ -91,6 +101,7 @@ export function redact(text: string): string {
 export function redactContent(text: string): string {
   if (text === "") return text;
   let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
+  out = out.replace(PEM_UNTERMINATED, `[REDACTED PRIVATE KEY ${MASK}]`);
   out = redact(out);
   out = out.replace(JWT_TOKEN, MASK);
   out = out.replace(GOOGLE_API_KEY, MASK);
@@ -99,6 +110,11 @@ export function redactContent(text: string): string {
     const trimmed = value.trim();
     if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
     return `${prefix}${quote}${MASK}${quote}`;
+  });
+  out = out.replace(QUOTED_SECRET_UNTERMINATED, (match, prefix: string, quote: string, value: string) => {
+    const trimmed = value.trim();
+    if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
+    return `${prefix}${quote}${MASK}`;
   });
   out = out.replace(UNQUOTED_YAML_ENV_SECRET, (match, lead: string, key: string, sep: string, value: string) => {
     const trimmed = value.trim();
