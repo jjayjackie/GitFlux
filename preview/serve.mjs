@@ -223,7 +223,7 @@ function createPreviewFixturePaseo() {
       },
       timeline: {
         async refetch() {
-          return { items: [] };
+          return { entries: [] };
         },
       },
       async archive() {
@@ -259,10 +259,25 @@ function createPreviewFixturePaseo() {
           requestId: "preview",
         };
       },
+      async listModes(provider) {
+        return {
+          provider,
+          modes:
+            provider === "codex"
+              ? [{ id: "auto", label: "Default Permissions" }]
+              : [{ id: "read-only", label: "Read-only" }],
+          error: null,
+          fetchedAt: new Date().toISOString(),
+          requestId: "preview",
+        };
+      },
     },
     config: {
       async get() {
-        return { requestId: "preview", config: {} };
+        return {
+          requestId: "preview",
+          config: { providerOverrides: { openrouter: { extends: "opencode" } } },
+        };
       },
     },
     workspaces: {

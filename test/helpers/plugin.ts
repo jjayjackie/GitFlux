@@ -53,6 +53,7 @@ export interface Plugin {
     contract: PluginSubscriptionContract<I, E>,
     input: ZodInput<I>,
     onEvent?: (event: ZodOutput<E>) => void,
+    options?: { preAborted?: boolean },
   ): SubscribeTestResult<ZodOutput<E>>;
   /** Wire names of the RPCs with a handler. */
   names(): string[];
@@ -149,12 +150,14 @@ export function startPlugin(options: StartOptions = {}): Plugin {
       contract: PluginSubscriptionContract<I, E>,
       input: ZodInput<I>,
       onEvent?: (event: ZodOutput<E>) => void,
+      options?: { preAborted?: boolean },
     ): SubscribeTestResult<ZodOutput<E>> {
       const entry = subscriptions.get(contract.name);
       if (entry === undefined) throw new Error(`No subscription handler for ${contract.name}`);
       const parsed = (contract.input as ZodType).safeParse(input);
       if (!parsed.success) throw new Error(parsed.error.message);
       const controller = new AbortController();
+      if (options?.preAborted) controller.abort();
       const events: ZodOutput<E>[] = [];
       const push = async (rawEvent: unknown) => {
         if (controller.signal.aborted) return;

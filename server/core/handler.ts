@@ -211,9 +211,11 @@ export function handleSubscription<I extends ZodType, E extends ZodType>(
 
   register.call(server, contract, async (input: unknown, rawContext: PluginSubscriptionContext<unknown>) => {
     try {
+      if (rawContext.signal.aborted) return;
       let cwd = "";
       if (mode === "repo") cwd = await assertRepoRoot(cwdOf(input));
       else if (mode === "workspace") cwd = await assertWorkspaceDir(cwdOf(input));
+      if (rawContext.signal.aborted) return;
       const tools = bindTools(cwd, options.kind, deps.deadlines);
       const ctx: SubscriptionHandlerContext<E> = {
         ...tools,
