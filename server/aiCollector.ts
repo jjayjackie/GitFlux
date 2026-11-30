@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { Stats } from "node:fs";
-import { lstat, open, readlink } from "node:fs/promises";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
@@ -27,7 +27,7 @@ import type { PromptFileEntry } from "./aiPrompt.ts";
 import { GitError, isGitError } from "./core/errors.ts";
 import type { GitTools } from "./core/exec.ts";
 import { redactContent, redactFileLines, type RedactMode } from "./core/sanitize.ts";
-import { resolveInside } from "./core/validate.ts";
+import { realOrSelf, resolveInside, samePathText } from "./core/validate.ts";
 import { parseStatusRecords, readPorcelain } from "./repo.ts";
 
 // --- pure path classifiers & scope resolution (unit-tested) ---------------------------------------
@@ -561,9 +561,25 @@ async function openVerifiedRegularFile(cwd: string, repoPath: string): Promise<V
   }
 }
 
+const OPEN_DIR_NOFOLLOW_FLAGS =
+  typeof fsConstants.O_DIRECTORY === "number" && process.platform !== "win32"
+    ? fsConstants.O_RDONLY |
+      fsConstants.O_DIRECTORY |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0)
+    : null;
+
+export interface NestedDirectoryHooks {
+  /** Test-only hook invoked after initial directory pinning, before `.git` metadata lookup. */
+  afterPin?: () => Promise<void>;
+  /** Test-only hook invoked after `.git` marker check, before invoking `git -C`. */
+  beforeGitRead?: () => Promise<void>;
+  /** Test-only hook invoked after `git -C` completes, before final identity verification. */
+  afterGitRead?: () => Promise<void>;
+}
+
 /**
  * Directory-only verification helper for opted-out untracked directory entries (`path/`):
- * uses `resolveInside` + `lstat` ONLY — never calls `open()` or `readlink()` — so a concurrent
+ * uses `resolveInside` + `lstat` ONLY — never calls `open()` on regular files or `readlink()` — so a concurrent
  * directory-to-file or directory-to-symlink swap can never bypass the untracked-content opt-out.
  */
 export async function inspectDirectoryOnly(
@@ -586,6 +602,154 @@ export async function inspectDirectoryOnly(
   }
   if (!st.isDirectory()) return { kind: "type-changed" };
   return { kind: "directory", abs };
+}
+
+/**
+ * Pins a directory inside `cwd` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on POSIX, `lstat` on Windows) so regular
+ * files and symlinks can never be opened, then checks `.git` and reads nested `HEAD` OID while re-verifying
+ * directory identity (`dev`/`ino`, live `nlink > 0`, canonical `show-toplevel`) across every phase — including
+ * before accepting `D:plain` after `ENOENT`. Any disappearance, symlink swap, or directory replacement returns
+ * `{ ok: false }` fail-closed so Apply prompts for explicit confirmation.
+ */
+export async function fingerprintNestedDirectory(
+  cwd: string,
+  repoPath: string,
+  runRead: (args: readonly string[], allowExit?: readonly number[]) => Promise<{ stdout: string }>,
+  signal?: AbortSignal,
+  hooks?: NestedDirectoryHooks,
+): Promise<{ ok: true; token: string } | { ok: false; token: string }> {
+  let abs: string;
+  try {
+    abs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
+  } catch {
+    return { ok: false, token: "outside" };
+  }
+
+  let dirFd: FileHandle | undefined;
+  let pinnedStat: Stats;
+  try {
+    if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
+      dirFd = await open(abs, OPEN_DIR_NOFOLLOW_FLAGS);
+      pinnedStat = await dirFd.stat();
+      if (!pinnedStat.isDirectory() || pinnedStat.isSymbolicLink()) {
+        return { ok: false, token: "type-changed" };
+      }
+    } else {
+      pinnedStat = await lstat(abs);
+      if (!pinnedStat.isDirectory() || pinnedStat.isSymbolicLink()) {
+        return { ok: false, token: "type-changed" };
+      }
+    }
+
+    const expectedRealAbs = await realpath(abs);
+    const verifyIdentity = async (): Promise<boolean> => {
+      let postAbs: string;
+      let postSt: Stats;
+      try {
+        postAbs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
+        postSt = await lstat(postAbs);
+      } catch {
+        return false;
+      }
+      if (postAbs !== abs || !postSt.isDirectory() || postSt.isSymbolicLink()) return false;
+      if ((pinnedStat.ino !== 0 || postSt.ino !== 0) && (pinnedStat.dev !== postSt.dev || pinnedStat.ino !== postSt.ino)) {
+        return false;
+      }
+      if (dirFd === undefined && pinnedStat.birthtimeMs !== postSt.birthtimeMs) {
+        return false;
+      }
+      if (dirFd !== undefined) {
+        try {
+          const live = await dirFd.stat();
+          if (!live.isDirectory() || live.nlink === 0 || live.dev !== postSt.dev || live.ino !== postSt.ino) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      try {
+        const currentReal = await realpath(postAbs);
+        if (!samePathText(currentReal, expectedRealAbs)) return false;
+      } catch {
+        return false;
+      }
+      return true;
+    };
+
+    if (!(await verifyIdentity())) {
+      return { ok: false, token: "type-changed" };
+    }
+
+    if (hooks?.afterPin) await hooks.afterPin();
+
+    let hasGitMarker = false;
+    try {
+      const gitSt = await lstat(join(abs, ".git"));
+      if (gitSt.isSymbolicLink()) {
+        return { ok: false, token: "type-changed" };
+      }
+      hasGitMarker = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOTDIR") {
+        return { ok: false, token: "type-changed" };
+      }
+      if (code !== "ENOENT") {
+        return { ok: false, token: "dir-unreadable" };
+      }
+    }
+
+    if (!hasGitMarker) {
+      // Re-verify pinned directory identity before accepting `D:plain`: if the directory disappeared or was
+      // swapped during `lstat(.git)`, `ENOENT` must fail closed instead of returning a complete fingerprint.
+      if (!(await verifyIdentity())) {
+        return { ok: false, token: "type-changed" };
+      }
+      return { ok: true, token: "D:plain" };
+    }
+
+    if (hooks?.beforeGitRead) await hooks.beforeGitRead();
+    if (!(await verifyIdentity())) {
+      return { ok: false, token: "type-changed" };
+    }
+
+    try {
+      const topAndPrefix = (await runRead(["-C", abs, "rev-parse", "--show-toplevel", "--show-prefix"])).stdout;
+      const [rawTop = "", rawPrefix = ""] = topAndPrefix.split(/\r?\n/);
+      const trimmedTop = rawTop.trim();
+      const trimmedPrefix = rawPrefix.trim();
+      if (!trimmedTop) return { ok: false, token: "dir-unreadable" };
+      if (trimmedPrefix !== "") {
+        if (!(await verifyIdentity())) return { ok: false, token: "type-changed" };
+        return { ok: true, token: "D:plain" };
+      }
+      const gitRealTop = await realOrSelf(trimmedTop);
+      if (!samePathText(gitRealTop, expectedRealAbs)) {
+        return { ok: false, token: "type-changed" };
+      }
+
+      // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
+      // or safe.directory refusal) throws and marks the fingerprint incomplete fail-closed.
+      const nestedHead = (await runRead(["-C", abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout.trim();
+      if (hooks?.afterGitRead) await hooks.afterGitRead();
+      if (!(await verifyIdentity())) {
+        return { ok: false, token: "type-changed" };
+      }
+      return { ok: true, token: nestedHead ? `D:${nestedHead}` : "D:unborn" };
+    } catch (error) {
+      if (signal?.aborted || (isGitError(error) && error.code === "TIMEOUT")) throw error;
+      return { ok: false, token: "dir-unreadable" };
+    }
+  } catch (error) {
+    if (signal?.aborted || (isGitError(error) && error.code === "TIMEOUT")) throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOTDIR" || code === "ELOOP") return { ok: false, token: "type-changed" };
+    if (code === "ENOENT") return { ok: false, token: "missing" };
+    return { ok: false, token: "dir-unreadable" };
+  } finally {
+    await dirFd?.close().catch(() => {});
+  }
 }
 
 /** Safely reads an untracked regular file inside `cwd`, skipping symlinks and binary files. */
@@ -839,53 +1003,13 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   let fingerprintIncomplete = includeUntracked && statusCut;
   let totalFingerprintBytes = 0;
 
-  const hashNestedDirectory = async (abs: string): Promise<string> => {
-    // If this directory is a nested Git repository or submodule (contains `.git`), include its exact `HEAD` OID
-    // because Commit All stages it as a gitlink pointing at `HEAD`.
-    let hasGitMarker = false;
-    try {
-      await lstat(join(abs, ".git"));
-      hasGitMarker = true;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOTDIR") {
-        // Directory was replaced by a non-directory concurrently: fail closed without reading it.
-        fingerprintIncomplete = true;
-        return "type-changed";
-      }
-      if (code !== "ENOENT") {
-        fingerprintIncomplete = true;
-        return "dir-unreadable";
-      }
-    }
-    if (!hasGitMarker) return "D:plain";
-    try {
-      // Confirm `abs` itself is a valid Git repository root (not walking up to the parent repo).
-      const prefix = (await runRead(["-C", abs, "rev-parse", "--show-prefix"])).stdout.trim();
-      if (prefix !== "") return "D:plain";
-      // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
-      // or safe.directory refusal) throws and marks the fingerprint incomplete fail-closed.
-      const nestedHead = (await runRead(["-C", abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout.trim();
-      return nestedHead ? `D:${nestedHead}` : "D:unborn";
-    } catch (error) {
-      if (signal?.aborted || (isGitError(error) && error.code === "TIMEOUT")) throw error;
-      fingerprintIncomplete = true;
-      return "dir-unreadable";
-    }
-  };
-
   const directoryOnlyFingerprint = async (repoPath: string): Promise<string> => {
     if (fingerprintIncomplete) return "skipped";
     remainingMs();
     if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
-    const inspected = await inspectDirectoryOnly(tools.cwd, repoPath);
-    if (inspected.kind !== "directory") {
-      // Directory disappeared or changed type (e.g. replaced by a regular file or symlink) after `git status`:
-      // mark verification incomplete without ever opening or reading the replacement entry.
-      fingerprintIncomplete = true;
-      return inspected.kind;
-    }
-    return hashNestedDirectory(inspected.abs);
+    const res = await fingerprintNestedDirectory(tools.cwd, repoPath, runRead, signal);
+    if (!res.ok) fingerprintIncomplete = true;
+    return res.token;
   };
 
   const contentFingerprint = async (repoPath: string): Promise<string> => {
@@ -894,7 +1018,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
     if (opened.kind === "missing") return "missing";
-    if (opened.kind === "directory") return hashNestedDirectory(opened.abs);
+    if (opened.kind === "directory") return directoryOnlyFingerprint(repoPath);
     if (opened.kind === "symlink") {
       try {
         const target = await readlink(opened.abs);

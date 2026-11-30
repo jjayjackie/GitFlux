@@ -2693,3 +2693,86 @@ test("ai Round 11 hardening: commented-out credentials, spaced/Unicode public YA
     pOptOut.stop();
   }
 });
+
+test("ai Round 12 hardening: commented-out multiline YAML credentials, touching JS/TS line comments, and collection-key YAML block headers in outbound prompts", async (t) => {
+  const repo = repository(t);
+  repo.write("config/r12.yaml", "app:\n  name: demo\n");
+  repo.write("src/r12.ts", "export const ok = 0;\n");
+  repo.commit("seed");
+
+  repo.write(
+    "config/r12.yaml",
+    [
+      "app:",
+      "  name: demo",
+      "# password: |-",
+      "#   TRACKED_R12_COMMENTED_BLOCK_1",
+      "#   TRACKED_R12_COMMENTED_BLOCK_2",
+      "# harmless tracked r12 comment",
+      "[region, service]: |",
+      "  example json {",
+      "password: TRACKED_R12_COLL_HEAD, TRACKED_R12_COLL_AFTER_COMMA",
+      "public_after_coll: KEEP_R12_TRACKED_COLL",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/untracked-r12.yaml",
+    [
+      "# password: |-",
+      "#   UNTRACKED_R12_COMMENTED_BLOCK_1",
+      "#   UNTRACKED_R12_COMMENTED_BLOCK_2",
+      "# harmless untracked r12 comment",
+      "[region, service]: |",
+      "  example json {",
+      "password: UNTRACKED_R12_COLL_HEAD, UNTRACKED_R12_COLL_AFTER_COMMA",
+      "public_after_coll: KEEP_R12_UNTRACKED_COLL",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "src/r12.ts",
+    [
+      "export const ok = 1;// password: TRACKED_R12_TS_TOUCHING_SECRET",
+      'export const url = "https://example.com";// harmless ts r12 note',
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r12-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "TRACKED_R12_COMMENTED_BLOCK_1",
+      "TRACKED_R12_COMMENTED_BLOCK_2",
+      "TRACKED_R12_COLL_HEAD",
+      "TRACKED_R12_COLL_AFTER_COMMA",
+      "UNTRACKED_R12_COMMENTED_BLOCK_1",
+      "UNTRACKED_R12_COMMENTED_BLOCK_2",
+      "UNTRACKED_R12_COLL_HEAD",
+      "UNTRACKED_R12_COLL_AFTER_COMMA",
+      "TRACKED_R12_TS_TOUCHING_SECRET",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of [
+      "# harmless tracked r12 comment",
+      "KEEP_R12_TRACKED_COLL",
+      "# harmless untracked r12 comment",
+      "KEEP_R12_UNTRACKED_COLL",
+      "// harmless ts r12 note",
+    ]) {
+      assert.ok(prompt.includes(kept), `expected harmless comment or public field ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+});

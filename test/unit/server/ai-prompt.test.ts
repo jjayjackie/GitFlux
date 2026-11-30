@@ -1,12 +1,20 @@
 // Pure unit tests for AI commit prompt engineering, prompt-injection containment, output sanitization, and path filters.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AI_MANIFEST_FILES_MAX, AI_PROMPT_MAX, AI_SUBJECT_MAX, AI_USER_PROMPT_MAX_CHARS } from "../../../shared/limits.ts";
-import { inspectDirectoryOnly, isSensitiveEntry, isSensitivePath, isSummaryOnlyPath, resolveCommitScope } from "../../../server/aiCollector.ts";
+import {
+  fingerprintNestedDirectory,
+  inspectDirectoryOnly,
+  isSensitiveEntry,
+  isSensitivePath,
+  isSummaryOnlyPath,
+  resolveCommitScope,
+} from "../../../server/aiCollector.ts";
 import {
   AI_COMMIT_OUTPUT_SCHEMA,
   BASE_COMMIT_SYSTEM_PROMPT,
@@ -570,6 +578,101 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(Date.now() - tFlow < 1_000, "multiline flow lookahead across blank/comment lines must stay linear O(N)");
   assert.equal(manyFlowOut.includes("REAL_TAIL_FLOW_SECRET"), false);
   assert.ok(manyFlowOut.includes("public_tail: KEEP_TAIL_FLOW"));
+
+  // Round 12 P0 #1: Commented-out multiline YAML credentials (`# password: |-`, `# api_key:\n#   ...`,
+  // `# client_secret: example\n#   ...`) redact their entire indented bodies while preserving subsequent harmless comments.
+  const commentedMultilineYaml = [
+    "# harmless comment before",
+    "# password: |-",
+    "#   COMMENTED_BLOCK_SECRET_LINE_1",
+    "#   COMMENTED_BLOCK_SECRET_LINE_2",
+    "# harmless comment after block",
+    "# api_key:",
+    "#   COMMENTED_PLAIN_SECRET_LINE_1",
+    "# harmless comment after plain",
+    "# client_secret: example",
+    "#   COMMENTED_WRAPPED_SECRET_LINE_2",
+    "# harmless comment after wrapped",
+  ].join("\n");
+  const commentedMlOut = redactContent(commentedMultilineYaml, { mode: "config" });
+  for (const leaked of [
+    "COMMENTED_BLOCK_SECRET_LINE_1",
+    "COMMENTED_BLOCK_SECRET_LINE_2",
+    "COMMENTED_PLAIN_SECRET_LINE_1",
+    "COMMENTED_WRAPPED_SECRET_LINE_2",
+  ]) {
+    assert.equal(commentedMlOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${commentedMlOut}`);
+  }
+  assert.ok(commentedMlOut.includes("# harmless comment before"));
+  assert.ok(commentedMlOut.includes("# harmless comment after block"));
+  assert.ok(commentedMlOut.includes("# harmless comment after plain"));
+  assert.ok(commentedMlOut.includes("# harmless comment after wrapped"));
+  assert.equal(redactContent(commentedMlOut, { mode: "config" }), commentedMlOut, "commented multiline YAML redaction must be idempotent");
+
+  // Round 12 P0 #2: JS/TS line comments touching preceding statements (`;// password: ...`, `();//password: ...`)
+  // redact credentials while preserving URLs inside string literals and harmless comments.
+  const touchingCodeComments = [
+    "const x = 1;// password: TOUCHING_COMMENT_SECRET_111",
+    "doWork();//password: NO_SPACE_COMMENT_SECRET_222",
+    "run();// api_key: touching multi word passphrase",
+    'const url = "https://example.com";// harmless touching note',
+  ].join("\n");
+  const touchingOut = redactContent(touchingCodeComments, { mode: "code" });
+  for (const leaked of ["TOUCHING_COMMENT_SECRET_111", "NO_SPACE_COMMENT_SECRET_222", "touching multi word passphrase"]) {
+    assert.equal(touchingOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${touchingOut}`);
+  }
+  assert.ok(touchingOut.includes('const url = "https://example.com";// harmless touching note'));
+  assert.equal(redactContent(touchingOut, { mode: "code" }), touchingOut, "touching JS/TS comment redaction must be idempotent");
+
+  // Round 12 P0 #3: YAML collection keys (`[region, service]: |`, `{env: prod}: |-`, multiline `[\n...\n]: |`)
+  // isolate literal `{`/`[` in their block bodies so subsequent plain comma-containing passwords are fully redacted.
+  const collectionKeyPublicBlocks = [
+    "[region, service]: |",
+    "  example json {",
+    "password: COLL_HEAD_SECRET, COLL_AFTER_COMMA_SECRET",
+    "public_after_coll: KEEP_AFTER_COLL",
+    "{env: prod}: |-",
+    "  example array [",
+    "api_key: MAPKEY_HEAD_SECRET, MAPKEY_AFTER_COMMA_SECRET",
+    "public_after_mapkey: KEEP_AFTER_MAPKEY",
+    "[",
+    "  region,",
+    "  service",
+    "]: |",
+    "  multiline key json {",
+    "client_secret: MLCOLL_HEAD_SECRET, MLCOLL_AFTER_COMMA_SECRET",
+    "public_after_mlcoll: KEEP_AFTER_MLCOLL",
+  ].join("\n");
+  const collBlockOut = redactContent(collectionKeyPublicBlocks, { mode: "config" });
+  for (const leaked of [
+    "COLL_HEAD_SECRET",
+    "COLL_AFTER_COMMA_SECRET",
+    "MAPKEY_HEAD_SECRET",
+    "MAPKEY_AFTER_COMMA_SECRET",
+    "MLCOLL_HEAD_SECRET",
+    "MLCOLL_AFTER_COMMA_SECRET",
+  ]) {
+    assert.equal(collBlockOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${collBlockOut}`);
+  }
+  assert.ok(collBlockOut.includes("public_after_coll: KEEP_AFTER_COLL"));
+  assert.ok(collBlockOut.includes("public_after_mapkey: KEEP_AFTER_MAPKEY"));
+  assert.ok(collBlockOut.includes("public_after_mlcoll: KEEP_AFTER_MLCOLL"));
+  assert.equal(redactContent(collBlockOut, { mode: "config" }), collBlockOut, "collection-key public block redaction must be idempotent");
+
+  // Round 12 P1 #2: O(B + W) lookahead — thousands of skipped blank/comment lines before a deeply indented line
+  // must not re-scan the substantive line's indentation on every skipped line.
+  const wideIndentFlow = [
+    "flow: {",
+    ...Array.from({ length: 5_000 }, (_, i) => (i % 2 === 0 ? "" : "  # skipped comment")),
+    `${" ".repeat(50_000)}api_key: WIDE_INDENT_SECRET,`,
+    "  public_wide: KEEP_WIDE_INDENT",
+    "}",
+  ].join("\n");
+  const tWide = Date.now();
+  const wideOut = redactContent(wideIndentFlow, { mode: "config" });
+  assert.ok(Date.now() - tWide < 1_000, "lookahead across B skipped lines before W spaces must stay O(B + W)");
+  assert.equal(wideOut.includes("WIDE_INDENT_SECRET"), false);
+  assert.ok(wideOut.includes("public_wide: KEEP_WIDE_INDENT"));
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
@@ -608,6 +711,110 @@ test("inspectDirectoryOnly verifies directories without opening replacement file
 
   assert.equal((await inspectDirectoryOnly(root, "missing-dir/")).kind, "missing");
   assert.equal((await inspectDirectoryOnly(root, "../outside/")).kind, "outside");
+});
+
+test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap, symlink redirect, and post-git replacement", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gitflux-nested-race-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const gitRun = async (args: readonly string[], allowExit: readonly number[] = []): Promise<{ stdout: string }> => {
+    try {
+      const stdout = execFileSync("git", [...args], {
+        cwd: root,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      return { stdout };
+    } catch (error) {
+      const status = (error as { status?: number; stdout?: string }).status;
+      if (typeof status === "number" && allowExit.includes(status)) {
+        return { stdout: String((error as { stdout?: string }).stdout ?? "") };
+      }
+      throw error;
+    }
+  };
+
+  const makeRepo = (dir: string, label: string): void => {
+    mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: dir, stdio: "ignore" });
+    writeFileSync(join(dir, "file.txt"), `${label}\n`, "utf8");
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    execFileSync("git", ["add", "--all"], { cwd: dir, stdio: "ignore", env });
+    execFileSync("git", ["commit", "--quiet", "-m", label], { cwd: dir, stdio: "ignore", env });
+  };
+
+  // 1. Disappearance between initial pin and `.git` lstat must fail closed (NEVER return `D:plain`).
+  const vanishDir = join(root, "vanish");
+  mkdirSync(vanishDir);
+  const vanishRes = await fingerprintNestedDirectory(root, "vanish/", gitRun, undefined, {
+    afterPin: async () => {
+      rmSync(vanishDir, { recursive: true, force: true });
+    },
+  });
+  assert.equal(vanishRes.ok, false, "disappearance between pin and .git check must NOT become D:plain");
+
+  // 2. Directory-to-file replacement mid-inspection must fail closed without opening the replacement file.
+  const fileSwapDir = join(root, "file-swap");
+  mkdirSync(fileSwapDir);
+  const fileSwapRes = await fingerprintNestedDirectory(root, "file-swap/", gitRun, undefined, {
+    afterPin: async () => {
+      rmSync(fileSwapDir, { recursive: true, force: true });
+      writeFileSync(fileSwapDir, "MID_INSPECTION_OPTED_OUT_SECRET\n", "utf8");
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        chmodSync(fileSwapDir, 0o000);
+        t.after(() => {
+          try {
+            chmodSync(fileSwapDir, 0o600);
+          } catch {
+            // best-effort cleanup
+          }
+        });
+      }
+    },
+  });
+  assert.equal(fileSwapRes.ok, false, "mid-inspection directory-to-file replacement must fail closed");
+
+  // 3. Symlink redirect to a decoy repo between `.git` check and `git -C` must fail closed (POSIX).
+  if (process.platform !== "win32") {
+    const decoyDir = join(root, "decoy");
+    makeRepo(decoyDir, "decoy");
+    const symSwapDir = join(root, "sym-swap");
+    makeRepo(symSwapDir, "orig");
+    const symSwapRes = await fingerprintNestedDirectory(root, "sym-swap/", gitRun, undefined, {
+      beforeGitRead: async () => {
+        rmSync(symSwapDir, { recursive: true, force: true });
+        symlinkSync(decoyDir, symSwapDir);
+      },
+    });
+    assert.equal(symSwapRes.ok, false, "mid-inspection symlink redirect before git -C must fail closed");
+  }
+
+  // 4. Directory replacement after `git -C` completes must still fail closed via pinned inode / identity re-check.
+  const postSwapDir = join(root, "post-swap");
+  makeRepo(postSwapDir, "v1");
+  const okBeforeSwap = await fingerprintNestedDirectory(root, "post-swap/", gitRun);
+  assert.equal(okBeforeSwap.ok, true);
+  assert.ok(okBeforeSwap.token.startsWith("D:") && okBeforeSwap.token.length > 10);
+  const postSwapRes = await fingerprintNestedDirectory(root, "post-swap/", gitRun, undefined, {
+    afterGitRead: async () => {
+      rmSync(postSwapDir, { recursive: true, force: true });
+      makeRepo(postSwapDir, "replaced-v2");
+    },
+  });
+  assert.equal(postSwapRes.ok, false, "directory replaced after git -C must fail closed via identity check");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {
