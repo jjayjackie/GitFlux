@@ -3014,3 +3014,66 @@ test("ai Round 15 hardening: interpolated & indented YAML passwords in TS templa
     pGf.stop();
   }
 });
+
+test("ai Round 16 hardening: multiline & nested template interpolations and continuation-line division before credential comments in outbound prompts", async (t) => {
+  const repo = repository(t);
+  repo.write("src/r16-template.ts", "export const cfg = ``;\n");
+  repo.write("src/r16-div.ts", "export let counter = 1;\n");
+  repo.commit("seed");
+
+  repo.write(
+    "src/r16-template.ts",
+    [
+      "export const cfg = `",
+      "  password: ${",
+      "    getPrefix()",
+      "  }R16_MULTILINE_INTERP_SECRET",
+      "  public_r16_ml: KEEP_R16_AFTER_ML_INTERP",
+      "  api_key:",
+      "    ${`R16_NESTED_SECRET_${x}`}R16_AFTER_NESTED_TPL_SECRET",
+      "    R16_SECOND_INDENTED_SECRET",
+      "  public_r16_nested: KEEP_R16_AFTER_NESTED",
+      "`; // password: R16_AFTER_TPL_CLOSE_SECRET",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "src/r16-div.ts",
+    [
+      "export let counter = 1;",
+      "export const ratio = counter++",
+      "  / scale; // password: R16_CONTINUATION_DIV_SECRET",
+      "export const keepR16 = true; // harmless r16 continuation note",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r16-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "R16_MULTILINE_INTERP_SECRET",
+      "R16_NESTED_SECRET_",
+      "R16_AFTER_NESTED_TPL_SECRET",
+      "R16_SECOND_INDENTED_SECRET",
+      "R16_AFTER_TPL_CLOSE_SECRET",
+      "R16_CONTINUATION_DIV_SECRET",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of ["KEEP_R16_AFTER_ML_INTERP", "KEEP_R16_AFTER_NESTED", "// harmless r16 continuation note"]) {
+      assert.ok(prompt.includes(kept), `expected adjacent public field or harmless comment ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+});

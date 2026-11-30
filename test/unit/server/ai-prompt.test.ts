@@ -815,6 +815,84 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(Date.now() - tBigBc < 1_000, "block-comment scanning with thousands of credentials must stay linear O(line.length)");
   assert.equal(bigBcOut.includes("bc_secret_"), false);
   assert.ok(bigBcOut.includes('const safe = "KEEP_AFTER_BIG_BC";'));
+
+  // Round 16 P0 #1: Multiline `${...}` interpolation inside a template credential AND indented `yaml-plain`
+  // password containing a nested backtick template inside `${...}` keep credential state active through the
+  // entire outer value while preserving adjacent public fields.
+  const multilineAndNestedInterp = [
+    "const cfg = `",
+    "  password: ${",
+    "    getPrefix()",
+    "  }ML_INTERP_PRIVATE_SUFFIX_111",
+    "  public_after_ml: KEEP_AFTER_ML_INTERP",
+    "  api_key:",
+    "    ${`nested_secret_${x}`}NESTED_TPL_PRIVATE_SUFFIX_222",
+    "    SECOND_INDENTED_SECRET_333",
+    "  public_after_nested: KEEP_AFTER_NESTED",
+    "`; // password: AFTER_NESTED_CLOSE_SECRET_444",
+  ].join("\n");
+  const r16InterpOut = redactContent(multilineAndNestedInterp, { mode: "code" });
+  for (const leaked of [
+    "ML_INTERP_PRIVATE_SUFFIX_111",
+    "nested_secret_",
+    "NESTED_TPL_PRIVATE_SUFFIX_222",
+    "SECOND_INDENTED_SECRET_333",
+    "AFTER_NESTED_CLOSE_SECRET_444",
+  ]) {
+    assert.equal(r16InterpOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${r16InterpOut}`);
+  }
+  assert.ok(r16InterpOut.includes("public_after_ml: KEEP_AFTER_ML_INTERP"));
+  assert.ok(r16InterpOut.includes("public_after_nested: KEEP_AFTER_NESTED"));
+  assert.equal(redactContent(r16InterpOut, { mode: "code" }), r16InterpOut, "multiline/nested template interpolation redaction must be idempotent");
+
+  // Round 16 P0 #2: Continuation-line division after postfix `++`/`--` or identifier carries previous significant
+  // token across lines so `/` is NOT mistaken for a regex swallowing `// password: ...`; continuation-line regex
+  // after `=` still skips backticks inside the regex.
+  const continuationDivCode = [
+    "const ratio1 = counter++",
+    "  / scale; // password: CONT_POSTFIX_INC_SECRET_111",
+    "const ratio2 = total--",
+    "  / count; // password: CONT_POSTFIX_DEC_SECRET_222",
+    "const ratio3 = value",
+    "  / 2; // api_key: CONT_IDENT_DIV_SECRET_333",
+    "const re =",
+    "  /`/g;",
+    "// password: CONT_REGEX_BACKTICK_SECRET_444",
+    "const keep = true; // harmless continuation note",
+  ].join("\n");
+  const contDivOut = redactContent(continuationDivCode, { mode: "code" });
+  for (const leaked of [
+    "CONT_POSTFIX_INC_SECRET_111",
+    "CONT_POSTFIX_DEC_SECRET_222",
+    "CONT_IDENT_DIV_SECRET_333",
+    "CONT_REGEX_BACKTICK_SECRET_444",
+  ]) {
+    assert.equal(contDivOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${contDivOut}`);
+  }
+  assert.ok(contDivOut.includes("const keep = true; // harmless continuation note"));
+  assert.equal(redactContent(contDivOut, { mode: "code" }), contDivOut, "continuation-line division/regex redaction must be idempotent");
+
+  // Round 16 P1 #3: Regex literal containing `{` inside `${...}` interpolation does NOT miscount brace nesting
+  // and stays strictly linear O(line.length) even across thousands of repeated interpolations on one line.
+  const regexBraceInInterp = [
+    "const tpl = `",
+    '  password: ${s.replace(/{/g, "")}REGEX_BRACE_SUFFIX_SECRET',
+    "  public_after_rb: KEEP_AFTER_REGEX_BRACE",
+    "`;",
+  ].join("\n");
+  const rbOut = redactContent(regexBraceInInterp, { mode: "code" });
+  assert.equal(rbOut.includes("REGEX_BRACE_SUFFIX_SECRET"), false, rbOut);
+  assert.ok(rbOut.includes("public_after_rb: KEEP_AFTER_REGEX_BRACE"));
+
+  const manyRegexBraceInterps = `const big = \`password: ${Array.from(
+    { length: 2_500 },
+    (_, i) => `\${s.replace(/{/g, "")}part_${i}_secret`,
+  ).join("")}\`;`;
+  const tRb = Date.now();
+  const manyRbOut = redactContent(manyRegexBraceInterps, { mode: "code" });
+  assert.ok(Date.now() - tRb < 1_000, "thousands of regex-brace interpolations on one line must stay strictly O(line.length)");
+  assert.equal(manyRbOut.includes("part_0_secret"), false);
+  assert.equal(manyRbOut.includes("part_2499_secret"), false);
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
@@ -1065,6 +1143,31 @@ test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap
     const unusualRes2 = await fingerprintNestedDirectory(root, "gitfile-unusual-work/", gitRun);
     assert.equal(unusualRes2.ok, true);
     assert.notEqual(unusualRes2.token, unusualRes1.token, "HEAD advance in unusual-admin-dir gitfile repo must change fingerprint");
+
+    // 10. Round 16 P2 #4: Gitfile target containing `symlink/..` preserves the raw component order through
+    //     filesystem `realpath()` instead of lexically collapsing `symlink/..` with `path.resolve()`.
+    const symBase = join(root, "sym-gitdir-base");
+    const symSub = join(symBase, "sub");
+    const symRealAdmin = join(symBase, "real-admin");
+    mkdirSync(symSub, { recursive: true });
+    const symWorkDir = join(root, "gitfile-symlink-dotdot");
+    makeRepo(symWorkDir, "symdot-v1");
+    renameSync(join(symWorkDir, ".git"), symRealAdmin);
+    symlinkSync(symSub, join(symWorkDir, "link"));
+    // Lexically collapsing `link/../real-admin` would point at `symWorkDir/real-admin` (wrong!);
+    // resolving in filesystem order follows `link` -> `symBase/sub`, then `..` -> `symBase`, then `real-admin`.
+    writeFileSync(join(symWorkDir, ".git"), "gitdir: link/../real-admin\n", "utf8");
+
+    const symDotRes1 = await fingerprintNestedDirectory(root, "gitfile-symlink-dotdot/", gitRun);
+    assert.equal(symDotRes1.ok, true, "gitfile target with `symlink/..` must resolve in filesystem order like Git");
+    assert.ok(symDotRes1.token.startsWith("D:") && symDotRes1.token !== "D:plain");
+
+    writeFileSync(join(symWorkDir, "file.txt"), "symdot-v2\n", "utf8");
+    execFileSync("git", ["add", "--all"], { cwd: symWorkDir, stdio: "ignore", env: gfEnv });
+    execFileSync("git", ["commit", "--quiet", "-m", "symdot-v2"], { cwd: symWorkDir, stdio: "ignore", env: gfEnv });
+    const symDotRes2 = await fingerprintNestedDirectory(root, "gitfile-symlink-dotdot/", gitRun);
+    assert.equal(symDotRes2.ok, true);
+    assert.notEqual(symDotRes2.token, symDotRes1.token, "HEAD advance in `symlink/..` gitfile repo must change fingerprint");
   }
 });
 

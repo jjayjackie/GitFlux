@@ -10,7 +10,7 @@ import { constants as fsConstants } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, sep } from "node:path";
 import {
   AI_COLLECT_TIMEOUT_MS,
   AI_DETAILED_FILES_MAX,
@@ -864,7 +864,11 @@ export async function fingerprintNestedDirectory(
         if (!rawTarget) {
           return { ok: false, token: "dir-unreadable" };
         }
-        resolvedTargetGitDir = resolve(expectedRealAbs, rawTarget);
+        // Preserve the raw component sequence (e.g. `symlink/..`) without lexical `path.resolve` collapsing so
+        // `realpath()` resolves components in exact filesystem order just like Git's `abspath.c`.
+        resolvedTargetGitDir = isAbsolute(rawTarget)
+          ? rawTarget
+          : `${expectedRealAbs.endsWith(sep) ? expectedRealAbs : `${expectedRealAbs}${sep}`}${rawTarget}`;
         expectedRealGitDir = await realpath(resolvedTargetGitDir);
         if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
           gitDirFd = await open(expectedRealGitDir, OPEN_DIR_NOFOLLOW_FLAGS);

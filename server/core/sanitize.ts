@@ -362,14 +362,7 @@ function detectPublicYamlBlockIndent(body: string, initialFlowDepth: number): nu
   return YAML_BLOCK_HEADER_RE.test(body.slice(valStart)) ? keyIndent : null;
 }
 
-interface CodeLexState {
-  inBlockComment: boolean;
-  templateBraceDepths: number[];
-}
-
-function emptyCodeLexState(): CodeLexState {
-  return { inBlockComment: false, templateBraceDepths: [] };
-}
+const SECRET_ASSIGNMENT_STICKY_RE = new RegExp(SECRET_ASSIGNMENT_PREFIX, "iy");
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
@@ -387,81 +380,6 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "else",
   "do",
 ]);
-
-function canPrecedeRegex(text: string, slashIdx: number): boolean {
-  let j = slashIdx - 1;
-  while (j >= 0) {
-    while (j >= 0 && (text[j] === " " || text[j] === "\t")) j--;
-    if (j < 0) return true;
-    // Skip backwards over an inline `/* ... */` block comment to inspect the real preceding token.
-    if (text[j] === "/" && j > 0 && text[j - 1] === "*") {
-      const openBc = text.lastIndexOf("/*", j - 2);
-      if (openBc === -1) return false;
-      j = openBc - 1;
-      continue;
-    }
-    break;
-  }
-  if (j < 0) return true;
-  const prev = text[j]!;
-  // Postfix `++` and `--` end an expression (prefix `++/re/` is a JS syntax error), so a following `/` is division.
-  if ((prev === "+" || prev === "-") && j > 0 && text[j - 1] === prev) return false;
-  if ("([{,;:!=?&|^~+-*%<>/".includes(prev)) return true;
-  if (/[A-Za-z0-9_$]/.test(prev)) {
-    let w = j;
-    while (w > 0 && /[A-Za-z0-9_$]/.test(text[w - 1]!)) w--;
-    return REGEX_PRECEDING_KEYWORDS.has(text.slice(w, j + 1));
-  }
-  return false;
-}
-
-/**
- * Walks past a balanced `${ ... }` JS/TS template interpolation starting at `interpStart` (pointing at `$`) on a
- * single line. Returns the index immediately after the matching `}`, or `-1` if the interpolation does not close
- * on this line.
- */
-function findTemplateInterpolationEnd(text: string, interpStart: number): number {
-  let j = interpStart + 2;
-  let brace = 1;
-  let innerQ: '"' | "'" | "`" | null = null;
-  while (j < text.length && brace > 0) {
-    const c = text[j]!;
-    if (innerQ !== null) {
-      if (c === "\\") {
-        j += 2;
-        continue;
-      }
-      if (c === innerQ) innerQ = null;
-      j += 1;
-      continue;
-    }
-    if (c === '"' || c === "'" || c === "`") {
-      innerQ = c;
-      j += 1;
-      continue;
-    }
-    if (c === "{") brace += 1;
-    else if (c === "}") brace -= 1;
-    j += 1;
-  }
-  return brace === 0 ? j : -1;
-}
-
-function hasUnclosedTemplateInterpolation(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (ch === "\\") {
-      i += 1;
-      continue;
-    }
-    if (ch === "$" && text[i + 1] === "{") {
-      const end = findTemplateInterpolationEnd(text, i);
-      if (end === -1) return true;
-      i = end - 1;
-    }
-  }
-  return false;
-}
 
 function findRegexLiteralEnd(text: string, slashIdx: number): number {
   let inClass = false;
@@ -485,110 +403,74 @@ function findRegexLiteralEnd(text: string, slashIdx: number): number {
   return -1;
 }
 
+/**
+ * Strictly linear O(segment.length) redactor for an already-bounded comment slice (`// ...`, `/* ... *\/`, or `# ...`).
+ * Handles both quoted (including unclosed) and unquoted credential assignments without mutating outer lexer state.
+ */
+function redactCommentSegment(text: string, start: number, end: number): string {
+  if (start >= end) return "";
+  const segment = text.slice(start, end);
+  SECRET_ASSIGNMENT_RE.lastIndex = 0;
+  const out: string[] = [];
+  let emitPos = 0;
+  let aMatch = SECRET_ASSIGNMENT_RE.exec(segment);
+  while (aMatch) {
+    const afterOp = aMatch.index + aMatch[0].length;
+    const { pos: qStart } = skipYamlNodeProperties(segment, afterOp, false);
+    const quote = readQuoteAt(segment, qStart);
+    if (quote) {
+      const valStart = qStart + quote.length;
+      const closeIdx = findClosingQuoteIndex(segment, valStart, quote);
+      if (closeIdx === -1) {
+        let endPos = segment.length;
+        while (endPos > valStart && (segment[endPos - 1] === " " || segment[endPos - 1] === "\t")) endPos--;
+        const inner = segment.slice(valStart, endPos).trim();
+        if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner)) {
+          out.push(segment.slice(emitPos, valStart), MASK);
+          emitPos = endPos;
+        }
+        break;
+      }
+      const inner = segment.slice(valStart, closeIdx);
+      const nextPos = closeIdx + quote.length;
+      if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+        out.push(segment.slice(emitPos, valStart), MASK, quote);
+        emitPos = nextPos;
+      }
+      SECRET_ASSIGNMENT_RE.lastIndex = nextPos;
+      aMatch = SECRET_ASSIGNMENT_RE.exec(segment);
+      continue;
+    }
+    if (qStart < segment.length) {
+      const first = segment[qStart]!;
+      if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
+        let valEnd = segment.length;
+        while (valEnd > qStart && (segment[valEnd - 1] === " " || segment[valEnd - 1] === "\t")) valEnd--;
+        const trimmed = segment.slice(qStart, valEnd).trim();
+        const alreadyMasked = /^\*{3,}$/.test(trimmed);
+        if (!alreadyMasked && trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
+          out.push(segment.slice(emitPos, qStart), MASK);
+          emitPos = valEnd;
+          break;
+        }
+      }
+    }
+    SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
+    aMatch = SECRET_ASSIGNMENT_RE.exec(segment);
+  }
+  if (emitPos === 0) return segment;
+  out.push(segment.slice(emitPos));
+  return out.join("");
+}
+
 interface FlowScanState {
   depth: number;
   quote: '"' | "'" | "`" | null;
   inComment: boolean;
-  inBlockComment: boolean;
-  templateBraceDepths: number[];
-  /** Closing `/` index of an active JS/TS regex literal when a match fell inside it (`-1` otherwise). */
-  regexEndPos: number;
-  /** True once a regex scan reached EOL without finding a closing `/`, keeping total regex scanning O(line.length). */
-  noClosingSlash: boolean;
 }
 
-function advanceFlowState(state: FlowScanState, text: string, from: number, to: number, mode: RedactMode): void {
+function advanceFlowState(state: FlowScanState, text: string, from: number, to: number): void {
   if (state.inComment) return;
-  if (mode === "code") {
-    for (let i = from; i < to; i++) {
-      const ch = text[i]!;
-      if (state.inBlockComment) {
-        if (ch === "*" && i + 1 < to && text[i + 1] === "/") {
-          state.inBlockComment = false;
-          i += 1;
-        }
-        continue;
-      }
-      if (state.quote !== null) {
-        if (ch === "\\") {
-          if (i + 1 < to) i += 1;
-          continue;
-        }
-        if (ch === state.quote) {
-          state.quote = null;
-        }
-        continue;
-      }
-      const tmplDepths = state.templateBraceDepths;
-      if (tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1] === 0) {
-        if (ch === "\\") {
-          if (i + 1 < to) i += 1;
-          continue;
-        }
-        if (ch === "$" && i + 1 < to && text[i + 1] === "{") {
-          tmplDepths[tmplDepths.length - 1] = 1;
-          i += 1;
-          continue;
-        }
-        if (ch === "`") {
-          tmplDepths.pop();
-        }
-        continue;
-      }
-      // Outside quotes, block comments, and template text: `//` starts a line comment anywhere even when touching
-      // the preceding token (`foo();// password: ...`); `/*` starts a block comment; `/.../` skips JS regex literals
-      // so backticks inside regexes (`/`/`) never enter template state; `# ` starts a shell/Ruby comment.
-      if (ch === "/" && i + 1 < to && text[i + 1] === "/") {
-        state.inComment = true;
-        return;
-      }
-      if (ch === "/" && i + 1 < to && text[i + 1] === "*") {
-        state.inBlockComment = true;
-        i += 1;
-        continue;
-      }
-      if (ch === "/" && !state.noClosingSlash && canPrecedeRegex(text, i)) {
-        const endSlash = findRegexLiteralEnd(text, i);
-        if (endSlash !== -1) {
-          if (endSlash >= to) {
-            state.regexEndPos = endSlash;
-            return;
-          }
-          i = endSlash;
-          continue;
-        }
-        state.noClosingSlash = true;
-      }
-      if (ch === "#" && i + 1 < to && (text[i + 1] === " " || text[i + 1] === "\t")) {
-        state.inComment = true;
-        return;
-      }
-      if (ch === '"' || ch === "'") {
-        state.quote = ch;
-        continue;
-      }
-      if (ch === "`") {
-        tmplDepths.push(0);
-        continue;
-      }
-      if (ch === "{") {
-        if (tmplDepths.length > 0) tmplDepths[tmplDepths.length - 1]! += 1;
-        state.depth += 1;
-        continue;
-      }
-      if (ch === "}") {
-        if (tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1]! > 0) {
-          tmplDepths[tmplDepths.length - 1]! -= 1;
-        }
-        state.depth = Math.max(0, state.depth - 1);
-        continue;
-      }
-      if (ch === "[") state.depth += 1;
-      else if (ch === "]") state.depth = Math.max(0, state.depth - 1);
-    }
-    return;
-  }
-
   for (let i = from; i < to; i++) {
     const ch = text[i]!;
     if (state.quote !== null) {
@@ -630,106 +512,55 @@ function findFlowTerminatorIndex(text: string): number {
 }
 
 /**
- * Strictly linear O(line.length) forward-only scan of credential assignments in a single line (or the tail remaining
- * after a closing multiline quote or flow terminator), accumulating chunks without string reallocation and carrying
- * flow nesting depth & JS/TS multiline lexical state (`/* ... *\/`, template literals, regex literals) incrementally
- * without prefix rescans. Handles quoted/triple-quoted values, unquoted flow-mapping credential values, embedded
- * config passphrases inside JS/TS template text, and commented-out credential assignments (with cached block-comment
- * terminator lookups so single-line documented JSON examples stay strictly O(line.length)).
+ * Strictly linear O(line.length) forward-only scan of credential assignments in a config/YAML/JSON/TOML line
+ * (or the tail remaining after a closing multiline quote or flow terminator), accumulating chunks without string
+ * reallocation and carrying flow nesting depth incrementally without prefix rescans.
  */
 function scanLineAssignments(
   input: string,
-  mode: RedactMode,
   initialFlowDepth: number,
   nextLineContinuesFlow: boolean,
-  initialCodeLex?: CodeLexState,
 ): {
   text: string;
   enteredQuote: QuoteDelimiter | null;
   enteredFlowPlain: boolean;
   endFlowDepth: number;
-  endCodeLex: CodeLexState;
 } {
   SECRET_ASSIGNMENT_RE.lastIndex = 0;
   const out: string[] = [];
   let emitPos = 0;
   let depthPos = 0;
-  // Cached index of `*/` for the current block-comment segment (`-2` = uncomputed, `-1` = none before EOL).
-  let cachedBlockCommentEnd = -2;
   const flowState: FlowScanState = {
     depth: initialFlowDepth,
     quote: null,
     inComment: false,
-    inBlockComment: mode === "code" ? (initialCodeLex?.inBlockComment ?? false) : false,
-    templateBraceDepths: mode === "code" ? [...(initialCodeLex?.templateBraceDepths ?? [])] : [],
-    regexEndPos: -1,
-    noClosingSlash: false,
   };
-  const snapshotCodeLex = (): CodeLexState => ({
-    inBlockComment: flowState.inBlockComment,
-    templateBraceDepths: [...flowState.templateBraceDepths],
-  });
 
   let aMatch = SECRET_ASSIGNMENT_RE.exec(input);
   while (aMatch) {
     if (aMatch.index > depthPos) {
-      advanceFlowState(flowState, input, depthPos, aMatch.index, mode);
-      if (flowState.regexEndPos >= aMatch.index) {
-        const afterRegex = flowState.regexEndPos + 1;
-        flowState.regexEndPos = -1;
-        depthPos = afterRegex;
-        SECRET_ASSIGNMENT_RE.lastIndex = afterRegex;
-        aMatch = SECRET_ASSIGNMENT_RE.exec(input);
-        continue;
-      }
+      advanceFlowState(flowState, input, depthPos, aMatch.index);
       depthPos = aMatch.index;
     }
     const afterOp = aMatch.index + aMatch[0].length;
     const { pos: qStart } = skipYamlNodeProperties(input, afterOp, false);
     if (qStart > depthPos) {
-      advanceFlowState(flowState, input, depthPos, qStart, mode);
-      if (flowState.regexEndPos >= qStart) {
-        const afterRegex = flowState.regexEndPos + 1;
-        flowState.regexEndPos = -1;
-        depthPos = afterRegex;
-        SECRET_ASSIGNMENT_RE.lastIndex = afterRegex;
-        aMatch = SECRET_ASSIGNMENT_RE.exec(input);
-        continue;
-      }
+      advanceFlowState(flowState, input, depthPos, qStart);
       depthPos = qStart;
     }
-    const inAnyComment = flowState.inComment || flowState.inBlockComment;
-    let commentLimit = -1;
-    if (flowState.inBlockComment) {
-      if (cachedBlockCommentEnd !== -1 && cachedBlockCommentEnd < qStart) {
-        cachedBlockCommentEnd = input.indexOf("*/", qStart);
-      }
-      commentLimit = cachedBlockCommentEnd;
-    }
-    const commentEnd = commentLimit !== -1 ? commentLimit : input.length;
 
     const quote = readQuoteAt(input, qStart);
     if (quote) {
       const valStart = qStart + quote.length;
       const closeIdx = findClosingQuoteIndex(input, valStart, quote);
-      if (closeIdx === -1 || (flowState.inBlockComment && closeIdx >= commentEnd)) {
-        if (inAnyComment) {
-          // Unclosed quote inside a comment: mask up to comment end without entering multiline `quoted` state.
-          let endPos = commentEnd;
+      if (closeIdx === -1) {
+        if (flowState.inComment) {
+          let endPos = input.length;
           while (endPos > valStart && (input[endPos - 1] === " " || input[endPos - 1] === "\t")) endPos--;
           const inner = input.slice(valStart, endPos).trim();
           if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner)) {
             out.push(input.slice(emitPos, valStart), MASK);
             emitPos = endPos;
-          }
-          if (flowState.inBlockComment && commentLimit !== -1) {
-            const afterBc = commentLimit + 2;
-            flowState.inBlockComment = false;
-            cachedBlockCommentEnd = -2;
-            depthPos = afterBc;
-            SECRET_ASSIGNMENT_RE.lastIndex = afterBc;
-            aMatch = SECRET_ASSIGNMENT_RE.exec(input);
-            continue;
           }
           break;
         }
@@ -739,7 +570,6 @@ function scanLineAssignments(
           enteredQuote: quote,
           enteredFlowPlain: false,
           endFlowDepth: flowState.depth,
-          endCodeLex: snapshotCodeLex(),
         };
       }
       const inner = input.slice(valStart, closeIdx);
@@ -748,35 +578,24 @@ function scanLineAssignments(
         out.push(input.slice(emitPos, valStart), MASK, quote);
         emitPos = nextPos;
       }
-      // Quoted value is closed; flow depth is invariant across quoted string contents.
       depthPos = nextPos;
       SECRET_ASSIGNMENT_RE.lastIndex = nextPos;
       aMatch = SECRET_ASSIGNMENT_RE.exec(input);
       continue;
     }
 
-    // Commented-out unquoted credential assignment (line `#`/`//` or block `/* ... */`):
-    // mask independently of YAML/flow state without entering multiline state or altering flowDepth.
-    if (inAnyComment) {
-      if (qStart < commentEnd) {
+    // Commented-out unquoted credential assignment (`# password: ...`): mask independently without mutating state.
+    if (flowState.inComment) {
+      if (qStart < input.length) {
         const first = input[qStart]!;
         if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
-          let valEnd = commentEnd;
+          let valEnd = input.length;
           while (valEnd > qStart && (input[valEnd - 1] === " " || input[valEnd - 1] === "\t")) valEnd--;
           const trimmed = input.slice(qStart, valEnd).trim();
           const alreadyMasked = /^\*{3,}$/.test(trimmed);
           if (!alreadyMasked && trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
             out.push(input.slice(emitPos, qStart), MASK);
             emitPos = valEnd;
-            if (flowState.inBlockComment && commentLimit !== -1) {
-              const afterBc = commentLimit + 2;
-              flowState.inBlockComment = false;
-              cachedBlockCommentEnd = -2;
-              depthPos = afterBc;
-              SECRET_ASSIGNMENT_RE.lastIndex = afterBc;
-              aMatch = SECRET_ASSIGNMENT_RE.exec(input);
-              continue;
-            }
             break;
           }
         }
@@ -786,131 +605,68 @@ function scanLineAssignments(
       continue;
     }
 
-    // Embedded configuration passphrase inside JS/TS multiline template literal text (e.g. YAML inside `` `...` ``):
-    // mask unquoted credential values (stepping through balanced `${...}` interpolations so `${prefix}private-suffix`
-    // is masked completely) up to the first unescaped `` ` `` or `#` comment while keeping template lexical tracking
-    // active for any closing `` ` `` and trailing `//` comment on the same line.
-    const inTemplateText =
-      mode === "code" &&
-      flowState.templateBraceDepths.length > 0 &&
-      flowState.templateBraceDepths[flowState.templateBraceDepths.length - 1] === 0;
-    if (inTemplateText && qStart < input.length) {
+    // Unquoted scalar after `key:` / `key=` (e.g. YAML flow mapping entry on a closing line or inside `{ ... }`).
+    const inFlowContext = flowState.depth > 0;
+    if (qStart >= input.length || input[qStart] === "#") {
+      if (inFlowContext) {
+        if (qStart < input.length && input[qStart] === "#") {
+          const commentTail = redactCommentSegment(input, qStart, input.length);
+          if (commentTail !== input.slice(qStart)) {
+            out.push(input.slice(emitPos, qStart), commentTail);
+            return {
+              text: out.join(""),
+              enteredQuote: null,
+              enteredFlowPlain: true,
+              endFlowDepth: flowState.depth,
+            };
+          }
+        }
+        if (emitPos === 0) {
+          return { text: input, enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+        }
+        out.push(input.slice(emitPos));
+        return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+      }
+    } else {
       const first = input[qStart]!;
-      if (first !== "`" && first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
+      if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
         let endIdx = qStart;
         while (endIdx < input.length) {
           const ch = input[endIdx]!;
-          if (ch === "\\") {
-            endIdx += 2;
-            continue;
-          }
-          if (ch === "`" || ch === "\r" || ch === "\n") break;
-          if (ch === "$" && input[endIdx + 1] === "{") {
-            const interpEnd = findTemplateInterpolationEnd(input, endIdx);
-            if (interpEnd === -1) break;
-            endIdx = interpEnd;
-            continue;
-          }
+          if (ch === "," || ch === "}" || ch === "]" || ch === "\r" || ch === "\n") break;
           if (ch === "#" && endIdx > qStart && (input[endIdx - 1] === " " || input[endIdx - 1] === "\t")) break;
           endIdx++;
         }
+        const terminatedByFlow =
+          endIdx < input.length && (input[endIdx] === "," || input[endIdx] === "}" || input[endIdx] === "]");
         let valEnd = endIdx;
         while (valEnd > qStart && (input[valEnd - 1] === " " || input[valEnd - 1] === "\t")) valEnd--;
         const trimmed = input.slice(qStart, valEnd).trim();
         const alreadyMasked = /^\*{3,}$/.test(trimmed);
-        if (!alreadyMasked && trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
+        const continuesAcrossLines = inFlowContext && !terminatedByFlow && nextLineContinuesFlow;
+        // Defer placeholder exemption when the scalar wraps onto a subsequent line; only a complete
+        // single-line scalar can be safely classified as a placeholder (e.g. `example`, `null`).
+        const isRealValue =
+          !alreadyMasked &&
+          (continuesAcrossLines
+            ? trimmed.length > 0
+            : (trimmed.length >= 4 || (inFlowContext && !terminatedByFlow && trimmed.length > 0)) &&
+              !SAFE_PLACEHOLDER_VALUE.test(trimmed) &&
+              !TS_TYPE_UNION.test(trimmed));
+        if (isRealValue) {
           out.push(input.slice(emitPos, qStart), MASK);
           emitPos = valEnd;
           depthPos = valEnd;
+          if (inFlowContext && !terminatedByFlow) {
+            const tail = input.slice(emitPos);
+            const hashIdx = tail.indexOf("#");
+            const safeTail = hashIdx !== -1 ? `${tail.slice(0, hashIdx)}${redactCommentSegment(tail, hashIdx, tail.length)}` : tail;
+            out.push(safeTail);
+            return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+          }
           SECRET_ASSIGNMENT_RE.lastIndex = valEnd;
           aMatch = SECRET_ASSIGNMENT_RE.exec(input);
           continue;
-        }
-      }
-    }
-
-    // Unquoted scalar after `key:` / `key=` (e.g. YAML flow mapping entry on a closing line or inside `{ ... }`).
-    if (mode === "config") {
-      const inFlowContext = flowState.depth > 0;
-      if (qStart >= input.length || input[qStart] === "#") {
-        if (inFlowContext) {
-          if (qStart < input.length && input[qStart] === "#") {
-            const commentTail = scanLineAssignments(input.slice(qStart), mode, 0, false).text;
-            if (commentTail !== input.slice(qStart)) {
-              out.push(input.slice(emitPos, qStart), commentTail);
-              return {
-                text: out.join(""),
-                enteredQuote: null,
-                enteredFlowPlain: true,
-                endFlowDepth: flowState.depth,
-                endCodeLex: snapshotCodeLex(),
-              };
-            }
-          }
-          if (emitPos === 0) {
-            return {
-              text: input,
-              enteredQuote: null,
-              enteredFlowPlain: true,
-              endFlowDepth: flowState.depth,
-              endCodeLex: snapshotCodeLex(),
-            };
-          }
-          out.push(input.slice(emitPos));
-          return {
-            text: out.join(""),
-            enteredQuote: null,
-            enteredFlowPlain: true,
-            endFlowDepth: flowState.depth,
-            endCodeLex: snapshotCodeLex(),
-          };
-        }
-      } else {
-        const first = input[qStart]!;
-        if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
-          let endIdx = qStart;
-          while (endIdx < input.length) {
-            const ch = input[endIdx]!;
-            if (ch === "," || ch === "}" || ch === "]" || ch === "\r" || ch === "\n") break;
-            if (ch === "#" && endIdx > qStart && (input[endIdx - 1] === " " || input[endIdx - 1] === "\t")) break;
-            endIdx++;
-          }
-          const terminatedByFlow =
-            endIdx < input.length && (input[endIdx] === "," || input[endIdx] === "}" || input[endIdx] === "]");
-          let valEnd = endIdx;
-          while (valEnd > qStart && (input[valEnd - 1] === " " || input[valEnd - 1] === "\t")) valEnd--;
-          const trimmed = input.slice(qStart, valEnd).trim();
-          const alreadyMasked = /^\*{3,}$/.test(trimmed);
-          const continuesAcrossLines = inFlowContext && !terminatedByFlow && nextLineContinuesFlow;
-          // Defer placeholder exemption when the scalar wraps onto a subsequent line; only a complete
-          // single-line scalar can be safely classified as a placeholder (e.g. `example`, `null`).
-          const isRealValue =
-            !alreadyMasked &&
-            (continuesAcrossLines
-              ? trimmed.length > 0
-              : (trimmed.length >= 4 || (inFlowContext && !terminatedByFlow && trimmed.length > 0)) &&
-                !SAFE_PLACEHOLDER_VALUE.test(trimmed) &&
-                !TS_TYPE_UNION.test(trimmed));
-          if (isRealValue) {
-            out.push(input.slice(emitPos, qStart), MASK);
-            emitPos = valEnd;
-            depthPos = valEnd;
-            if (inFlowContext && !terminatedByFlow) {
-              const tail = input.slice(emitPos);
-              const safeTail = tail.includes("#") ? scanLineAssignments(tail, mode, 0, false).text : tail;
-              out.push(safeTail);
-              return {
-                text: out.join(""),
-                enteredQuote: null,
-                enteredFlowPlain: true,
-                endFlowDepth: flowState.depth,
-                endCodeLex: snapshotCodeLex(),
-              };
-            }
-            SECRET_ASSIGNMENT_RE.lastIndex = valEnd;
-            aMatch = SECRET_ASSIGNMENT_RE.exec(input);
-            continue;
-          }
         }
       }
     }
@@ -919,25 +675,462 @@ function scanLineAssignments(
     aMatch = SECRET_ASSIGNMENT_RE.exec(input);
   }
   if (depthPos < input.length) {
-    advanceFlowState(flowState, input, depthPos, input.length, mode);
+    advanceFlowState(flowState, input, depthPos, input.length);
   }
   if (emitPos === 0) {
-    return {
-      text: input,
-      enteredQuote: null,
-      enteredFlowPlain: false,
-      endFlowDepth: flowState.depth,
-      endCodeLex: snapshotCodeLex(),
-    };
+    return { text: input, enteredQuote: null, enteredFlowPlain: false, endFlowDepth: flowState.depth };
   }
   out.push(input.slice(emitPos));
-  return {
-    text: out.join(""),
-    enteredQuote: null,
-    enteredFlowPlain: false,
-    endFlowDepth: flowState.depth,
-    endCodeLex: snapshotCodeLex(),
+  return { text: out.join(""), enteredQuote: null, enteredFlowPlain: false, endFlowDepth: flowState.depth };
+}
+
+/**
+ * Single-pass strictly O(total chars) 1-to-1 line-preserving lexical redactor for source code (`mode === "code"`):
+ * - Carries previous significant token class (`expr-end` vs `other`) across lines, whitespace, and comments so
+ *   both same-line and continuation-line division (`counter++\n / scale // password: ...`) vs regex literals
+ *   (`const re = /`/g;`, `return\n /`/`) are classified accurately without backtracking.
+ * - Handles regex literals everywhere (including inside `${...}` template interpolations, so `/{/` inside a regex
+ *   never breaks brace depth or triggers quadratic scans).
+ * - Maintains a nested template-literal stack carrying per-template credential state (`maskAllText`, `yaml-plain`,
+ *   `yaml-block`) across multiline & nested `${...}` interpolations so literal suffixes and indented continuations
+ *   are completely redacted while adjacent public fields and closing-line comments remain accurately classified.
+ * - Redacts single-line (`//`, `# `) and multiline (`/* ... *\/`) comments independently in O(comment.length).
+ */
+function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[] {
+  const outLines: string[] = [];
+  const nextSubstantive = buildNextSubstantiveIndex(rawLines, isDiff);
+
+  const hasIndentedTemplateContinuation = (lineIdx: number, keyIndent: number, sourceMarker: string): boolean => {
+    const nextIdx = !isDiff
+      ? nextSubstantive.any[lineIdx]!
+      : sourceMarker === "+"
+        ? nextSubstantive.plus[lineIdx]!
+        : sourceMarker === "-"
+          ? nextSubstantive.minus[lineIdx]!
+          : nextSubstantive.any[lineIdx]!;
+    if (nextIdx === -1) return false;
+    if (nextSubstantive.lineFirstChar[nextIdx] === 96 /* ` */) return false;
+    return nextSubstantive.lineIndent[nextIdx]! > keyIndent && nextSubstantive.lineIsMappingKey[nextIdx] === 0;
   };
+
+  interface TemplateFrame {
+    /** `0` when scanning this template's literal text; `>= 1` inside `${ ... }` interpolation braces. */
+    braceDepth: number;
+    /** True when the entire template literal belongs to a secret value (or nested inside a secret interpolation). */
+    maskAllText: boolean;
+    /** Active embedded YAML/config credential state inside this template's literal text. */
+    secretMode: "none" | "yaml-plain" | "yaml-block";
+    secretKeyIndent: number;
+  }
+
+  let inBlockComment = false;
+  let secretQuote: QuoteDelimiter | null = null;
+  let prevTokenKind: "expr-end" | "other" = "other";
+  let templateStack: TemplateFrame[] = [];
+  let activeMarker = "";
+
+  const resetLexState = (): void => {
+    inBlockComment = false;
+    secretQuote = null;
+    prevTokenKind = "other";
+    templateStack = [];
+    activeMarker = "";
+  };
+
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const rawLine = rawLines[lineIdx]!;
+    const cr = rawLine.endsWith("\r") ? "\r" : "";
+    const line = cr ? rawLine.slice(0, -1) : rawLine;
+
+    if (isDiff && DIFF_HEADER_LINE.test(line)) {
+      resetLexState();
+      outLines.push(rawLine);
+      continue;
+    }
+
+    const { marker, body } = splitLineMarker(line, isDiff);
+    if (isDiff && activeMarker !== "" && !markerAllowsContinuation(true, activeMarker, marker)) {
+      resetLexState();
+    }
+    activeMarker = marker;
+
+    const out: string[] = [];
+    let i = 0;
+    let noClosingSlashOnLine = false;
+    let justOpenedTemplate = false;
+
+    // Update embedded YAML secret state at the start of a physical line when already in template literal text.
+    if (!inBlockComment && secretQuote === null && templateStack.length > 0) {
+      const top = templateStack[templateStack.length - 1]!;
+      if (top.braceDepth === 0 && !top.maskAllText) {
+        if (top.secretMode === "yaml-block") {
+          if (body.trim() !== "" && indentInfo(body).width <= top.secretKeyIndent) {
+            top.secretMode = "none";
+          }
+        } else if (top.secretMode === "yaml-plain") {
+          const trimmed = body.trim();
+          if (trimmed !== "" && !trimmed.startsWith("#")) {
+            if (indentInfo(body).width <= top.secretKeyIndent || YAML_MAPPING_KEY_LINE.test(body)) {
+              top.secretMode = "none";
+            }
+          }
+        }
+      }
+    }
+
+    while (i < body.length) {
+      // 1. Inside a multiline quoted credential (`"..."`, `'...'`, `"""..."""`, `'''...'''`).
+      if (secretQuote !== null) {
+        const closeIdx = findClosingQuoteIndex(body, i, secretQuote);
+        if (closeIdx === -1) {
+          out.push(i === 0 ? `${indentInfo(body).ws}${MASK}` : MASK);
+          i = body.length;
+          break;
+        }
+        const beforeClose = body.slice(i, closeIdx);
+        if (i === 0) {
+          out.push(`${indentInfo(beforeClose).ws}${MASK}${secretQuote}`);
+        } else {
+          out.push(`${MASK}${secretQuote}`);
+        }
+        i = closeIdx + secretQuote.length;
+        secretQuote = null;
+        prevTokenKind = "expr-end";
+        continue;
+      }
+
+      // 2. Inside a `/* ... */` block comment.
+      if (inBlockComment) {
+        const bcEnd = body.indexOf("*/", i);
+        if (bcEnd === -1) {
+          out.push(redactCommentSegment(body, i, body.length));
+          i = body.length;
+          break;
+        }
+        out.push(redactCommentSegment(body, i, bcEnd), "*/");
+        i = bcEnd + 2;
+        inBlockComment = false;
+        continue;
+      }
+
+      // 3. Inside template literal text (`templateStack` non-empty and top `braceDepth === 0`).
+      const topFrame = templateStack.length > 0 ? templateStack[templateStack.length - 1]! : null;
+      if (topFrame !== null && topFrame.braceDepth === 0) {
+        const chunkStart = i;
+        let chunkEnd = i;
+        let endedBy: "eol" | "backtick" | "interp" = "eol";
+        while (chunkEnd < body.length) {
+          const c = body[chunkEnd]!;
+          if (c === "\\") {
+            chunkEnd = Math.min(chunkEnd + 2, body.length);
+            continue;
+          }
+          if (c === "`") {
+            endedBy = "backtick";
+            break;
+          }
+          if (c === "$" && body[chunkEnd + 1] === "{") {
+            endedBy = "interp";
+            break;
+          }
+          chunkEnd += 1;
+        }
+
+        const chunk = body.slice(chunkStart, chunkEnd);
+        const atLineStart = chunkStart === 0;
+        const canMatchYamlKey = atLineStart || justOpenedTemplate;
+        justOpenedTemplate = false;
+
+        if (topFrame.maskAllText) {
+          if (chunk.trim() === "") {
+            out.push(chunk);
+          } else if (atLineStart) {
+            out.push(`${indentInfo(chunk).ws}${MASK}`);
+          } else {
+            out.push(MASK);
+          }
+        } else if (topFrame.secretMode !== "none") {
+          if (topFrame.secretMode === "yaml-plain" && atLineStart && chunk.trimStart().startsWith("#")) {
+            out.push(redactCommentSegment(chunk, 0, chunk.length));
+          } else if (chunk.trim() === "") {
+            out.push(chunk);
+          } else if (atLineStart) {
+            out.push(`${indentInfo(chunk).ws}${MASK}`);
+          } else {
+            out.push(MASK);
+          }
+        } else {
+          const ym = canMatchYamlKey ? YAML_KEY_PREFIX_RE.exec(chunk) : null;
+          if (ym) {
+            const keyIndent = atLineStart ? yamlKeyIndent(chunk) : 0;
+            const nextIsIndented =
+              atLineStart && endedBy !== "backtick" && hasIndentedTemplateContinuation(lineIdx, keyIndent, marker);
+            const { pos: valStart } = skipYamlNodeProperties(chunk, ym[0].length, nextIsIndented && endedBy === "eol");
+            const rest = chunk.slice(valStart);
+            if (endedBy === "eol" && YAML_BLOCK_HEADER_RE.test(rest)) {
+              out.push(`${chunk.slice(0, valStart)}${MASK}`);
+              topFrame.secretMode = "yaml-block";
+              topFrame.secretKeyIndent = keyIndent;
+            } else if (endedBy === "eol" && (rest === "" || rest.startsWith("#"))) {
+              out.push(rest.startsWith("#") ? `${chunk.slice(0, valStart)}${redactCommentSegment(rest, 0, rest.length)}` : chunk);
+              topFrame.secretMode = "yaml-plain";
+              topFrame.secretKeyIndent = keyIndent;
+            } else if (endedBy === "interp") {
+              out.push(`${chunk.slice(0, valStart)}${rest.trim() !== "" ? MASK : ""}`);
+              // Carry secret state through the interpolation (whether single-line, multiline, or nested) so any
+              // literal suffix after `}` and any indented continuation lines below stay masked.
+              topFrame.secretMode = "yaml-plain";
+              topFrame.secretKeyIndent = keyIndent;
+            } else if (readQuoteAt(chunk, valStart) !== null) {
+              out.push(scanLineAssignments(chunk, 0, false).text);
+            } else {
+              let commentIdx = -1;
+              for (let p = valStart; p < chunk.length; p++) {
+                if (chunk[p] === "#" && p > valStart && (chunk[p - 1] === " " || chunk[p - 1] === "\t")) {
+                  commentIdx = p;
+                  break;
+                }
+              }
+              const valRaw = commentIdx !== -1 ? chunk.slice(valStart, commentIdx) : rest;
+              const commentOut = commentIdx !== -1 ? redactCommentSegment(chunk, commentIdx, chunk.length) : "";
+              const trimmed = valRaw.trim();
+              if (nextIsIndented && !/^\*{3,}$/.test(trimmed)) {
+                out.push(`${chunk.slice(0, valStart)}${MASK}${commentOut}`);
+                topFrame.secretMode = "yaml-plain";
+                topFrame.secretKeyIndent = keyIndent;
+              } else if (!SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed) && trimmed.length >= 4) {
+                const trailWs = valRaw.length - valRaw.trimEnd().length;
+                const trail = commentIdx !== -1 && trailWs > 0 ? valRaw.slice(valRaw.length - trailWs) : "";
+                out.push(`${chunk.slice(0, valStart)}${MASK}${trail}${commentOut}`);
+              } else {
+                out.push(`${chunk.slice(0, valStart)}${valRaw}${commentOut}`);
+              }
+            }
+          } else {
+            out.push(scanLineAssignments(chunk, 0, false).text);
+          }
+        }
+
+        if (endedBy === "interp") {
+          out.push("${");
+          topFrame.braceDepth = 1;
+          prevTokenKind = "other";
+          i = chunkEnd + 2;
+        } else if (endedBy === "backtick") {
+          out.push("`");
+          templateStack.pop();
+          prevTokenKind = "expr-end";
+          i = chunkEnd + 1;
+        } else {
+          i = body.length;
+        }
+        continue;
+      }
+
+      // 4. Normal source code (top-level or inside `${ ... }` interpolation).
+      const ch = body[i]!;
+
+      // Horizontal whitespace: preserves `prevTokenKind`.
+      if (ch === " " || ch === "\t") {
+        let j = i + 1;
+        while (j < body.length && (body[j] === " " || body[j] === "\t")) j++;
+        out.push(body.slice(i, j));
+        i = j;
+        continue;
+      }
+
+      // Single-line `//` comment: redact independently, preserving `prevTokenKind`.
+      if (ch === "/" && body[i + 1] === "/") {
+        out.push("//", redactCommentSegment(body, i + 2, body.length));
+        i = body.length;
+        break;
+      }
+
+      // Block `/* ... */` comment: redact inline or carry `inBlockComment` across lines, preserving `prevTokenKind`.
+      if (ch === "/" && body[i + 1] === "*") {
+        const bcEnd = body.indexOf("*/", i + 2);
+        if (bcEnd === -1) {
+          out.push("/*", redactCommentSegment(body, i + 2, body.length));
+          inBlockComment = true;
+          i = body.length;
+          break;
+        }
+        out.push("/*", redactCommentSegment(body, i + 2, bcEnd), "*/");
+        i = bcEnd + 2;
+        continue;
+      }
+
+      // Shell/Ruby `# ` comment (space/tab after `#` keeps JS/TS `#privateField` intact).
+      if (ch === "#" && (body[i + 1] === " " || body[i + 1] === "\t")) {
+        out.push("#", redactCommentSegment(body, i + 1, body.length));
+        i = body.length;
+        break;
+      }
+
+      // `/` outside comments: regex literal when `prevTokenKind === "other"`, division when `prevTokenKind === "expr-end"`.
+      if (ch === "/") {
+        if (prevTokenKind === "other" && !noClosingSlashOnLine) {
+          const endSlash = findRegexLiteralEnd(body, i);
+          if (endSlash !== -1) {
+            let flagEnd = endSlash + 1;
+            while (flagEnd < body.length && /[A-Za-z]/.test(body[flagEnd]!)) flagEnd++;
+            out.push(body.slice(i, flagEnd));
+            i = flagEnd;
+            prevTokenKind = "expr-end";
+            continue;
+          }
+          noClosingSlashOnLine = true;
+        }
+        out.push("/");
+        i += 1;
+        prevTokenKind = "other";
+        continue;
+      }
+
+      // Postfix/prefix `++` and `--`: neither can legally precede a JS/TS regex literal, so mark `"expr-end"`.
+      if ((ch === "+" || ch === "-") && body[i + 1] === ch) {
+        out.push(ch, ch);
+        i += 2;
+        prevTokenKind = "expr-end";
+        continue;
+      }
+
+      // Credential assignment (`api_key = "..."`, `"client_secret": '...'`, `token = \`...\``) at word/quote boundary.
+      const prevCh = i > 0 ? body[i - 1]! : "";
+      if ((ch === '"' || ch === "'" || ch === "`" || /[A-Za-z_]/.test(ch)) && !/[A-Za-z0-9_$]/.test(prevCh)) {
+        SECRET_ASSIGNMENT_STICKY_RE.lastIndex = i;
+        const m = SECRET_ASSIGNMENT_STICKY_RE.exec(body);
+        if (m) {
+          const afterOp = i + m[0].length;
+          const valQuote = readQuoteAt(body, afterOp);
+          if (valQuote) {
+            const valStart = afterOp + valQuote.length;
+            if (valQuote === "`") {
+              const closeIdx = findClosingQuoteIndex(body, valStart, "`");
+              const singlePlain = closeIdx !== -1 && !body.slice(valStart, closeIdx).includes("${");
+              if (singlePlain) {
+                const inner = body.slice(valStart, closeIdx);
+                const nextPos = closeIdx + 1;
+                if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+                  out.push(body.slice(i, valStart), MASK, "`");
+                } else {
+                  out.push(body.slice(i, nextPos));
+                }
+                i = nextPos;
+                prevTokenKind = "expr-end";
+                continue;
+              }
+              // Push a secret template frame for multiline OR interpolated template credentials so nested templates
+              // inside `${...}` never prematurely terminate masking of the outer secret template.
+              out.push(body.slice(i, valStart));
+              templateStack.push({ braceDepth: 0, maskAllText: true, secretMode: "none", secretKeyIndent: 0 });
+              justOpenedTemplate = true;
+              i = valStart;
+              continue;
+            }
+            const closeIdx = findClosingQuoteIndex(body, valStart, valQuote);
+            if (closeIdx === -1) {
+              out.push(body.slice(i, valStart), MASK);
+              secretQuote = valQuote;
+              i = body.length;
+              break;
+            }
+            const inner = body.slice(valStart, closeIdx);
+            const nextPos = closeIdx + valQuote.length;
+            if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+              out.push(body.slice(i, valStart), MASK, valQuote);
+            } else {
+              out.push(body.slice(i, nextPos));
+            }
+            i = nextPos;
+            prevTokenKind = "expr-end";
+            continue;
+          }
+          out.push(m[0]);
+          i = afterOp;
+          prevTokenKind = "other";
+          continue;
+        }
+      }
+
+      // Ordinary single/double-quoted string literal.
+      if (ch === '"' || ch === "'") {
+        const closeIdx = findClosingQuoteIndex(body, i + 1, ch);
+        if (closeIdx === -1) {
+          out.push(body.slice(i));
+          i = body.length;
+          prevTokenKind = "expr-end";
+          break;
+        }
+        out.push(body.slice(i, closeIdx + 1));
+        i = closeIdx + 1;
+        prevTokenKind = "expr-end";
+        continue;
+      }
+
+      // Ordinary backtick template literal (inherits `maskAllText` if nested inside an active secret interpolation).
+      if (ch === "`") {
+        const enclosing = templateStack.length > 0 ? templateStack[templateStack.length - 1]! : null;
+        const inheritSecretMask = enclosing !== null && (enclosing.maskAllText || enclosing.secretMode !== "none");
+        out.push("`");
+        templateStack.push({ braceDepth: 0, maskAllText: inheritSecretMask, secretMode: "none", secretKeyIndent: 0 });
+        justOpenedTemplate = true;
+        i += 1;
+        continue;
+      }
+
+      // Braces: track `${ ... }` interpolation depth on the top template frame.
+      if (ch === "{") {
+        if (templateStack.length > 0) {
+          templateStack[templateStack.length - 1]!.braceDepth += 1;
+        }
+        out.push("{");
+        i += 1;
+        prevTokenKind = "other";
+        continue;
+      }
+      if (ch === "}") {
+        if (templateStack.length > 0 && templateStack[templateStack.length - 1]!.braceDepth > 0) {
+          templateStack[templateStack.length - 1]!.braceDepth -= 1;
+        }
+        out.push("}");
+        i += 1;
+        prevTokenKind = "other";
+        continue;
+      }
+
+      // Identifier or keyword.
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < body.length && /[A-Za-z0-9_$]/.test(body[j]!)) j++;
+        const word = body.slice(i, j);
+        out.push(word);
+        i = j;
+        prevTokenKind = REGEX_PRECEDING_KEYWORDS.has(word) ? "other" : "expr-end";
+        continue;
+      }
+
+      // Number literal.
+      if (/[0-9]/.test(ch)) {
+        let j = i + 1;
+        while (j < body.length && /[0-9A-Za-z_.]/.test(body[j]!)) j++;
+        out.push(body.slice(i, j));
+        i = j;
+        prevTokenKind = "expr-end";
+        continue;
+      }
+
+      // Closing parens/brackets end expressions; all other punctuation expects an expression next.
+      out.push(ch);
+      i += 1;
+      prevTokenKind = ch === ")" || ch === "]" ? "expr-end" : "other";
+    }
+
+    const rebuilt = out.join("");
+    outLines.push(rebuilt !== body ? `${marker}${rebuilt}${cr}` : rawLine);
+  }
+
+  return outLines;
 }
 
 /**
@@ -954,7 +1147,6 @@ function scanLineAssignments(
 function redactMultilineLines(
   rawLines: readonly string[],
   isDiff: boolean,
-  mode: RedactMode,
   unwrapComments = true,
 ): string[] {
   const outLines: string[] = [];
@@ -967,15 +1159,9 @@ function redactMultilineLines(
     return nextSubstantive.any[lineIdx]!;
   };
 
-  const hasIndentedPlainContinuation = (
-    lineIdx: number,
-    keyIndent: number,
-    sourceMarker: string,
-    stopAtBacktick = false,
-  ): boolean => {
+  const hasIndentedPlainContinuation = (lineIdx: number, keyIndent: number, sourceMarker: string): boolean => {
     const nextIdx = getNextSubstantiveIdx(lineIdx, sourceMarker);
     if (nextIdx === -1) return false;
-    if (stopAtBacktick && nextSubstantive.lineFirstChar[nextIdx] === 96 /* ` */) return false;
     return nextSubstantive.lineIndent[nextIdx]! > keyIndent && nextSubstantive.lineIsMappingKey[nextIdx] === 0;
   };
 
@@ -996,8 +1182,6 @@ function redactMultilineLines(
   let state: MultilineState = { kind: "none" };
   let publicBlock: { keyIndent: number; sourceMarker: string } | null = null;
   let flowDepth = 0;
-  let codeLex: CodeLexState = emptyCodeLexState();
-  let codeLexMarker = "";
 
   for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
     const rawLine = rawLines[lineIdx]!;
@@ -1008,8 +1192,6 @@ function redactMultilineLines(
       state = { kind: "none" };
       publicBlock = null;
       flowDepth = 0;
-      codeLex = emptyCodeLexState();
-      codeLexMarker = "";
       outLines.push(rawLine);
       continue;
     }
@@ -1017,13 +1199,6 @@ function redactMultilineLines(
     const { marker, body } = splitLineMarker(line, isDiff);
     if (state.kind !== "none" && !markerAllowsContinuation(isDiff, state.sourceMarker, marker)) {
       state = { kind: "none" };
-    }
-    if (
-      mode === "code" &&
-      (codeLex.inBlockComment || codeLex.templateBraceDepths.length > 0) &&
-      !markerAllowsContinuation(isDiff, codeLexMarker, marker)
-    ) {
-      codeLex = emptyCodeLexState();
     }
     if (publicBlock !== null) {
       if (!markerAllowsContinuation(isDiff, publicBlock.sourceMarker, marker)) {
@@ -1046,7 +1221,6 @@ function redactMultilineLines(
     // are fully redacted while preserving harmless comments and outer parser state.
     if (
       unwrapComments &&
-      mode === "config" &&
       (state.kind === "none" || state.kind === "yaml-plain" || state.kind === "flow-plain") &&
       /^[ \t]*#/.test(body)
     ) {
@@ -1079,7 +1253,7 @@ function redactMultilineLines(
         meta.push({ raw: kRaw, marker: kMarker, prefix, maskedPrefix, cr: kCr });
         k++;
       }
-      const redactedInner = redactMultilineLines(innerLines, isDiff, mode, false);
+      const redactedInner = redactMultilineLines(innerLines, isDiff, false);
       for (let idx = 0; idx < redactedInner.length; idx++) {
         const m = meta[idx]!;
         if (m.prefix === null) {
@@ -1107,22 +1281,6 @@ function redactMultilineLines(
       }
       const { width, ws } = indentInfo(body);
       if (width > state.keyIndent) {
-        if (mode === "code" && codeLex.templateBraceDepths.length > 0 && body.includes("`")) {
-          const tickIdx = findClosingQuoteIndex(body, 0, "`");
-          if (tickIdx !== -1) {
-            const tail = body.slice(tickIdx);
-            const scannedTail = scanLineAssignments(tail, mode, flowDepth, false, codeLex);
-            const hasBeforeTick = body.slice(0, tickIdx).trim() !== "";
-            outLines.push(`${marker}${ws}${hasBeforeTick ? MASK : ""}${scannedTail.text}${cr}`);
-            flowDepth = scannedTail.endFlowDepth;
-            codeLex = scannedTail.endCodeLex;
-            codeLexMarker = marker;
-            state = scannedTail.enteredQuote
-              ? { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker }
-              : { kind: "none" };
-            continue;
-          }
-        }
         outLines.push(`${marker}${ws}${MASK}${cr}`);
         continue;
       }
@@ -1136,28 +1294,12 @@ function redactMultilineLines(
         continue;
       }
       if (trimmedPlain.startsWith("#")) {
-        const safeComment = scanLineAssignments(body, "config", 0, false).text;
+        const safeComment = redactCommentSegment(body, 0, body.length);
         outLines.push(safeComment !== body ? `${marker}${safeComment}${cr}` : rawLine);
         continue;
       }
       const { width, ws } = indentInfo(body);
       if (width > state.keyIndent && !YAML_MAPPING_KEY_LINE.test(body)) {
-        if (mode === "code" && codeLex.templateBraceDepths.length > 0 && body.includes("`")) {
-          const tickIdx = findClosingQuoteIndex(body, 0, "`");
-          if (tickIdx !== -1) {
-            const tail = body.slice(tickIdx);
-            const scannedTail = scanLineAssignments(tail, mode, flowDepth, false, codeLex);
-            const hasBeforeTick = body.slice(0, tickIdx).trim() !== "";
-            outLines.push(`${marker}${ws}${hasBeforeTick ? MASK : ""}${scannedTail.text}${cr}`);
-            flowDepth = scannedTail.endFlowDepth;
-            codeLex = scannedTail.endCodeLex;
-            codeLexMarker = marker;
-            state = scannedTail.enteredQuote
-              ? { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker }
-              : { kind: "none" };
-            continue;
-          }
-        }
         outLines.push(`${marker}${ws}${MASK}${cr}`);
         continue;
       }
@@ -1171,7 +1313,7 @@ function redactMultilineLines(
       if (trimmedFlow.startsWith("#")) {
         // Full-line YAML comments inside a flow mapping never clear `flow-plain`, while still redacting
         // any commented-out credentials on that comment line independently.
-        const safeComment = scanLineAssignments(body, "config", 0, false).text;
+        const safeComment = redactCommentSegment(body, 0, body.length);
         outLines.push(safeComment !== body ? `${marker}${safeComment}${cr}` : rawLine);
         continue;
       }
@@ -1181,12 +1323,10 @@ function redactMultilineLines(
         const tail = body.slice(termIdx);
         const tailDepth = Math.max(flowDepth, 1);
         const nextFlowCont = hasNonEmptyFlowContinuation(lineIdx, marker);
-        const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont, codeLex);
+        const scannedTail = scanLineAssignments(tail, tailDepth, nextFlowCont);
         const hasValueBeforeTerm = body.slice(0, termIdx).trim() !== "";
         outLines.push(`${marker}${ws}${hasValueBeforeTerm ? MASK : ""}${scannedTail.text}${cr}`);
         flowDepth = scannedTail.endFlowDepth;
-        codeLex = scannedTail.endCodeLex;
-        codeLexMarker = marker;
         if (scannedTail.enteredQuote) {
           state = { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker };
         } else if (scannedTail.enteredFlowPlain) {
@@ -1205,11 +1345,9 @@ function redactMultilineLines(
         const tail = body.slice(closeIdx + state.quote.length);
         const tailDepth = flowDepth > 0 || tail.trimStart().startsWith(",") ? Math.max(flowDepth, 1) : 0;
         const nextFlowCont = hasNonEmptyFlowContinuation(lineIdx, marker);
-        const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont, codeLex);
+        const scannedTail = scanLineAssignments(tail, tailDepth, nextFlowCont);
         outLines.push(`${marker}${ws}${MASK}${state.quote}${scannedTail.text}${cr}`);
         flowDepth = scannedTail.endFlowDepth;
-        codeLex = scannedTail.endCodeLex;
-        codeLexMarker = marker;
         if (scannedTail.enteredQuote) {
           state = { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker };
         } else if (scannedTail.enteredFlowPlain) {
@@ -1223,21 +1361,12 @@ function redactMultilineLines(
       continue;
     }
 
-    // State 0: inspect YAML key-at-line-start constructs first (in `code` mode while inside a multiline template
-    // literal's text, allow embedded YAML block & plain scalars whenever this line has no closing backtick or
-    // unclosed `${` interpolation so JS/TS lexical closing tokens on this line are never bypassed).
-    const inCodeTemplateText =
-      mode === "code" &&
-      !codeLex.inBlockComment &&
-      codeLex.templateBraceDepths.length > 0 &&
-      codeLex.templateBraceDepths[codeLex.templateBraceDepths.length - 1] === 0;
-    const inCodeMultilineLex = mode === "code" && (codeLex.inBlockComment || codeLex.templateBraceDepths.length > 0);
-    const allowTemplateYaml = inCodeTemplateText && !body.includes("`") && !hasUnclosedTemplateInterpolation(body);
-    const yamlKeyMatch = !inCodeMultilineLex || allowTemplateYaml ? YAML_KEY_PREFIX_RE.exec(body) : null;
+    // State 0: inspect YAML key-at-line-start constructs first using forward-only tag/anchor scanning.
+    const yamlKeyMatch = YAML_KEY_PREFIX_RE.exec(body);
     if (yamlKeyMatch) {
       const keyIndent = yamlKeyIndent(body);
       const afterColon = yamlKeyMatch[0].length;
-      const nextIsIndented = hasIndentedPlainContinuation(lineIdx, keyIndent, marker, allowTemplateYaml);
+      const nextIsIndented = hasIndentedPlainContinuation(lineIdx, keyIndent, marker);
       const { pos: valStart } = skipYamlNodeProperties(body, afterColon, nextIsIndented);
       const rest = body.slice(valStart);
 
@@ -1246,15 +1375,14 @@ function redactMultilineLines(
         state = { kind: "yaml-block", keyIndent, sourceMarker: marker };
         continue;
       }
-      if ((!inCodeMultilineLex && flowDepth === 0) || allowTemplateYaml) {
+      if (flowDepth === 0) {
         if (rest === "" || rest.startsWith("#")) {
-          const safeRest = rest.startsWith("#") ? scanLineAssignments(rest, "config", 0, false).text : rest;
+          const safeRest = rest.startsWith("#") ? redactCommentSegment(rest, 0, rest.length) : rest;
           outLines.push(safeRest !== rest ? `${marker}${body.slice(0, valStart)}${safeRest}${cr}` : rawLine);
           state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
           continue;
         }
-        const isCodePunctuation = mode === "code" && !allowTemplateYaml && (/[{}[\]();]/.test(rest) || rest.trim().endsWith(","));
-        if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest) && !isCodePunctuation) {
+        if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest)) {
           const trimmed = rest.trim();
           // Defer placeholder exemption when the scalar continues on indented lines below (e.g. `password: example\n  secret-part-2`).
           if (nextIsIndented && !/^\*{3,}$/.test(trimmed)) {
@@ -1271,12 +1399,12 @@ function redactMultilineLines(
     }
 
     // Track public YAML block scalars (`description: |`, `release notes: |`, `说明: |-`, `[region, service]: |`,
-    // `{api_key: SECRET}: |`, `]: |`, `- |`, etc.) in config mode so literal `{`/`[` inside public blocks never
-    // corrupt `flowDepth` for subsequent secret fields while scanning the header key itself for credentials.
-    if (mode === "config" && publicBlock === null) {
+    // `{api_key: SECRET}: |`, `]: |`, `- |`, etc.) so literal `{`/`[` inside public blocks never corrupt
+    // `flowDepth` for subsequent secret fields while scanning the header key itself for credentials.
+    if (publicBlock === null) {
       const publicBlockIndent = detectPublicYamlBlockIndent(body, flowDepth);
       if (publicBlockIndent !== null) {
-        const safeHeader = scanLineAssignments(body, mode, flowDepth, false).text;
+        const safeHeader = scanLineAssignments(body, flowDepth, false).text;
         outLines.push(safeHeader !== body ? `${marker}${safeHeader}${cr}` : rawLine);
         flowDepth = 0;
         publicBlock = { keyIndent: publicBlockIndent, sourceMarker: marker };
@@ -1285,13 +1413,9 @@ function redactMultilineLines(
     }
 
     const nextFlowCont =
-      mode === "config" && (flowDepth > 0 || body.includes("{") || body.includes("["))
-        ? hasNonEmptyFlowContinuation(lineIdx, marker)
-        : false;
-    const scanned = scanLineAssignments(body, mode, flowDepth, nextFlowCont, codeLex);
+      flowDepth > 0 || body.includes("{") || body.includes("[") ? hasNonEmptyFlowContinuation(lineIdx, marker) : false;
+    const scanned = scanLineAssignments(body, flowDepth, nextFlowCont);
     flowDepth = scanned.endFlowDepth;
-    codeLex = scanned.endCodeLex;
-    codeLexMarker = marker;
     if (scanned.enteredQuote) {
       outLines.push(`${marker}${scanned.text}${cr}`);
       state = { kind: "quoted", quote: scanned.enteredQuote, sourceMarker: marker };
@@ -1361,7 +1485,8 @@ export function redactFileLines(lines: readonly string[], options?: { mode?: Red
       pemSafe.push(line);
     }
   }
-  return redactMultilineLines(pemSafe, false, mode).map(redactSingleLine);
+  const multi = mode === "code" ? redactCodeLines(pemSafe, false) : redactMultilineLines(pemSafe, false);
+  return multi.map(redactSingleLine);
 }
 
 /**
@@ -1374,7 +1499,9 @@ export function redactContent(text: string, options?: { mode?: RedactMode }): st
   let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
   out = out.replace(PEM_UNTERMINATED, `[REDACTED PRIVATE KEY ${MASK}]`);
   const isDiff = /^(?:diff --git |@@ |--- [^\n]+\n\+\+\+ )/m.test(out);
-  return redactMultilineLines(out.split("\n"), isDiff, mode).map(redactSingleLine).join("\n");
+  const split = out.split("\n");
+  const multi = mode === "code" ? redactCodeLines(split, isDiff) : redactMultilineLines(split, isDiff);
+  return multi.map(redactSingleLine).join("\n");
 }
 
 /** A remote's URL as it may be shown: without a password or token, in its user part or its query. */
