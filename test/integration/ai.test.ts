@@ -3077,3 +3077,118 @@ test("ai Round 16 hardening: multiline & nested template interpolations and cont
     plugin.stop();
   }
 });
+
+test("ai Round 17 hardening: quoted interpolation fallbacks, template flow/quoted boundaries, JSON-in-string credentials, multiline assignments, and dot-keyword division in outbound prompts", async (t) => {
+  const repo = repository(t);
+  repo.write("src/r17-secrets.ts", "export const init = 1;\n");
+  repo.commit("seed");
+
+  repo.write(
+    "src/r17-secrets.ts",
+    [
+      'export const password = `${configured ?? "R17_OUT_TPL_FALLBACK"}`;',
+      "export const cfg = `",
+      "  db: {password: ${prefix ?? 'R17_OUT_FLOW_FALLBACK'}R17_OUT_FLOW_SUFFIX, port: 443}",
+      '  password: "R17_OUT_Q_LINE1_${part}',
+      "    # R17_OUT_HASH_IN_QUOTED_PW",
+      '    R17_OUT_Q_LINE3"',
+      "  public_r17: KEEP_R17_OUT_PUBLIC",
+      "`;",
+      'export const jsonSingle = \'{"password":"R17_OUT_JSON_SINGLE","public":"KEEP_R17_JSON_SINGLE"}\';',
+      'export const jsonDouble = "{\\"password\\":\\"R17_OUT_JSON_DOUBLE\\",\\"public\\":\\"KEEP_R17_JSON_DOUBLE\\"}";',
+      'export const uiLabel = "password: " + getLabel();',
+      "export const api_key =",
+      '  "R17_OUT_NEXTLINE_INIT";',
+      "export const ratio = metrics.new / scale; // password: R17_OUT_DOT_NEW_DIV_SECRET",
+      "export const ratioBang = value! / scale; // token: R17_OUT_NONNULL_DIV_SECRET",
+      "export const keepR17 = true; // harmless r17 outbound note",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r17-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "R17_OUT_TPL_FALLBACK",
+      "R17_OUT_FLOW_FALLBACK",
+      "R17_OUT_FLOW_SUFFIX",
+      "R17_OUT_Q_LINE1_",
+      "R17_OUT_HASH_IN_QUOTED_PW",
+      "R17_OUT_Q_LINE3",
+      "R17_OUT_JSON_SINGLE",
+      "R17_OUT_JSON_DOUBLE",
+      "R17_OUT_NEXTLINE_INIT",
+      "R17_OUT_DOT_NEW_DIV_SECRET",
+      "R17_OUT_NONNULL_DIV_SECRET",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of [
+      "port: 443}",
+      "KEEP_R17_OUT_PUBLIC",
+      "KEEP_R17_JSON_SINGLE",
+      "KEEP_R17_JSON_DOUBLE",
+      '"password: " + getLabel()',
+      "// harmless r17 outbound note",
+    ]) {
+      assert.ok(prompt.includes(kept), `expected adjacent public field or harmless text ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+
+  // Round 17 P2 #7: On Windows, a drive-rooted `.git` gitfile (`gitdir: \...` with no drive letter) must resolve
+  // against the worktree's own volume (e.g. `C:` in temp dirs even when the daemon CWD is on `D:`).
+  if (process.platform === "win32") {
+    const parent = repository(t);
+    parent.write("root.txt", "root\n");
+    parent.commit("init");
+    const wtDir = join(parent.cwd, "packages", "win-drive-rooted-sub");
+    const adminDir = join(tempSandboxParent(t), "win-drive-rooted-admin");
+    mkdirSync(wtDir, { recursive: true });
+    gitIn(wtDir, ["init", "--quiet", "--initial-branch=main"]);
+    const subRepo = repoAt(wtDir);
+    subRepo.write("index.ts", "export const v = 1;\n");
+    subRepo.commit("sub v1");
+    renameSync(join(wtDir, ".git"), adminDir);
+    const driveRootedTarget = adminDir.replace(/^[A-Za-z]:/, "");
+    assert.ok(driveRootedTarget.startsWith("\\"), `expected drive-rooted path, got ${driveRootedTarget}`);
+    writeFileSync(join(wtDir, ".git"), `gitdir: ${driveRootedTarget}\n`, "utf8");
+
+    const fakeWin = createFakePaseo();
+    const pWin = startPlugin({ paseo: fakeWin.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+    try {
+      const ctx1 = await pWin.call(aiCommitContextRpc, {
+        cwd: parent.cwd,
+        scope: "all",
+        amend: false,
+        includeUntrackedContent: false,
+      });
+      assert.ok(ctx1.fingerprint.length > 0, "Windows drive-rooted gitfile must produce a non-empty Apply fingerprint");
+
+      subRepo.write("index.ts", "export const v = 2;\n");
+      subRepo.commit("sub v2");
+      const ctx2 = await pWin.call(aiCommitContextRpc, {
+        cwd: parent.cwd,
+        scope: "all",
+        amend: false,
+        includeUntrackedContent: false,
+      });
+      assert.ok(ctx2.fingerprint.length > 0);
+      assert.notEqual(ctx2.fingerprint, ctx1.fingerprint, "advancing HEAD in a Windows drive-rooted gitfile repo must change fingerprint");
+    } finally {
+      pWin.stop();
+    }
+  }
+});

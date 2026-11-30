@@ -130,23 +130,81 @@ function skipYamlNodeProperties(
     const ch = text[pos];
     if (ch !== "!" && ch !== "&") break;
     let end = pos + 1;
-    while (end < text.length && text[end] !== " " && text[end] !== "\t" && text[end] !== "\r" && text[end] !== "\n") {
-      end++;
+    if (ch === "!" && text[pos + 1] === "<") {
+      // Verbatim YAML tag `!<uri>`: stop at `>`, another `<` (guarantees pairwise-disjoint linear scans across
+      // repeated `!<` entries on one line), flow braces, quotes, or whitespace.
+      end = pos + 2;
+      while (end < text.length) {
+        const c = text[end]!;
+        if (c === ">") {
+          end += 1;
+          break;
+        }
+        if (
+          c === "<" ||
+          c === " " ||
+          c === "\t" ||
+          c === "\r" ||
+          c === "\n" ||
+          c === "{" ||
+          c === "}" ||
+          c === '"' ||
+          c === "'" ||
+          c === "`"
+        ) {
+          break;
+        }
+        end += 1;
+      }
+    } else {
+      // Anchor `&name` or shorthand tag `!tag` / `!!str` / `!e!tag`: YAML 1.2.2 forbids flow indicators,
+      // whitespace, quotes, and assignment separators inside anchor/shorthand-tag tokens, ensuring disjoint O(N) scans.
+      while (end < text.length) {
+        const c = text[end]!;
+        if (
+          c === " " ||
+          c === "\t" ||
+          c === "\r" ||
+          c === "\n" ||
+          c === "," ||
+          c === "{" ||
+          c === "}" ||
+          c === "[" ||
+          c === "]" ||
+          c === ":" ||
+          c === "=" ||
+          c === "&" ||
+          c === '"' ||
+          c === "'" ||
+          c === "`"
+        ) {
+          break;
+        }
+        end += 1;
+      }
     }
     const token = text.slice(pos, end);
     let afterWs = end;
     while (afterWs < text.length && (text[afterWs] === " " || text[afterWs] === "\t")) afterWs++;
-    const hasFollowingToken = afterWs < text.length && text[afterWs] !== "\r" && text[afterWs] !== "\n" && text[afterWs] !== "#";
+    const followedByWs = afterWs > end;
+    const atLineEndOrComment =
+      afterWs >= text.length || text[afterWs] === "\r" || text[afterWs] === "\n" || text[afterWs] === "#";
+    const hasFollowingToken =
+      followedByWs &&
+      !atLineEndOrComment &&
+      text[afterWs] !== "," &&
+      text[afterWs] !== "}" &&
+      text[afterWs] !== "]";
     const looksLikeYamlProp =
       ch === "&"
         ? /^&[A-Za-z0-9_.-]+$/.test(token)
-        : /^!(?:![A-Za-z0-9_.-]+|<[^>\s]+>|[A-Za-z0-9_.-]*)$/.test(token);
-    if (hasFollowingToken) {
+        : /^!(?:![A-Za-z0-9_.-]+|<[^>\s]+>|[A-Za-z0-9_./-]*(?:![A-Za-z0-9_./-]+)?)$/.test(token);
+    if (hasFollowingToken && looksLikeYamlProp) {
       sawProperty = true;
       pos = afterWs;
       continue;
     }
-    if (allowTrailingProperty && looksLikeYamlProp) {
+    if (allowTrailingProperty && atLineEndOrComment && looksLikeYamlProp) {
       sawProperty = true;
       pos = afterWs;
       break;
@@ -458,6 +516,11 @@ function redactCommentSegment(text: string, start: number, end: number): string 
           emitPos = valEnd;
           break;
         }
+        if (!trimmed.includes(":") && !trimmed.includes("=")) {
+          SECRET_ASSIGNMENT_RE.lastIndex = valEnd;
+          aMatch = SECRET_ASSIGNMENT_RE.exec(segment);
+          continue;
+        }
       }
     }
     SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
@@ -465,6 +528,203 @@ function redactCommentSegment(text: string, start: number, end: number): string 
   }
   if (emitPos === 0) return segment;
   out.push(segment.slice(emitPos));
+  return out.join("");
+}
+
+const EMBEDDED_STRING_SECRET_KEY_RE = new RegExp(
+  `((?:\\\\"\\b${SECRET_FIELD_NAME}\\b\\\\"|\\"\\b${SECRET_FIELD_NAME}\\b\\"|\\\\'\\b${SECRET_FIELD_NAME}\\b\\\\'|'\\b${SECRET_FIELD_NAME}\\b'|\\b${SECRET_FIELD_NAME}\\b)[ \\t]*[:=][ \\t]*)`,
+  "gi",
+);
+
+function findEscapedInnerQuoteEnd(text: string, start: number, quoteChar: '"' | "'"): number {
+  for (let p = start; p < text.length; p++) {
+    if (text[p] !== "\\") continue;
+    // Count consecutive backslash pairs `\\` followed by either another `\\` or `\"` / `\'`:
+    // Inside a JS string, `\\\\` is an escaped backslash and `\\\"` (4 chars) is an escaped quote inside JSON.
+    if (text[p + 1] === "\\") {
+      if (text[p + 2] === "\\" && (text[p + 3] === "\\" || text[p + 3] === quoteChar)) {
+        p += 3;
+      } else {
+        p += 1;
+      }
+      continue;
+    }
+    if (text[p + 1] === quoteChar) return p;
+    p += 1;
+  }
+  return -1;
+}
+
+/**
+ * Linear-time redactor for structured credentials serialized inside an ordinary bounded source string literal
+ * (e.g. `'{"password":"literal-value"}'`, `"{\"password\":\"literal-value\"}"`, `'{password: literal-value}'`,
+ * `'password: "secret"'`), while leaving plain UI labels (`"password: "`) and unquoted prose intact.
+ */
+function redactEmbeddedStringCredentials(inner: string, outerQuote: QuoteDelimiter): string {
+  if (inner.length < 8) return inner;
+  EMBEDDED_STRING_SECRET_KEY_RE.lastIndex = 0;
+  let m = EMBEDDED_STRING_SECRET_KEY_RE.exec(inner);
+  if (!m) return inner;
+
+  const out: string[] = [];
+  let emitPos = 0;
+  let depthPos = 0;
+  let flowDepth = 0;
+  let inInnerQuote: '"' | "'" | '\\"' | "\\'" | null = null;
+
+  const advanceInnerFlow = (to: number): void => {
+    for (let p = depthPos; p < to; p++) {
+      const c = inner[p]!;
+      if (inInnerQuote !== null) {
+        if (inInnerQuote.length === 2) {
+          if (c === "\\") {
+            if (inner[p + 1] === "\\") {
+              if (inner[p + 2] === "\\" && (inner[p + 3] === "\\" || inner[p + 3] === inInnerQuote[1])) {
+                p += 3;
+              } else {
+                p += 1;
+              }
+              continue;
+            }
+            if (inner[p + 1] === inInnerQuote[1]) {
+              inInnerQuote = null;
+              p += 1;
+              continue;
+            }
+            p += 1;
+          }
+          continue;
+        }
+        if (c === "\\") {
+          p += 1;
+          continue;
+        }
+        if (c === inInnerQuote) inInnerQuote = null;
+        continue;
+      }
+      if (outerQuote === '"' && c === "\\" && inner[p + 1] === '"') {
+        inInnerQuote = '\\"';
+        p += 1;
+        continue;
+      }
+      if (outerQuote === "'" && c === "\\" && inner[p + 1] === "'") {
+        inInnerQuote = "\\'";
+        p += 1;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        inInnerQuote = c;
+        continue;
+      }
+      if (c === "{" || c === "[") flowDepth += 1;
+      else if (c === "}" || c === "]") flowDepth = Math.max(0, flowDepth - 1);
+    }
+    depthPos = to;
+  };
+
+  while (m) {
+    if (m.index > depthPos) advanceInnerFlow(m.index);
+    const afterOp = m.index + m[0].length;
+    if (afterOp > depthPos) advanceInnerFlow(afterOp);
+
+    // 1. Escaped JSON/serialized quote matching the outer JS string delimiter (`\"...\"` or `\'...\'`).
+    const escapedDelim: '\\"' | "\\'" | null =
+      outerQuote === '"' && inner.startsWith('\\"', afterOp)
+        ? '\\"'
+        : outerQuote === "'" && inner.startsWith("\\'", afterOp)
+          ? "\\'"
+          : null;
+    if (escapedDelim !== null) {
+      const valStart = afterOp + 2;
+      const closeIdx = findEscapedInnerQuoteEnd(inner, valStart, escapedDelim[1] as '"' | "'");
+      if (closeIdx === -1) {
+        const val = inner.slice(valStart).trim();
+        if (val.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(val)) {
+          out.push(inner.slice(emitPos, valStart), MASK);
+          emitPos = inner.length;
+        }
+        break;
+      }
+      const val = inner.slice(valStart, closeIdx);
+      const nextPos = closeIdx + 2;
+      if (val.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(val.trim())) {
+        out.push(inner.slice(emitPos, valStart), MASK, escapedDelim);
+        emitPos = nextPos;
+      }
+      inInnerQuote = null;
+      depthPos = nextPos;
+      EMBEDDED_STRING_SECRET_KEY_RE.lastIndex = nextPos;
+      m = EMBEDDED_STRING_SECRET_KEY_RE.exec(inner);
+      continue;
+    }
+
+    // 2. Raw inner quote (`"..."`, `'...'`, `` `...` ``, `"""..."""`, `'''...'''`).
+    const rawQuote = readQuoteAt(inner, afterOp);
+    if (rawQuote !== null) {
+      const valStart = afterOp + rawQuote.length;
+      const closeIdx = findClosingQuoteIndex(inner, valStart, rawQuote);
+      if (closeIdx === -1) {
+        const val = inner.slice(valStart).trim();
+        if (val.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(val)) {
+          out.push(inner.slice(emitPos, valStart), MASK);
+          emitPos = inner.length;
+        }
+        break;
+      }
+      const val = inner.slice(valStart, closeIdx);
+      const nextPos = closeIdx + rawQuote.length;
+      if (val.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(val.trim())) {
+        out.push(inner.slice(emitPos, valStart), MASK, rawQuote);
+        emitPos = nextPos;
+      }
+      inInnerQuote = null;
+      depthPos = nextPos;
+      EMBEDDED_STRING_SECRET_KEY_RE.lastIndex = nextPos;
+      m = EMBEDDED_STRING_SECRET_KEY_RE.exec(inner);
+      continue;
+    }
+
+    // 3. Unquoted value inside a serialized flow collection (`{password: literal-value, host: ok}`).
+    if (flowDepth > 0 && afterOp < inner.length) {
+      const first = inner[afterOp]!;
+      if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
+        let endIdx = afterOp;
+        while (endIdx < inner.length) {
+          const ch = inner[endIdx]!;
+          if (ch === "," || ch === "}" || ch === "]" || ch === "\r" || ch === "\n") break;
+          if (ch === "#" && endIdx > afterOp && (inner[endIdx - 1] === " " || inner[endIdx - 1] === "\t")) break;
+          endIdx++;
+        }
+        let valEnd = endIdx;
+        while (valEnd > afterOp && (inner[valEnd - 1] === " " || inner[valEnd - 1] === "\t")) valEnd--;
+        const trimmed = inner.slice(afterOp, valEnd).trim();
+        if (
+          trimmed.length >= 4 &&
+          !/^\*{3,}$/.test(trimmed) &&
+          !SAFE_PLACEHOLDER_VALUE.test(trimmed) &&
+          !TS_TYPE_UNION.test(trimmed)
+        ) {
+          out.push(inner.slice(emitPos, afterOp), MASK);
+          emitPos = valEnd;
+          depthPos = valEnd;
+          EMBEDDED_STRING_SECRET_KEY_RE.lastIndex = valEnd;
+          m = EMBEDDED_STRING_SECRET_KEY_RE.exec(inner);
+          continue;
+        }
+        if (!trimmed.includes(":") && !trimmed.includes("=")) {
+          EMBEDDED_STRING_SECRET_KEY_RE.lastIndex = endIdx;
+          m = EMBEDDED_STRING_SECRET_KEY_RE.exec(inner);
+          continue;
+        }
+      }
+    }
+
+    EMBEDDED_STRING_SECRET_KEY_RE.lastIndex = afterOp;
+    m = EMBEDDED_STRING_SECRET_KEY_RE.exec(inner);
+  }
+
+  if (emitPos === 0) return inner;
+  out.push(inner.slice(emitPos));
   return out.join("");
 }
 
@@ -649,6 +909,17 @@ function scanLineAssignments(
         const trimmed = input.slice(qStart, valEnd).trim();
         const alreadyMasked = /^\*{3,}$/.test(trimmed);
         const continuesAcrossLines = inFlowContext && !terminatedByFlow && nextLineContinuesFlow;
+        if (alreadyMasked && continuesAcrossLines) {
+          const tail = input.slice(valEnd);
+          const hashIdx = tail.indexOf("#");
+          const safeTail =
+            hashIdx !== -1 ? `${tail.slice(0, hashIdx)}${redactCommentSegment(tail, hashIdx, tail.length)}` : tail;
+          if (emitPos === 0 && safeTail === tail) {
+            return { text: input, enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+          }
+          out.push(input.slice(emitPos, valEnd), safeTail);
+          return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+        }
         // Defer placeholder exemption when the scalar wraps onto a subsequent line; only a complete
         // single-line scalar can be safely classified as a placeholder (e.g. `example`, `null`).
         const isRealValue =
@@ -670,6 +941,11 @@ function scanLineAssignments(
             return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
           }
           SECRET_ASSIGNMENT_RE.lastIndex = valEnd;
+          aMatch = SECRET_ASSIGNMENT_RE.exec(input);
+          continue;
+        }
+        if (!trimmed.includes(":") && !trimmed.includes("=")) {
+          SECRET_ASSIGNMENT_RE.lastIndex = endIdx;
           aMatch = SECRET_ASSIGNMENT_RE.exec(input);
           continue;
         }
@@ -718,15 +994,29 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
     return nextSubstantive.lineIndent[nextIdx]! > keyIndent && nextSubstantive.lineIsMappingKey[nextIdx] === 0;
   };
 
+  const hasNonEmptyTemplateFlowContinuation = (lineIdx: number, sourceMarker: string): boolean => {
+    const nextIdx = !isDiff
+      ? nextSubstantive.any[lineIdx]!
+      : sourceMarker === "+"
+        ? nextSubstantive.plus[lineIdx]!
+        : sourceMarker === "-"
+          ? nextSubstantive.minus[lineIdx]!
+          : nextSubstantive.any[lineIdx]!;
+    if (nextIdx === -1) return false;
+    const ch = nextSubstantive.lineFirstChar[nextIdx]!;
+    return ch !== 0 && ch !== 96 /* ` */ && ch !== 44 /* , */ && ch !== 125 /* } */ && ch !== 93 /* ] */;
+  };
+
   interface TemplateFrame {
     /** `0` when scanning this template's literal text; `>= 1` inside `${ ... }` interpolation braces. */
     braceDepth: number;
     /** True when the entire template literal belongs to a secret value (or nested inside a secret interpolation). */
     maskAllText: boolean;
-    /** Active embedded YAML/config/quoted credential state inside this template's literal text. */
-    secretMode: "none" | "yaml-plain" | "yaml-block" | "quoted";
+    /** Active embedded YAML/config/quoted/flow credential state inside this template's literal text. */
+    secretMode: "none" | "yaml-plain" | "yaml-block" | "quoted" | "flow-plain";
     secretKeyIndent: number;
     secretQuote: QuoteDelimiter | null;
+    flowDepth: number;
   }
 
   let inBlockComment = false;
@@ -736,6 +1026,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
   let parenStack: boolean[] = [];
   let pendingCondParen = false;
   let prevWasDot = false;
+  let pendingSecretValue = false;
   let activeMarker = "";
 
   const resetLexState = (): void => {
@@ -746,6 +1037,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
     parenStack = [];
     pendingCondParen = false;
     prevWasDot = false;
+    pendingSecretValue = false;
     activeMarker = "";
   };
 
@@ -770,6 +1062,59 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
     let i = 0;
     let noClosingSlashOnLine = false;
     let justOpenedTemplate = false;
+    let seenTokenOnLine = false;
+
+    // Shared helper to consume a quoted or template-literal credential value (same line or after line break/comments).
+    const consumeSecretQuotedValue = (prefixStart: number, quotePos: number, valQuote: QuoteDelimiter): boolean => {
+      const valStart = quotePos + valQuote.length;
+      if (valQuote === "`") {
+        const closeIdx = findClosingQuoteIndex(body, valStart, "`");
+        const singlePlain = closeIdx !== -1 && !body.slice(valStart, closeIdx).includes("${");
+        if (singlePlain) {
+          const inner = body.slice(valStart, closeIdx);
+          const nextPos = closeIdx + 1;
+          if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+            out.push(body.slice(prefixStart, valStart), MASK, "`");
+          } else {
+            out.push(body.slice(prefixStart, nextPos));
+          }
+          i = nextPos;
+          prevTokenKind = "expr-end";
+          return false;
+        }
+        // Push a secret template frame for multiline OR interpolated template credentials so nested templates
+        // and quoted fallbacks inside `${...}` stay redacted without prematurely terminating outer masking.
+        out.push(body.slice(prefixStart, valStart));
+        templateStack.push({
+          braceDepth: 0,
+          maskAllText: true,
+          secretMode: "none",
+          secretKeyIndent: 0,
+          secretQuote: null,
+          flowDepth: 0,
+        });
+        justOpenedTemplate = true;
+        i = valStart;
+        return false;
+      }
+      const closeIdx = findClosingQuoteIndex(body, valStart, valQuote);
+      if (closeIdx === -1) {
+        out.push(body.slice(prefixStart, valStart), MASK);
+        secretQuote = valQuote;
+        i = body.length;
+        return true;
+      }
+      const inner = body.slice(valStart, closeIdx);
+      const nextPos = closeIdx + valQuote.length;
+      if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+        out.push(body.slice(prefixStart, valStart), MASK, valQuote);
+      } else {
+        out.push(body.slice(prefixStart, nextPos));
+      }
+      i = nextPos;
+      prevTokenKind = "expr-end";
+      return false;
+    };
 
     // Update embedded YAML secret state at the start of a physical line when already in template literal text.
     if (!inBlockComment && secretQuote === null && templateStack.length > 0) {
@@ -808,6 +1153,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         i = closeIdx + secretQuote.length;
         secretQuote = null;
         prevTokenKind = "expr-end";
+        seenTokenOnLine = true;
         continue;
       }
 
@@ -852,6 +1198,21 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         const atLineStart = chunkStart === 0;
         const canMatchYamlKey = atLineStart || justOpenedTemplate;
         justOpenedTemplate = false;
+        const nextFlowCont =
+          endedBy === "interp" || (endedBy === "eol" && hasNonEmptyTemplateFlowContinuation(lineIdx, marker));
+
+        const applyScanResult = (res: ReturnType<typeof scanLineAssignments>): void => {
+          out.push(res.text);
+          topFrame.flowDepth = res.endFlowDepth;
+          if (endedBy !== "backtick") {
+            if (res.enteredQuote !== null) {
+              topFrame.secretMode = "quoted";
+              topFrame.secretQuote = res.enteredQuote;
+            } else if (res.enteredFlowPlain) {
+              topFrame.secretMode = "flow-plain";
+            }
+          }
+        };
 
         if (topFrame.maskAllText) {
           if (chunk.trim() === "") {
@@ -883,11 +1244,45 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
             topFrame.secretQuote = null;
             const tail = chunk.slice(closeIdx + q.length);
             if (tail.length > 0) {
-              const tailRes = scanLineAssignments(tail, 0, false);
-              out.push(tailRes.text);
-              if (tailRes.enteredQuote !== null && endedBy !== "backtick") {
-                topFrame.secretMode = "quoted";
-                topFrame.secretQuote = tailRes.enteredQuote;
+              const tailDepth =
+                topFrame.flowDepth > 0 || tail.trimStart().startsWith(",") ? Math.max(topFrame.flowDepth, 1) : 0;
+              applyScanResult(scanLineAssignments(tail, tailDepth, nextFlowCont));
+            }
+          }
+        } else if (topFrame.secretMode === "flow-plain") {
+          if (chunk.trim() === "") {
+            out.push(chunk);
+          } else if (atLineStart && chunk.trimStart().startsWith("#")) {
+            out.push(redactCommentSegment(chunk, 0, chunk.length));
+          } else {
+            const termIdx = findFlowTerminatorIndex(chunk);
+            if (termIdx !== -1) {
+              const beforeTerm = chunk.slice(0, termIdx);
+              if (beforeTerm.trim() !== "") {
+                out.push(atLineStart ? `${indentInfo(beforeTerm).ws}${MASK}` : MASK);
+              } else {
+                out.push(beforeTerm);
+              }
+              topFrame.secretMode = "none";
+              const tail = chunk.slice(termIdx);
+              const tailDepth = Math.max(topFrame.flowDepth, 1);
+              applyScanResult(scanLineAssignments(tail, tailDepth, nextFlowCont));
+            } else {
+              let commentIdx = -1;
+              for (let p = 0; p < chunk.length; p++) {
+                if (chunk[p] === "#" && p > 0 && (chunk[p - 1] === " " || chunk[p - 1] === "\t")) {
+                  commentIdx = p;
+                  break;
+                }
+              }
+              const valPart = commentIdx !== -1 ? chunk.slice(0, commentIdx) : chunk;
+              const commentOut = commentIdx !== -1 ? redactCommentSegment(chunk, commentIdx, chunk.length) : "";
+              if (valPart.trim() === "") {
+                out.push(valPart, commentOut);
+              } else {
+                const trailWs = valPart.length - valPart.trimEnd().length;
+                const trail = commentIdx !== -1 && trailWs > 0 ? valPart.slice(valPart.length - trailWs) : "";
+                out.push(atLineStart ? `${indentInfo(valPart).ws}${MASK}${trail}${commentOut}` : `${MASK}${trail}${commentOut}`);
               }
             }
           }
@@ -902,7 +1297,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
             out.push(MASK);
           }
         } else {
-          const ym = canMatchYamlKey ? YAML_KEY_PREFIX_RE.exec(chunk) : null;
+          const ym = canMatchYamlKey && topFrame.flowDepth === 0 ? YAML_KEY_PREFIX_RE.exec(chunk) : null;
           if (ym) {
             const keyIndent = atLineStart ? yamlKeyIndent(chunk) : 0;
             const nextIsIndented =
@@ -917,19 +1312,17 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
               out.push(rest.startsWith("#") ? `${chunk.slice(0, valStart)}${redactCommentSegment(rest, 0, rest.length)}` : chunk);
               topFrame.secretMode = "yaml-plain";
               topFrame.secretKeyIndent = keyIndent;
+            } else if (readQuoteAt(chunk, valStart) !== null || rest.startsWith("{") || rest.startsWith("[")) {
+              // Preserve actual quoted or flow-collection scalar mode BEFORE `endedBy === "interp"` so a quoted
+              // password containing `${...}` and a subsequent `#`-prefixed line stays `"quoted"` rather than
+              // reverting to `"yaml-plain"`.
+              applyScanResult(scanLineAssignments(chunk, topFrame.flowDepth, nextFlowCont));
             } else if (endedBy === "interp") {
               out.push(`${chunk.slice(0, valStart)}${rest.trim() !== "" ? MASK : ""}`);
               // Carry secret state through the interpolation (whether single-line, multiline, or nested) so any
               // literal suffix after `}` and any indented continuation lines below stay masked.
               topFrame.secretMode = "yaml-plain";
               topFrame.secretKeyIndent = keyIndent;
-            } else if (readQuoteAt(chunk, valStart) !== null) {
-              const res = scanLineAssignments(chunk, 0, false);
-              out.push(res.text);
-              if (res.enteredQuote !== null && endedBy !== "backtick") {
-                topFrame.secretMode = "quoted";
-                topFrame.secretQuote = res.enteredQuote;
-              }
             } else {
               let commentIdx = -1;
               for (let p = valStart; p < chunk.length; p++) {
@@ -956,12 +1349,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
               }
             }
           } else {
-            const res = scanLineAssignments(chunk, 0, false);
-            out.push(res.text);
-            if (res.enteredQuote !== null && endedBy !== "backtick") {
-              topFrame.secretMode = "quoted";
-              topFrame.secretQuote = res.enteredQuote;
-            }
+            applyScanResult(scanLineAssignments(chunk, topFrame.flowDepth, nextFlowCont));
           }
         }
 
@@ -969,11 +1357,13 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
           out.push("${");
           topFrame.braceDepth = 1;
           prevTokenKind = "other";
+          seenTokenOnLine = true;
           i = chunkEnd + 2;
         } else if (endedBy === "backtick") {
           out.push("`");
           templateStack.pop();
           prevTokenKind = "expr-end";
+          seenTokenOnLine = true;
           i = chunkEnd + 1;
         } else {
           i = body.length;
@@ -984,7 +1374,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
       // 4. Normal source code (top-level or inside `${ ... }` interpolation).
       const ch = body[i]!;
 
-      // Horizontal whitespace: preserves `prevTokenKind`.
+      // Horizontal whitespace: preserves `prevTokenKind`, `pendingCondParen`, `prevWasDot`, `pendingSecretValue`.
       if (ch === " " || ch === "\t") {
         let j = i + 1;
         while (j < body.length && (body[j] === " " || body[j] === "\t")) j++;
@@ -993,14 +1383,14 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         continue;
       }
 
-      // Single-line `//` comment: redact independently, preserving `prevTokenKind`.
+      // Single-line `//` comment: redact independently, preserving lookbehind flags.
       if (ch === "/" && body[i + 1] === "/") {
         out.push("//", redactCommentSegment(body, i + 2, body.length));
         i = body.length;
         break;
       }
 
-      // Block `/* ... */` comment: redact inline or carry `inBlockComment` across lines, preserving `prevTokenKind`.
+      // Block `/* ... */` comment: redact inline or carry `inBlockComment` across lines, preserving lookbehind flags.
       if (ch === "/" && body[i + 1] === "*") {
         const bcEnd = body.indexOf("*/", i + 2);
         if (bcEnd === -1) {
@@ -1024,8 +1414,12 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
       // Non-whitespace/non-comment token begins: snapshot and clear lookbehind flags.
       const condParen = pendingCondParen;
       const afterDot = prevWasDot;
+      const wasPendingSecret = pendingSecretValue;
+      const hadTokenOnLine = seenTokenOnLine;
       pendingCondParen = false;
       prevWasDot = false;
+      pendingSecretValue = false;
+      seenTokenOnLine = true;
 
       // `/` outside comments: regex literal when `prevTokenKind === "other"`, division when `prevTokenKind === "expr-end"`.
       if (ch === "/") {
@@ -1066,88 +1460,77 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
           const afterOp = i + m[0].length;
           const valQuote = readQuoteAt(body, afterOp);
           if (valQuote) {
-            const valStart = afterOp + valQuote.length;
-            if (valQuote === "`") {
-              const closeIdx = findClosingQuoteIndex(body, valStart, "`");
-              const singlePlain = closeIdx !== -1 && !body.slice(valStart, closeIdx).includes("${");
-              if (singlePlain) {
-                const inner = body.slice(valStart, closeIdx);
-                const nextPos = closeIdx + 1;
-                if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
-                  out.push(body.slice(i, valStart), MASK, "`");
-                } else {
-                  out.push(body.slice(i, nextPos));
-                }
-                i = nextPos;
-                prevTokenKind = "expr-end";
-                continue;
-              }
-              // Push a secret template frame for multiline OR interpolated template credentials so nested templates
-              // inside `${...}` never prematurely terminate masking of the outer secret template.
-              out.push(body.slice(i, valStart));
-              templateStack.push({
-                braceDepth: 0,
-                maskAllText: true,
-                secretMode: "none",
-                secretKeyIndent: 0,
-                secretQuote: null,
-              });
-              justOpenedTemplate = true;
-              i = valStart;
-              continue;
-            }
-            const closeIdx = findClosingQuoteIndex(body, valStart, valQuote);
-            if (closeIdx === -1) {
-              out.push(body.slice(i, valStart), MASK);
-              secretQuote = valQuote;
-              i = body.length;
-              break;
-            }
-            const inner = body.slice(valStart, closeIdx);
-            const nextPos = closeIdx + valQuote.length;
-            if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
-              out.push(body.slice(i, valStart), MASK, valQuote);
-            } else {
-              out.push(body.slice(i, nextPos));
-            }
-            i = nextPos;
-            prevTokenKind = "expr-end";
+            if (consumeSecretQuotedValue(i, afterOp, valQuote)) break;
             continue;
           }
           out.push(m[0]);
           i = afterOp;
           prevTokenKind = "other";
+          pendingSecretValue = true;
           continue;
         }
       }
 
-      // Ordinary single/double-quoted (or Python triple-quoted) string literal.
+      const enclosingFrame = templateStack.length > 0 ? templateStack[templateStack.length - 1]! : null;
+      const inSecretInterp =
+        enclosingFrame !== null && (enclosingFrame.maskAllText || enclosingFrame.secretMode !== "none");
+
+      // Single/double-quoted (or Python triple-quoted) string literal.
       if (ch === '"' || ch === "'") {
         const q = readQuoteAt(body, i) ?? ch;
-        const closeIdx = findClosingQuoteIndex(body, i + q.length, q);
+        if (wasPendingSecret) {
+          if (consumeSecretQuotedValue(i, i, q)) break;
+          continue;
+        }
+        const valStart = i + q.length;
+        const closeIdx = findClosingQuoteIndex(body, valStart, q);
+        if (inSecretInterp) {
+          if (closeIdx === -1) {
+            out.push(q, MASK);
+            secretQuote = q;
+            i = body.length;
+            break;
+          }
+          const inner = body.slice(valStart, closeIdx);
+          if (inner.trim().length > 0) {
+            out.push(q, MASK, q);
+          } else {
+            out.push(body.slice(i, closeIdx + q.length));
+          }
+          i = closeIdx + q.length;
+          prevTokenKind = "expr-end";
+          continue;
+        }
         if (closeIdx === -1) {
-          out.push(body.slice(i));
+          const inner = body.slice(valStart);
+          const safeInner = redactEmbeddedStringCredentials(inner, q);
+          out.push(safeInner !== inner ? `${q}${safeInner}` : body.slice(i));
           i = body.length;
           prevTokenKind = "expr-end";
           break;
         }
-        out.push(body.slice(i, closeIdx + q.length));
+        const inner = body.slice(valStart, closeIdx);
+        const safeInner = redactEmbeddedStringCredentials(inner, q);
+        out.push(safeInner !== inner ? `${q}${safeInner}${q}` : body.slice(i, closeIdx + q.length));
         i = closeIdx + q.length;
         prevTokenKind = "expr-end";
         continue;
       }
 
-      // Ordinary backtick template literal (inherits `maskAllText` if nested inside an active secret interpolation).
+      // Backtick template literal (inherits `maskAllText` if pending secret value or nested inside a secret interpolation).
       if (ch === "`") {
-        const enclosing = templateStack.length > 0 ? templateStack[templateStack.length - 1]! : null;
-        const inheritSecretMask = enclosing !== null && (enclosing.maskAllText || enclosing.secretMode !== "none");
+        if (wasPendingSecret) {
+          if (consumeSecretQuotedValue(i, i, "`")) break;
+          continue;
+        }
         out.push("`");
         templateStack.push({
           braceDepth: 0,
-          maskAllText: inheritSecretMask,
+          maskAllText: inSecretInterp,
           secretMode: "none",
           secretKeyIndent: 0,
           secretQuote: null,
+          flowDepth: 0,
         });
         justOpenedTemplate = true;
         i += 1;
@@ -1155,9 +1538,10 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
       }
 
       // Parentheses: track whether `(...)` belongs to `if`/`while`/`for`/`with` so `if (ok) /re/` vs `(a + b) / c`
-      // are both classified accurately.
+      // are both classified accurately, and preserve `pendingSecretValue` across grouping `const password = ("...")`.
       if (ch === "(") {
         parenStack.push(condParen);
+        if (wasPendingSecret) pendingSecretValue = true;
         out.push("(");
         i += 1;
         prevTokenKind = "other";
@@ -1191,7 +1575,16 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         continue;
       }
 
-      // Identifier or keyword.
+      // TypeScript postfix non-null assertion (`value! / scale`) preserves `"expr-end"` on the same line, while unary
+      // logical NOT (`!/re/.test(s)`) and `!=`/`!==` expect an expression next.
+      if (ch === "!" && body[i + 1] !== "=") {
+        out.push("!");
+        i += 1;
+        prevTokenKind = hadTokenOnLine && prevTokenKind === "expr-end" ? "expr-end" : "other";
+        continue;
+      }
+
+      // Identifier or keyword (member properties after `.` like `metrics.new` are expressions, never keywords).
       if (/[A-Za-z_$]/.test(ch)) {
         let j = i + 1;
         while (j < body.length && /[A-Za-z0-9_$]/.test(body[j]!)) j++;
@@ -1199,7 +1592,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         out.push(word);
         i = j;
         pendingCondParen = !afterDot && CONDITIONAL_KEYWORDS.has(word);
-        prevTokenKind = REGEX_PRECEDING_KEYWORDS.has(word) ? "other" : "expr-end";
+        prevTokenKind = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word) ? "other" : "expr-end";
         continue;
       }
 

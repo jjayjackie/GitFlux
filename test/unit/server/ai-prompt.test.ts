@@ -14,6 +14,7 @@ import {
   isSensitivePath,
   isSummaryOnlyPath,
   resolveCommitScope,
+  resolveGitfileTargetPath,
 } from "../../../server/aiCollector.ts";
 import {
   AI_COMMIT_OUTPUT_SCHEMA,
@@ -931,6 +932,101 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(tplQcOut.includes("public_after_mlq: KEEP_AFTER_MLQ"), tplQcOut);
   assert.ok(tplQcOut.includes("trailing_public`"), tplQcOut);
   assert.equal(redactContent(tplQcOut, { mode: "code" }), tplQcOut, "tplQuotedAndCond redaction must be idempotent");
+
+  // Round 17 P0 #1-#5 & P1 #6:
+  // 1. Quoted fallbacks inside credential interpolations (`${configured ?? "literal-fallback"}`).
+  // 2. Inline/multiline flow mappings inside templates (`db: {password: ${p}SUFFIX, port: 443}`) and quoted YAML
+  //    passwords containing `${` followed by `#`-prefixed lines.
+  // 3. Serialized credentials inside ordinary source strings (`'{"password":"..."}'`, `"{\"password\":\"...\"}"`,
+  //    `'{password: ...}'`) while preserving plain UI labels (`"password: "`) and prose.
+  // 4. Line breaks / comments / grouping parens after credential assignments (`const password =\n  "..."`).
+  // 5. Division after keyword-named member properties (`metrics.new / scale`) & TS non-null (`value! / scale`).
+  // 6. Linear O(N) scanning of compact `&`-prefixed / `!`-prefixed / `!<`-prefixed flow assignments in templates.
+  const r17Code = [
+    'const password = `${configured ?? "R17_TPL_FALLBACK_DOUBLE"}`;',
+    "const cfgFlowAndQuoted = `",
+    "  db: {password: ${prefix ?? 'R17_FLOW_INTERP_FALLBACK'}R17_FLOW_PRIVATE_SUFFIX, port: 443}",
+    '  password: "R17_QUOTED_INTERP_LINE1_${part}',
+    "    # R17_HASH_LINE_INSIDE_QUOTED_PASSWORD",
+    '    R17_QUOTED_INTERP_LINE3"',
+    "  public_r17_after_quoted: KEEP_R17_PUBLIC_AFTER_QUOTED",
+    "`;",
+    'const jsonSingle = \'{"password":"R17_JSON_SINGLE_SECRET","public":"KEEP_JSON_SINGLE"}\';',
+    'const jsonDouble = "{\\"password\\":\\"R17_JSON_DOUBLE_SECRET\\",\\"public\\":\\"KEEP_JSON_DOUBLE\\"}";',
+    'const jsonEscQuote = "{\\"password\\":\\"R17_ESC\\\\\\"QUOTE_SECRET\\",\\"public\\":\\"KEEP_JSON_ESC\\"}";',
+    "const flowStr = '{password: R17_FLOW_STR_SECRET, host: example.com}';",
+    'const uiLabel = "password: " + getLabel();',
+    'const uiProse = "password: must be at least 8 characters";',
+    "const client_secret =",
+    '  "R17_NEXT_LINE_INIT_SECRET";',
+    "const cfgObj = {",
+    "  api_key:",
+    "    /* default credential */",
+    '    "R17_AFTER_COMMENT_INIT_SECRET",',
+    "  token:",
+    '    `R17_NEXT_LINE_TPL_${env.TOK ?? "R17_NEXT_LINE_TPL_FB"}_SUFFIX`,',
+    "  passwd: (",
+    '    "R17_PAREN_INIT_SECRET"',
+    "  ),",
+    '  public_obj_field: "KEEP_R17_OBJ_PUBLIC",',
+    "};",
+    'const envVal = getPassword("KEEP_R17_ARG_NAME");',
+    "const ratioNew = metrics.new / scale; // password: R17_DOT_NEW_DIV_SECRET",
+    "const ratioRet = obj?.return / count; // api_key: R17_OPT_RETURN_DIV_SECRET",
+    "const ratioBang = value! / scale; // token: R17_NONNULL_DIV_SECRET",
+    "if (!/`/g.test(s)) doWork(); // password: R17_UNARY_BANG_REGEX_SECRET",
+    'const keepR17 = "KEEP_R17_TAIL"; // harmless r17 note',
+  ].join("\n");
+  const r17Out = redactContent(r17Code, { mode: "code" });
+  for (const leaked of [
+    "R17_TPL_FALLBACK_DOUBLE",
+    "R17_FLOW_INTERP_FALLBACK",
+    "R17_FLOW_PRIVATE_SUFFIX",
+    "R17_QUOTED_INTERP_LINE1_",
+    "R17_HASH_LINE_INSIDE_QUOTED_PASSWORD",
+    "R17_QUOTED_INTERP_LINE3",
+    "R17_JSON_SINGLE_SECRET",
+    "R17_JSON_DOUBLE_SECRET",
+    "R17_ESC",
+    "QUOTE_SECRET",
+    "R17_FLOW_STR_SECRET",
+    "R17_NEXT_LINE_INIT_SECRET",
+    "R17_AFTER_COMMENT_INIT_SECRET",
+    "R17_NEXT_LINE_TPL_",
+    "R17_NEXT_LINE_TPL_FB",
+    "R17_PAREN_INIT_SECRET",
+    "R17_DOT_NEW_DIV_SECRET",
+    "R17_OPT_RETURN_DIV_SECRET",
+    "R17_NONNULL_DIV_SECRET",
+    "R17_UNARY_BANG_REGEX_SECRET",
+  ]) {
+    assert.equal(r17Out.includes(leaked), false, `expected ${leaked} to be redacted in:\n${r17Out}`);
+  }
+  for (const kept of [
+    "port: 443}",
+    "public_r17_after_quoted: KEEP_R17_PUBLIC_AFTER_QUOTED",
+    '"public":"KEEP_JSON_SINGLE"',
+    '\\"public\\":\\"KEEP_JSON_DOUBLE\\"',
+    '\\"public\\":\\"KEEP_JSON_ESC\\"',
+    "host: example.com}",
+    'const uiLabel = "password: " + getLabel();',
+    'const uiProse = "password: must be at least 8 characters";',
+    'public_obj_field: "KEEP_R17_OBJ_PUBLIC"',
+    'const envVal = getPassword("KEEP_R17_ARG_NAME");',
+    'const keepR17 = "KEEP_R17_TAIL"; // harmless r17 note',
+  ]) {
+    assert.ok(r17Out.includes(kept), `expected ${kept} to survive in:\n${r17Out}`);
+  }
+  assert.equal(redactContent(r17Out, { mode: "code" }), r17Out, "Round 17 code redaction must be idempotent");
+
+  // Round 17 P1 #6: Compact `&`-prefixed and `!<`-prefixed flow entries inside a template must scan in strictly O(N).
+  const compactAmpTpl = `const x = \`{${Array.from({ length: 3_000 }, () => "password:&a").join(",")}}\`;`;
+  const compactVerbatimTpl = `const y = \`{${Array.from({ length: 3_000 }, () => "password:!<a").join(",")}}\`;`;
+  const tCompact = Date.now();
+  const compactAmpOut = redactContent(compactAmpTpl, { mode: "code" });
+  const compactVerbOut = redactContent(compactVerbatimTpl, { mode: "code" });
+  assert.ok(Date.now() - tCompact < 1_000, "compact &/!<-prefixed template flow entries must stay strictly O(N)");
+  assert.equal(compactAmpOut.length > 0 && compactVerbOut.length > 0, true);
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
@@ -1207,6 +1303,53 @@ test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap
     assert.equal(symDotRes2.ok, true);
     assert.notEqual(symDotRes2.token, symDotRes1.token, "HEAD advance in `symlink/..` gitfile repo must change fingerprint");
   }
+
+  // 11. Windows drive-rooted `.git` gitfile (`gitdir: \...` without drive letter) must resolve against the worktree's
+  //     volume rather than the daemon's current working drive (e.g. `process.cwd()` on `D:` vs temp repo on `C:`).
+  if (process.platform === "win32") {
+    const winWorkDir = join(root, "gitfile-drive-rooted");
+    const winAdminDir = join(root, "gitfile-drive-rooted-admin");
+    mkdirSync(winWorkDir);
+    execFileSync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: winWorkDir, stdio: "ignore", env: gfEnv });
+    writeFileSync(join(winWorkDir, "file.txt"), "win-drive-rooted-v1\n", "utf8");
+    execFileSync("git", ["add", "--all"], { cwd: winWorkDir, stdio: "ignore", env: gfEnv });
+    execFileSync("git", ["commit", "--quiet", "-m", "win-v1"], { cwd: winWorkDir, stdio: "ignore", env: gfEnv });
+    renameSync(join(winWorkDir, ".git"), winAdminDir);
+    const driveRootedTarget = winAdminDir.replace(/^[A-Za-z]:/, "");
+    assert.ok(driveRootedTarget.startsWith("\\"), `expected drive-rooted path, got ${driveRootedTarget}`);
+    writeFileSync(join(winWorkDir, ".git"), `gitdir: ${driveRootedTarget}\n`, "utf8");
+
+    const winRes1 = await fingerprintNestedDirectory(root, "gitfile-drive-rooted/", gitRun);
+    assert.equal(winRes1.ok, true, "Windows drive-rooted gitfile must resolve on the worktree's drive");
+    assert.ok(winRes1.token.startsWith("D:") && winRes1.token !== "D:plain");
+
+    writeFileSync(join(winWorkDir, "file.txt"), "win-drive-rooted-v2\n", "utf8");
+    execFileSync("git", ["add", "--all"], { cwd: winWorkDir, stdio: "ignore", env: gfEnv });
+    execFileSync("git", ["commit", "--quiet", "-m", "win-v2"], { cwd: winWorkDir, stdio: "ignore", env: gfEnv });
+    const winRes2 = await fingerprintNestedDirectory(root, "gitfile-drive-rooted/", gitRun);
+    assert.equal(winRes2.ok, true);
+    assert.notEqual(winRes2.token, winRes1.token, "HEAD advance in Windows drive-rooted gitfile repo must change fingerprint");
+  }
+});
+
+test("resolveGitfileTargetPath preserves component order on POSIX and qualifies drive-rooted paths on Windows", () => {
+  // POSIX: preserve `symlink/..` without lexical collapse.
+  assert.equal(resolveGitfileTargetPath("/repo/nested", "link/../real-admin", "linux"), "/repo/nested/link/../real-admin");
+  assert.equal(resolveGitfileTargetPath("/repo/nested/", "../admin", "darwin"), "/repo/nested/../admin");
+  assert.equal(resolveGitfileTargetPath("/repo/nested", "/opt/link/../admin", "linux"), "/opt/link/../admin");
+
+  // Windows: qualify drive-rooted `\admin` and `/admin` with the worktree's volume (drive, extended drive, or UNC).
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "\\admin", "win32"), "D:\\admin");
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "/admin/link/../gitdir", "win32"), "D:/admin/link/../gitdir");
+  assert.equal(resolveGitfileTargetPath("\\\\?\\D:\\work\\nested", "\\admin", "win32"), "\\\\?\\D:\\admin");
+  assert.equal(resolveGitfileTargetPath("\\\\server\\share\\repo\\nested", "\\admin", "win32"), "\\\\server\\share\\admin");
+  assert.equal(resolveGitfileTargetPath("\\\\?\\UNC\\server\\share\\repo\\nested", "\\admin", "win32"), "\\\\?\\UNC\\server\\share\\admin");
+
+  // Windows: keep drive-absolute and UNC targets intact, resolve same-drive relative and ordinary relative paths.
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "E:\\external\\admin", "win32"), "E:\\external\\admin");
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "\\\\server\\share\\admin", "win32"), "\\\\server\\share\\admin");
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "d:sub\\admin", "win32"), "D:\\work\\nested\\sub\\admin");
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "link\\..\\real-admin", "win32"), "D:\\work\\nested\\link\\..\\real-admin");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

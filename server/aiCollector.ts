@@ -10,7 +10,7 @@ import { constants as fsConstants } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { basename, isAbsolute, join, sep } from "node:path";
+import { basename, join } from "node:path";
 import {
   AI_COLLECT_TIMEOUT_MS,
   AI_DETAILED_FILES_MAX,
@@ -608,6 +608,52 @@ export async function inspectDirectoryOnly(
 }
 
 /**
+ * Resolves a `.git` gitfile `gitdir:` target against the worktree's canonical path while preserving the raw
+ * component sequence (e.g. `symlink/..`) so `realpath()` traverses symlinks in exact filesystem order like Git's
+ * `abspath.c`, and qualifying Windows drive-rooted paths (`\admin`, `/admin`) with the worktree's volume so
+ * `realpath()` never resolves them against the daemon's current working drive.
+ */
+export function resolveGitfileTargetPath(
+  worktreeRealAbs: string,
+  rawTarget: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== "win32") {
+    if (rawTarget.startsWith("/")) return rawTarget;
+    return `${worktreeRealAbs.endsWith("/") ? worktreeRealAbs : `${worktreeRealAbs}/`}${rawTarget}`;
+  }
+  // 1. Windows UNC or device path (`\\server\share\...`, `//server/share/...`, `\\?\...`, `\\.\...`).
+  if (rawTarget.startsWith("\\\\") || rawTarget.startsWith("//")) return rawTarget;
+  // 2. Full drive-absolute path (`D:\...` or `D:/...`).
+  if (/^[A-Za-z]:[\\/]/.test(rawTarget)) return rawTarget;
+  // 3. Drive-rooted / volume-relative path (`\admin` or `/admin`): qualify with the worktree's volume.
+  if (rawTarget.startsWith("\\") || rawTarget.startsWith("/")) {
+    const extUnc = /^\\\\\?\\UNC\\[^\\/]+[\\/][^\\/]+/i.exec(worktreeRealAbs);
+    if (extUnc) return `${extUnc[0]}${rawTarget}`;
+    const extDrive = /^\\\\\?\\[A-Za-z]:/.exec(worktreeRealAbs);
+    if (extDrive) return `${extDrive[0]}${rawTarget}`;
+    const drive = /^[A-Za-z]:/.exec(worktreeRealAbs);
+    if (drive) return `${drive[0]}${rawTarget}`;
+    const uncRoot = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.exec(worktreeRealAbs);
+    if (uncRoot) return `${uncRoot[0]}${rawTarget}`;
+    return rawTarget;
+  }
+  // 4. Drive-relative path (`D:sub\dir`) referencing the worktree's own drive.
+  const relDrive = /^([A-Za-z]):(.*)$/.exec(rawTarget);
+  if (relDrive) {
+    const wtDrive = /^(?:\\\\\?\\)?([A-Za-z]):/.exec(worktreeRealAbs);
+    if (wtDrive && wtDrive[1]!.toLowerCase() === relDrive[1]!.toLowerCase()) {
+      const suffix = relDrive[2]!;
+      if (!suffix) return worktreeRealAbs;
+      return `${worktreeRealAbs.endsWith("\\") || worktreeRealAbs.endsWith("/") ? worktreeRealAbs : `${worktreeRealAbs}\\`}${suffix}`;
+    }
+    return rawTarget;
+  }
+  // 5. Ordinary relative path (`..\real-gitdir`, `link\..\real-gitdir`).
+  return `${worktreeRealAbs.endsWith("\\") || worktreeRealAbs.endsWith("/") ? worktreeRealAbs : `${worktreeRealAbs}\\`}${rawTarget}`;
+}
+
+/**
  * Pins BOTH the directory inside `cwd` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on POSIX, `lstat` on Windows)
  * AND its `.git` marker (`O_RDONLY | O_NOFOLLOW` on POSIX, `lstat` on Windows) so regular files and symlinks can
  * never be opened/followed, then reads `--show-prefix`, `--show-toplevel`, `--absolute-git-dir`, and `HEAD`
@@ -864,11 +910,9 @@ export async function fingerprintNestedDirectory(
         if (!rawTarget) {
           return { ok: false, token: "dir-unreadable" };
         }
-        // Preserve the raw component sequence (e.g. `symlink/..`) without lexical `path.resolve` collapsing so
-        // `realpath()` resolves components in exact filesystem order just like Git's `abspath.c`.
-        resolvedTargetGitDir = isAbsolute(rawTarget)
-          ? rawTarget
-          : `${expectedRealAbs.endsWith(sep) ? expectedRealAbs : `${expectedRealAbs}${sep}`}${rawTarget}`;
+        // Preserve the raw component sequence (e.g. `symlink/..`) without lexical `path.resolve` collapsing, and
+        // qualify Windows drive-rooted targets (`\admin`, `/admin`) with the worktree's volume before `realpath()`.
+        resolvedTargetGitDir = resolveGitfileTargetPath(expectedRealAbs, rawTarget);
         expectedRealGitDir = await realpath(resolvedTargetGitDir);
         if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
           gitDirFd = await open(expectedRealGitDir, OPEN_DIR_NOFOLLOW_FLAGS);
