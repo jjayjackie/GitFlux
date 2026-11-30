@@ -561,6 +561,33 @@ async function openVerifiedRegularFile(cwd: string, repoPath: string): Promise<V
   }
 }
 
+/**
+ * Directory-only verification helper for opted-out untracked directory entries (`path/`):
+ * uses `resolveInside` + `lstat` ONLY — never calls `open()` or `readlink()` — so a concurrent
+ * directory-to-file or directory-to-symlink swap can never bypass the untracked-content opt-out.
+ */
+export async function inspectDirectoryOnly(
+  cwd: string,
+  repoPath: string,
+): Promise<{ kind: "directory"; abs: string } | { kind: "type-changed" | "missing" | "outside" | "unreadable" }> {
+  let abs: string;
+  try {
+    abs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
+  } catch {
+    return { kind: "outside" };
+  }
+  let st: Stats;
+  try {
+    st = await lstat(abs);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
+    return { kind: "unreadable" };
+  }
+  if (!st.isDirectory()) return { kind: "type-changed" };
+  return { kind: "directory", abs };
+}
+
 /** Safely reads an untracked regular file inside `cwd`, skipping symlinks and binary files. */
 async function readUntrackedPreview(
   cwd: string,
@@ -812,41 +839,62 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   let fingerprintIncomplete = includeUntracked && statusCut;
   let totalFingerprintBytes = 0;
 
+  const hashNestedDirectory = async (abs: string): Promise<string> => {
+    // If this directory is a nested Git repository or submodule (contains `.git`), include its exact `HEAD` OID
+    // because Commit All stages it as a gitlink pointing at `HEAD`.
+    let hasGitMarker = false;
+    try {
+      await lstat(join(abs, ".git"));
+      hasGitMarker = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOTDIR") {
+        // Directory was replaced by a non-directory concurrently: fail closed without reading it.
+        fingerprintIncomplete = true;
+        return "type-changed";
+      }
+      if (code !== "ENOENT") {
+        fingerprintIncomplete = true;
+        return "dir-unreadable";
+      }
+    }
+    if (!hasGitMarker) return "D:plain";
+    try {
+      // Confirm `abs` itself is a valid Git repository root (not walking up to the parent repo).
+      const prefix = (await runRead(["-C", abs, "rev-parse", "--show-prefix"])).stdout.trim();
+      if (prefix !== "") return "D:plain";
+      // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
+      // or safe.directory refusal) throws and marks the fingerprint incomplete fail-closed.
+      const nestedHead = (await runRead(["-C", abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout.trim();
+      return nestedHead ? `D:${nestedHead}` : "D:unborn";
+    } catch (error) {
+      if (signal?.aborted || (isGitError(error) && error.code === "TIMEOUT")) throw error;
+      fingerprintIncomplete = true;
+      return "dir-unreadable";
+    }
+  };
+
+  const directoryOnlyFingerprint = async (repoPath: string): Promise<string> => {
+    if (fingerprintIncomplete) return "skipped";
+    remainingMs();
+    if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
+    const inspected = await inspectDirectoryOnly(tools.cwd, repoPath);
+    if (inspected.kind !== "directory") {
+      // Directory disappeared or changed type (e.g. replaced by a regular file or symlink) after `git status`:
+      // mark verification incomplete without ever opening or reading the replacement entry.
+      fingerprintIncomplete = true;
+      return inspected.kind;
+    }
+    return hashNestedDirectory(inspected.abs);
+  };
+
   const contentFingerprint = async (repoPath: string): Promise<string> => {
     if (fingerprintIncomplete) return "skipped";
     remainingMs();
     if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
     if (opened.kind === "missing") return "missing";
-    if (opened.kind === "directory") {
-      // If this directory is a nested Git repository or submodule (contains `.git`), include its exact `HEAD` OID
-      // because Commit All stages it as a gitlink pointing at `HEAD`.
-      let hasGitMarker = false;
-      try {
-        await lstat(join(opened.abs, ".git"));
-        hasGitMarker = true;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
-          fingerprintIncomplete = true;
-          return "dir-unreadable";
-        }
-      }
-      if (!hasGitMarker) return "D:plain";
-      try {
-        // Confirm `opened.abs` itself is a valid Git repository root (not walking up to the parent repo).
-        const prefix = (await runRead(["-C", opened.abs, "rev-parse", "--show-prefix"])).stdout.trim();
-        if (prefix !== "") return "D:plain";
-        // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
-        // or safe.directory refusal) throws and marks the fingerprint incomplete fail-closed.
-        const nestedHead = (await runRead(["-C", opened.abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout.trim();
-        return nestedHead ? `D:${nestedHead}` : "D:unborn";
-      } catch (error) {
-        if (signal?.aborted || (isGitError(error) && error.code === "TIMEOUT")) throw error;
-        fingerprintIncomplete = true;
-        return "dir-unreadable";
-      }
-    }
+    if (opened.kind === "directory") return hashNestedDirectory(opened.abs);
     if (opened.kind === "symlink") {
       try {
         const target = await readlink(opened.abs);
@@ -901,10 +949,15 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   if (includeUntracked && !fingerprintIncomplete) {
     for (const entry of allEntries) {
       if (fingerprintIncomplete) break;
-      if (entry.untracked && !options.includeUntrackedContent && !entry.path.endsWith("/")) {
-        // Opted-out untracked regular files appear in the manifest by path only; never open/hash their bodies.
-        // Untracked nested repo directories (`path/`) still hash their `HEAD` gitlink OID because Commit All stages it.
-        fingerprintHash.update(`U:${entry.status}:${entry.path}\0`);
+      if (entry.untracked && !options.includeUntrackedContent) {
+        if (entry.path.endsWith("/")) {
+          // Opted-out untracked nested repo directories (`path/`) hash only their directory gitlink `HEAD`
+          // via a directory-only check (never opening regular files if replaced concurrently).
+          fingerprintHash.update(`U:${entry.status}:${entry.path}:${await directoryOnlyFingerprint(entry.path)}\0`);
+        } else {
+          // Opted-out untracked regular files appear in the manifest by path only; never open/hash their bodies.
+          fingerprintHash.update(`U:${entry.status}:${entry.path}\0`);
+        }
         continue;
       }
       fingerprintHash.update(`W:${entry.status}:${entry.path}:${await contentFingerprint(entry.path)}\0`);

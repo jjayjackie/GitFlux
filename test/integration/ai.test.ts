@@ -2560,3 +2560,136 @@ test("ai Round 10 hardening: YAML flow comments, deferred wrapped placeholders, 
     pNested.stop();
   }
 });
+
+test("ai Round 11 hardening: commented-out credentials, spaced/Unicode public YAML block headers, and directory-only opt-out fingerprinting", async (t) => {
+  const repo = repository(t);
+  repo.write("config/r11.yaml", "app:\n  name: demo\n");
+  repo.commit("seed");
+
+  // 1. P0 #1 + P0 #2: Tracked and opted-in untracked YAML files containing commented-out passwords alongside
+  //    harmless comments, plus `release notes: |` and `说明: |-` public blocks containing `{`/`[` directly before
+  //    plain comma-containing passphrases.
+  repo.write(
+    "config/r11.yaml",
+    [
+      "app:",
+      "  name: demo",
+      "# harmless tracked note about release",
+      "# password: TRACKED_R11_COMMENT_SECRET_111",
+      "release notes: |",
+      "  example json {",
+      "password: TRACKED_R11_RELEASE_HEAD, TRACKED_R11_RELEASE_AFTER_COMMA",
+      "public_after_release: KEEP_R11_TRACKED_RELEASE",
+      "说明: |-",
+      "  example array [",
+      "api_key: TRACKED_R11_UNICODE_HEAD, TRACKED_R11_UNICODE_AFTER_COMMA",
+      "public_after_unicode: KEEP_R11_TRACKED_UNICODE",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/untracked-r11.yaml",
+    [
+      "# harmless untracked note about deployment",
+      "# password: UNTRACKED_R11_COMMENT_SECRET_222",
+      "release notes: |",
+      "  example json {",
+      "password: UNTRACKED_R11_RELEASE_HEAD, UNTRACKED_R11_RELEASE_AFTER_COMMA",
+      "public_after_release: KEEP_R11_UNTRACKED_RELEASE",
+      "说明: |-",
+      "  example array [",
+      "api_key: UNTRACKED_R11_UNICODE_HEAD, UNTRACKED_R11_UNICODE_AFTER_COMMA",
+      "public_after_unicode: KEEP_R11_UNTRACKED_UNICODE",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r11-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "TRACKED_R11_COMMENT_SECRET_111",
+      "TRACKED_R11_RELEASE_HEAD",
+      "TRACKED_R11_RELEASE_AFTER_COMMA",
+      "TRACKED_R11_UNICODE_HEAD",
+      "TRACKED_R11_UNICODE_AFTER_COMMA",
+      "UNTRACKED_R11_COMMENT_SECRET_222",
+      "UNTRACKED_R11_RELEASE_HEAD",
+      "UNTRACKED_R11_RELEASE_AFTER_COMMA",
+      "UNTRACKED_R11_UNICODE_HEAD",
+      "UNTRACKED_R11_UNICODE_AFTER_COMMA",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of [
+      "# harmless tracked note about release",
+      "# harmless untracked note about deployment",
+      "KEEP_R11_TRACKED_RELEASE",
+      "KEEP_R11_TRACKED_UNICODE",
+      "KEEP_R11_UNTRACKED_RELEASE",
+      "KEEP_R11_UNTRACKED_UNICODE",
+    ]) {
+      assert.ok(prompt.includes(kept), `expected harmless comment or public field ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+
+  // 2. P1 #2: When `includeUntrackedContent: false`, opted-out regular files are never opened (even if chmod 000),
+  //    while opted-out untracked nested repo directories still hash their gitlink HEAD via directory-only inspection.
+  const optOutRepo = repository(t);
+  optOutRepo.write("root.txt", "v1\n");
+  optOutRepo.commit("init");
+  const secretUntracked = join(optOutRepo.cwd, "private-notes.txt");
+  writeFileSync(secretUntracked, "NEVER_OPEN_WHEN_OPTED_OUT\n", "utf8");
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    chmodSync(secretUntracked, 0o000);
+    t.after(() => {
+      try {
+        chmodSync(secretUntracked, 0o600);
+      } catch {
+        // best-effort cleanup
+      }
+    });
+  }
+  const nestedDir = join(optOutRepo.cwd, "packages", "sub");
+  mkdirSync(nestedDir, { recursive: true });
+  gitIn(nestedDir, ["init", "--quiet", "--initial-branch=main"]);
+  const nested = repoAt(nestedDir);
+  nested.write("a.ts", "export const a = 1;\n");
+  nested.commit("sub v1");
+
+  const fakeOptOut = createFakePaseo();
+  const pOptOut = startPlugin({ paseo: fakeOptOut.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const ctx1 = await pOptOut.call(aiCommitContextRpc, {
+      cwd: optOutRepo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.ok(ctx1.fingerprint.length > 0, "opted-out chmod 000 file must never be opened during fingerprinting");
+
+    nested.write("a.ts", "export const a = 2;\n");
+    nested.commit("sub v2");
+    const ctx2 = await pOptOut.call(aiCommitContextRpc, {
+      cwd: optOutRepo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.ok(ctx2.fingerprint.length > 0);
+    assert.notEqual(ctx2.fingerprint, ctx1.fingerprint, "opted-out nested repo HEAD advance must change fingerprint");
+  } finally {
+    pOptOut.stop();
+  }
+});

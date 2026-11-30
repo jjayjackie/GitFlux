@@ -1,9 +1,12 @@
 // Pure unit tests for AI commit prompt engineering, prompt-injection containment, output sanitization, and path filters.
 
 import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { AI_MANIFEST_FILES_MAX, AI_PROMPT_MAX, AI_SUBJECT_MAX, AI_USER_PROMPT_MAX_CHARS } from "../../../shared/limits.ts";
-import { isSensitiveEntry, isSensitivePath, isSummaryOnlyPath, resolveCommitScope } from "../../../server/aiCollector.ts";
+import { inspectDirectoryOnly, isSensitiveEntry, isSensitivePath, isSummaryOnlyPath, resolveCommitScope } from "../../../server/aiCollector.ts";
 import {
   AI_COMMIT_OUTPUT_SCHEMA,
   BASE_COMMIT_SYSTEM_PROMPT,
@@ -469,6 +472,142 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(nullOut, compactNullJson);
   assert.equal(secretOut.includes("secret_val_"), false);
   assert.ok(secretOut.includes('"api_key":"***"'));
+
+  // Round 11 P0 #1: Commented-out credentials (full-line, inline, unclosed-quote in comment, and inside flow-plain)
+  // are masked independently while harmless comments and placeholders survive.
+  const commentedSecrets = [
+    "# harmless comment about rotation",
+    "# password: plain_comment_secret_123",
+    "# password: my secret commented passphrase",
+    "# password: example",
+    "public_key: KEEP_PUBLIC_KEY # api_key: inline_comment_secret_456",
+    "public_note: KEEP_PUBLIC_NOTE # harmless inline note",
+    '# password: "unclosed_comment_secret_789',
+    "next_public_line: KEEP_AFTER_UNCLOSED_COMMENT_QUOTE",
+    "flow: {",
+    "  api_key:",
+    "    # password: flow_comment_secret_321",
+    "    # harmless flow comment, keep }",
+    "    FLOW_VALUE_AFTER_COMMENTS, public_flow: KEEP_FLOW_PUBLIC",
+    "}",
+  ].join("\n");
+  const commentOut = redactContent(commentedSecrets, { mode: "config" });
+  for (const leaked of [
+    "plain_comment_secret_123",
+    "commented",
+    "passphrase",
+    "inline_comment_secret_456",
+    "unclosed_comment_secret_789",
+    "flow_comment_secret_321",
+    "FLOW_VALUE_AFTER_COMMENTS",
+  ]) {
+    assert.equal(commentOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${commentOut}`);
+  }
+  assert.ok(commentOut.includes("# harmless comment about rotation"));
+  assert.ok(commentOut.includes("# password: example"));
+  assert.ok(commentOut.includes("public_key: KEEP_PUBLIC_KEY # api_key: ***"));
+  assert.ok(commentOut.includes("public_note: KEEP_PUBLIC_NOTE # harmless inline note"));
+  assert.ok(commentOut.includes("next_public_line: KEEP_AFTER_UNCLOSED_COMMENT_QUOTE"));
+  assert.ok(commentOut.includes("# harmless flow comment, keep }"));
+  assert.ok(commentOut.includes("public_flow: KEEP_FLOW_PUBLIC"));
+  assert.equal(redactContent(commentOut, { mode: "config" }), commentOut, "comment redaction must be idempotent");
+
+  // Code-mode comments (`//` and `# `) mask credentials without breaking TS `#privateField` syntax.
+  const codeComments = [
+    "// harmless code comment",
+    "// password: code_comment_secret_555",
+    "# password: shell_comment_secret_666",
+    "class Auth { #password: string; }",
+  ].join("\n");
+  const codeCommentOut = redactContent(codeComments, { mode: "code" });
+  assert.equal(codeCommentOut.includes("code_comment_secret_555"), false);
+  assert.equal(codeCommentOut.includes("shell_comment_secret_666"), false);
+  assert.ok(codeCommentOut.includes("// harmless code comment"));
+  assert.ok(codeCommentOut.includes("class Auth { #password: string; }"));
+
+  // Round 11 P0 #2: Valid public YAML block headers with spaces, Unicode, or quoted keys without space after `:`
+  // isolate literal `{`/`[` so a subsequent plain `password:` containing a comma is redacted completely.
+  const unicodeAndSpacedPublicBlocks = [
+    "release notes: |",
+    "  example json {",
+    "password: RELEASE_HEAD_SECRET, RELEASE_AFTER_COMMA_SECRET",
+    "public_after_release: KEEP_AFTER_RELEASE",
+    "说明: |-",
+    "  example array [",
+    "api_key: UNICODE_HEAD_SECRET, UNICODE_AFTER_COMMA_SECRET",
+    "public_after_unicode: KEEP_AFTER_UNICODE",
+    '"quoted key":|',
+    "  another literal {",
+    "client_secret: QUOTED_HEAD_SECRET, QUOTED_AFTER_COMMA_SECRET",
+    "public_after_quoted: KEEP_AFTER_QUOTED",
+  ].join("\n");
+  const r11BlockOut = redactContent(unicodeAndSpacedPublicBlocks, { mode: "config" });
+  for (const leaked of [
+    "RELEASE_HEAD_SECRET",
+    "RELEASE_AFTER_COMMA_SECRET",
+    "UNICODE_HEAD_SECRET",
+    "UNICODE_AFTER_COMMA_SECRET",
+    "QUOTED_HEAD_SECRET",
+    "QUOTED_AFTER_COMMA_SECRET",
+  ]) {
+    assert.equal(r11BlockOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${r11BlockOut}`);
+  }
+  assert.ok(r11BlockOut.includes("public_after_release: KEEP_AFTER_RELEASE"));
+  assert.ok(r11BlockOut.includes("public_after_unicode: KEEP_AFTER_UNICODE"));
+  assert.ok(r11BlockOut.includes("public_after_quoted: KEEP_AFTER_QUOTED"));
+  assert.equal(redactContent(r11BlockOut, { mode: "config" }), r11BlockOut, "spaced/Unicode public block redaction must be idempotent");
+
+  // Round 11 P1 #1: Open YAML flow collection with 10,000 blank & comment lines stays strictly linear O(N).
+  const manyFlowBlankCommentLines = [
+    "flow: {",
+    ...Array.from({ length: 10_000 }, (_, i) => (i % 2 === 0 ? "" : "  # filler comment line")),
+    "  api_key: REAL_TAIL_FLOW_SECRET,",
+    "  public_tail: KEEP_TAIL_FLOW",
+    "}",
+  ].join("\n");
+  const tFlow = Date.now();
+  const manyFlowOut = redactContent(manyFlowBlankCommentLines, { mode: "config" });
+  assert.ok(Date.now() - tFlow < 1_000, "multiline flow lookahead across blank/comment lines must stay linear O(N)");
+  assert.equal(manyFlowOut.includes("REAL_TAIL_FLOW_SECRET"), false);
+  assert.ok(manyFlowOut.includes("public_tail: KEEP_TAIL_FLOW"));
+});
+
+test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gitflux-dir-only-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const subDir = join(root, "nested");
+  mkdirSync(subDir);
+  const okRes = await inspectDirectoryOnly(root, "nested/");
+  assert.equal(okRes.kind, "directory");
+
+  // Replace directory with a regular file -> fails closed with `type-changed` without opening it.
+  rmSync(subDir, { recursive: true, force: true });
+  writeFileSync(subDir, "OPTED_OUT_SECRET_BODY\n", "utf8");
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    chmodSync(subDir, 0o000);
+    t.after(() => {
+      try {
+        chmodSync(subDir, 0o600);
+      } catch {
+        // best-effort cleanup
+      }
+    });
+  }
+  const fileSwapRes = await inspectDirectoryOnly(root, "nested/");
+  assert.equal(fileSwapRes.kind, "type-changed");
+
+  // Symlink swap -> also fails closed with `type-changed` without reading symlink target.
+  if (process.platform !== "win32") {
+    const linkTarget = join(root, "real-dir");
+    mkdirSync(linkTarget);
+    const linkPath = join(root, "linked");
+    symlinkSync(linkTarget, linkPath);
+    assert.equal((await inspectDirectoryOnly(root, "linked/")).kind, "type-changed");
+  }
+
+  assert.equal((await inspectDirectoryOnly(root, "missing-dir/")).kind, "missing");
+  assert.equal((await inspectDirectoryOnly(root, "../outside/")).kind, "outside");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

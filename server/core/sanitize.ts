@@ -74,8 +74,6 @@ const YAML_KEY_PREFIX_RE = new RegExp(
   `^([ \\t]*(?:-[ \\t]+)?["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*:[ \\t]*)`,
   "i",
 );
-const PUBLIC_YAML_KEY_PREFIX_RE =
-  /^([ \t]*(?:-[ \t]+)?(?:["'`][^"'`\r\n]+["'`]|[A-Za-z0-9_.-]+)[ \t]*:[ \t]*)/;
 const PUBLIC_YAML_SEQ_BLOCK_RE = /^([ \t]*-[ \t]+)/;
 const YAML_BLOCK_HEADER_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$/;
 const YAML_MAPPING_KEY_LINE = /^[ \t]*(?:-[ \t]+)?(?:["'`][^"'`\r\n]+["'`]|[A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]|$)/;
@@ -210,27 +208,120 @@ function splitLineMarker(line: string, isDiff: boolean): { marker: string; body:
 }
 
 /**
- * Checks whether the next non-blank, non-comment line after `lineIdx` continues a YAML plain scalar (more indented than
- * `keyIndent` and not a nested YAML mapping key). Per YAML 1.2.2, blank lines fold into plain scalars.
+ * Precomputes in a single O(N) backwards pass the index of the next substantive (non-blank, non-comment) line
+ * reachable from each line without crossing a diff header or incompatible diff marker, making all multiline
+ * YAML plain-scalar and flow-continuation lookaheads strictly O(1).
  */
-function hasIndentedPlainContinuation(
+function buildNextSubstantiveIndex(
   rawLines: readonly string[],
-  lineIdx: number,
-  keyIndent: number,
   isDiff: boolean,
-  sourceMarker: string,
-): boolean {
-  for (let j = lineIdx + 1; j < rawLines.length; j++) {
-    const nextRaw = rawLines[j]!;
-    const nextLine = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
-    if (isDiff && DIFF_HEADER_LINE.test(nextLine)) return false;
-    const nextSplit = splitLineMarker(nextLine, isDiff);
-    if (!markerAllowsContinuation(isDiff, sourceMarker, nextSplit.marker)) return false;
-    const trimmed = nextSplit.body.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    return indentInfo(nextSplit.body).width > keyIndent && !YAML_MAPPING_KEY_LINE.test(nextSplit.body);
+): { any: Int32Array; plus: Int32Array; minus: Int32Array } {
+  const n = rawLines.length;
+  const any = new Int32Array(n);
+  const plus = isDiff ? new Int32Array(n) : any;
+  const minus = isDiff ? new Int32Array(n) : any;
+  let curAny = -1;
+  let curPlus = -1;
+  let curMinus = -1;
+  for (let i = n - 1; i >= 0; i--) {
+    any[i] = curAny;
+    if (isDiff) {
+      plus[i] = curPlus;
+      minus[i] = curMinus;
+    }
+    const raw = rawLines[i]!;
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (isDiff && DIFF_HEADER_LINE.test(line)) {
+      curAny = -1;
+      curPlus = -1;
+      curMinus = -1;
+      continue;
+    }
+    const { marker, body } = splitLineMarker(line, isDiff);
+    const trimmed = body.trim();
+    const isSubstantive = trimmed !== "" && !trimmed.startsWith("#");
+    if (isDiff) {
+      if (marker === "-") {
+        curPlus = -1;
+        if (isSubstantive) curMinus = i;
+      } else if (marker === "+") {
+        curMinus = -1;
+        if (isSubstantive) curPlus = i;
+      } else if (isSubstantive) {
+        curPlus = i;
+        curMinus = i;
+      }
+      if (isSubstantive) curAny = i;
+    } else if (isSubstantive) {
+      curAny = i;
+    }
   }
-  return false;
+  return { any, plus, minus };
+}
+
+/**
+ * Strictly O(body.length) detector for public YAML block-scalar headers (`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2`),
+ * covering bare sequence items (`- |`), quoted keys (`"a: b": |`), explicit key values (`: |`), and arbitrary
+ * unquoted YAML keys including spaces and Unicode (e.g. `release notes: |`, `说明: |-`).
+ * Returns the block's parent `keyIndent` or `null` when the line does not start a block scalar.
+ */
+function detectPublicYamlBlockIndent(body: string): number | null {
+  const lead = indentInfo(body);
+  if (lead.ws.length >= body.length) return null;
+  const firstCh = body[lead.ws.length]!;
+  if (firstCh === "#") return null;
+
+  const seqMatch = PUBLIC_YAML_SEQ_BLOCK_RE.exec(body);
+  if (seqMatch) {
+    const { pos: valStart } = skipYamlNodeProperties(body, seqMatch[0].length, false);
+    if (YAML_BLOCK_HEADER_RE.test(body.slice(valStart))) {
+      return lead.width;
+    }
+  }
+
+  const keyIndent = yamlKeyIndent(body);
+  let keyStart = lead.ws.length;
+  const dashPrefix = /^-[ \t]+/.exec(body.slice(keyStart));
+  if (dashPrefix) keyStart += dashPrefix[0].length;
+  if (keyStart >= body.length) return null;
+
+  const keyFirst = body[keyStart]!;
+  if (keyFirst === '"' || keyFirst === "'" || keyFirst === "`") {
+    const closeIdx = findClosingQuoteIndex(body, keyStart + 1, keyFirst);
+    if (closeIdx === -1) return null;
+    let p = closeIdx + 1;
+    while (p < body.length && (body[p] === " " || body[p] === "\t")) p++;
+    if (body[p] !== ":") return null;
+    const { pos: valStart } = skipYamlNodeProperties(body, p + 1, false);
+    return YAML_BLOCK_HEADER_RE.test(body.slice(valStart)) ? keyIndent : null;
+  }
+
+  if (
+    keyFirst === "{" ||
+    keyFirst === "[" ||
+    keyFirst === "}" ||
+    keyFirst === "]" ||
+    keyFirst === "," ||
+    keyFirst === "|" ||
+    keyFirst === ">" ||
+    keyFirst === "#"
+  ) {
+    return null;
+  }
+
+  // In YAML, a block scalar header contains no `: `, so the mapping-value colon is uniquely the last `:` followed by
+  // horizontal whitespace before any `#` comment. Testing only that index guarantees O(body.length) worst-case time.
+  let lastColon = -1;
+  for (let i = keyStart; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === "#" && i > 0 && (body[i - 1] === " " || body[i - 1] === "\t")) break;
+    if (ch === ":" && i + 1 < body.length && (body[i + 1] === " " || body[i + 1] === "\t")) {
+      lastColon = i;
+    }
+  }
+  if (lastColon === -1) return null;
+  const { pos: valStart } = skipYamlNodeProperties(body, lastColon + 1, false);
+  return YAML_BLOCK_HEADER_RE.test(body.slice(valStart)) ? keyIndent : null;
 }
 
 interface FlowScanState {
@@ -239,7 +330,7 @@ interface FlowScanState {
   inComment: boolean;
 }
 
-function advanceFlowState(state: FlowScanState, text: string, from: number, to: number): void {
+function advanceFlowState(state: FlowScanState, text: string, from: number, to: number, mode: RedactMode): void {
   if (state.inComment) return;
   for (let i = from; i < to; i++) {
     const ch = text[i]!;
@@ -261,7 +352,15 @@ function advanceFlowState(state: FlowScanState, text: string, from: number, to: 
       state.quote = ch;
       continue;
     }
-    if (ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t")) {
+    if (mode === "config" && ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t")) {
+      state.inComment = true;
+      return;
+    }
+    if (
+      mode === "code" &&
+      (i === 0 || text[i - 1] === " " || text[i - 1] === "\t") &&
+      ((ch === "/" && i + 1 < to && text[i + 1] === "/") || (ch === "#" && i + 1 < to && (text[i + 1] === " " || text[i + 1] === "\t")))
+    ) {
       state.inComment = true;
       return;
     }
@@ -282,36 +381,11 @@ function findFlowTerminatorIndex(text: string): number {
 }
 
 /**
- * Checks whether the next non-blank, non-comment line after `lineIdx` carries additional text for a wrapped YAML
- * flow scalar (i.e. does NOT immediately start with `,`, `}`, or `]`). Used to defer placeholder exemption until
- * the complete flow scalar is known.
- */
-function hasNonEmptyFlowContinuation(
-  rawLines: readonly string[],
-  lineIdx: number,
-  isDiff: boolean,
-  sourceMarker: string,
-): boolean {
-  for (let j = lineIdx + 1; j < rawLines.length; j++) {
-    const nextRaw = rawLines[j]!;
-    const nextLine = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
-    if (isDiff && DIFF_HEADER_LINE.test(nextLine)) return false;
-    const nextSplit = splitLineMarker(nextLine, isDiff);
-    if (!markerAllowsContinuation(isDiff, sourceMarker, nextSplit.marker)) return false;
-    const trimmed = nextSplit.body.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    const first = trimmed[0]!;
-    return first !== "," && first !== "}" && first !== "]";
-  }
-  return false;
-}
-
-/**
  * Strictly linear O(line.length) forward-only scan of credential assignments in a single line (or the tail remaining
  * after a closing multiline quote or flow terminator), accumulating chunks without string reallocation and carrying
- * flow nesting depth incrementally without prefix rescans. Handles quoted/triple-quoted values AND unquoted
- * flow-mapping credential values, deferring placeholder exemption whenever an unquoted flow scalar continues onto
- * a subsequent line.
+ * flow nesting depth incrementally without prefix rescans. Handles quoted/triple-quoted values, unquoted
+ * flow-mapping credential values (deferring placeholder exemption when wrapped across lines), and commented-out
+ * credential assignments (redacted independently without mutating multiline/flow parser state).
  */
 function scanLineAssignments(
   input: string,
@@ -328,13 +402,13 @@ function scanLineAssignments(
   let aMatch = SECRET_ASSIGNMENT_RE.exec(input);
   while (aMatch) {
     if (aMatch.index > depthPos) {
-      advanceFlowState(flowState, input, depthPos, aMatch.index);
+      advanceFlowState(flowState, input, depthPos, aMatch.index, mode);
       depthPos = aMatch.index;
     }
     const afterOp = aMatch.index + aMatch[0].length;
     const { pos: qStart } = skipYamlNodeProperties(input, afterOp, false);
     if (qStart > depthPos) {
-      advanceFlowState(flowState, input, depthPos, qStart);
+      advanceFlowState(flowState, input, depthPos, qStart, mode);
       depthPos = qStart;
     }
     const quote = readQuoteAt(input, qStart);
@@ -343,9 +417,15 @@ function scanLineAssignments(
       const closeIdx = findClosingQuoteIndex(input, valStart, quote);
       if (closeIdx === -1) {
         if (flowState.inComment) {
-          SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
-          aMatch = SECRET_ASSIGNMENT_RE.exec(input);
-          continue;
+          // Unclosed quote inside a single-line comment: mask the rest of the comment without entering multiline state.
+          let endPos = input.length;
+          while (endPos > valStart && (input[endPos - 1] === " " || input[endPos - 1] === "\t")) endPos--;
+          const inner = input.slice(valStart, endPos).trim();
+          if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner)) {
+            out.push(input.slice(emitPos, valStart), MASK);
+            emitPos = endPos;
+          }
+          break;
         }
         out.push(input.slice(emitPos, valStart), MASK);
         return {
@@ -368,11 +448,41 @@ function scanLineAssignments(
       continue;
     }
 
+    // Commented-out unquoted credential assignment (e.g. `# password: mysecret` or `// api_key: secret_123`):
+    // mask independently of YAML/flow state without entering multiline state or altering flowDepth.
+    if (flowState.inComment) {
+      if (qStart < input.length) {
+        const first = input[qStart]!;
+        if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
+          let valEnd = input.length;
+          while (valEnd > qStart && (input[valEnd - 1] === " " || input[valEnd - 1] === "\t")) valEnd--;
+          const trimmed = input.slice(qStart, valEnd).trim();
+          const alreadyMasked = /^\*{3,}$/.test(trimmed);
+          if (!alreadyMasked && trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
+            out.push(input.slice(emitPos, qStart), MASK);
+            emitPos = valEnd;
+            break;
+          }
+        }
+      }
+      SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
+      aMatch = SECRET_ASSIGNMENT_RE.exec(input);
+      continue;
+    }
+
     // Unquoted scalar after `key:` / `key=` (e.g. YAML flow mapping entry on a closing line or inside `{ ... }`).
-    if (mode === "config" && !flowState.inComment) {
+    if (mode === "config") {
       const inFlowContext = flowState.depth > 0;
       if (qStart >= input.length || input[qStart] === "#") {
         if (inFlowContext) {
+          if (qStart < input.length && input[qStart] === "#") {
+            // Also scan any trailing inline comment on this line for commented-out credentials before entering `flow-plain`.
+            const commentTail = scanLineAssignments(input.slice(qStart), mode, 0, false).text;
+            if (commentTail !== input.slice(qStart)) {
+              out.push(input.slice(emitPos, qStart), commentTail);
+              return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+            }
+          }
           if (emitPos === 0) {
             return { text: input, enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
           }
@@ -410,7 +520,9 @@ function scanLineAssignments(
             emitPos = valEnd;
             depthPos = valEnd;
             if (inFlowContext && !terminatedByFlow) {
-              out.push(input.slice(emitPos));
+              const tail = input.slice(emitPos);
+              const safeTail = tail.includes("#") ? scanLineAssignments(tail, mode, 0, false).text : tail;
+              out.push(safeTail);
               return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
             }
             SECRET_ASSIGNMENT_RE.lastIndex = valEnd;
@@ -425,7 +537,7 @@ function scanLineAssignments(
     aMatch = SECRET_ASSIGNMENT_RE.exec(input);
   }
   if (depthPos < input.length) {
-    advanceFlowState(flowState, input, depthPos, input.length);
+    advanceFlowState(flowState, input, depthPos, input.length, mode);
   }
   if (emitPos === 0) {
     return { text: input, enteredQuote: null, enteredFlowPlain: false, endFlowDepth: flowState.depth };
@@ -447,6 +559,33 @@ function scanLineAssignments(
  */
 function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode: RedactMode): string[] {
   const outLines: string[] = [];
+  const nextSubstantive = buildNextSubstantiveIndex(rawLines, isDiff);
+
+  const getNextSubstantiveIdx = (lineIdx: number, sourceMarker: string): number => {
+    if (!isDiff) return nextSubstantive.any[lineIdx]!;
+    if (sourceMarker === "+") return nextSubstantive.plus[lineIdx]!;
+    if (sourceMarker === "-") return nextSubstantive.minus[lineIdx]!;
+    return nextSubstantive.any[lineIdx]!;
+  };
+
+  const hasIndentedPlainContinuation = (lineIdx: number, keyIndent: number, sourceMarker: string): boolean => {
+    const nextIdx = getNextSubstantiveIdx(lineIdx, sourceMarker);
+    if (nextIdx === -1) return false;
+    const nextRaw = rawLines[nextIdx]!;
+    const nextLine = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+    const { body: nextBody } = splitLineMarker(nextLine, isDiff);
+    return indentInfo(nextBody).width > keyIndent && !YAML_MAPPING_KEY_LINE.test(nextBody);
+  };
+
+  const hasNonEmptyFlowContinuation = (lineIdx: number, sourceMarker: string): boolean => {
+    const nextIdx = getNextSubstantiveIdx(lineIdx, sourceMarker);
+    if (nextIdx === -1) return false;
+    const nextRaw = rawLines[nextIdx]!;
+    const nextLine = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+    const { body: nextBody } = splitLineMarker(nextLine, isDiff);
+    const first = nextBody.trimStart()[0];
+    return first !== undefined && first !== "," && first !== "}" && first !== "]";
+  };
 
   type MultilineState =
     | { kind: "none" }
@@ -482,7 +621,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
         flowDepth = 0;
       } else if (body.trim() !== "" && indentInfo(body).width <= publicBlock.keyIndent) {
         // Exited the public YAML block scalar: discard any literal `{`/`[` or unclosed inline state from inside it
-        // so prose/examples in `description: |` can never corrupt `flowDepth` for subsequent secret fields.
+        // so prose/examples in `description: |` / `release notes: |` / `说明: |` can never corrupt `flowDepth`.
         publicBlock = null;
         flowDepth = 0;
         if (state.kind === "quoted" || state.kind === "flow-plain") {
@@ -506,8 +645,13 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       // YAML 1.2.2 preserves plain-scalar continuation across blank lines (and comments before a delayed value);
       // only a non-blank, non-comment line at indent <= keyIndent or a nested YAML mapping key terminates it.
       const trimmedPlain = body.trim();
-      if (trimmedPlain === "" || trimmedPlain.startsWith("#")) {
+      if (trimmedPlain === "") {
         outLines.push(rawLine);
+        continue;
+      }
+      if (trimmedPlain.startsWith("#")) {
+        const safeComment = scanLineAssignments(body, "config", 0, false).text;
+        outLines.push(safeComment !== body ? `${marker}${safeComment}${cr}` : rawLine);
         continue;
       }
       const { width, ws } = indentInfo(body);
@@ -518,9 +662,15 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       state = { kind: "none" };
     } else if (state.kind === "flow-plain") {
       const trimmedFlow = body.trim();
-      if (trimmedFlow === "" || trimmedFlow.startsWith("#")) {
-        // Blank lines and full-line YAML comments inside a flow mapping never clear `flow-plain`.
+      if (trimmedFlow === "") {
         outLines.push(rawLine);
+        continue;
+      }
+      if (trimmedFlow.startsWith("#")) {
+        // Full-line YAML comments inside a flow mapping never clear `flow-plain`, while still redacting
+        // any commented-out credentials on that comment line independently.
+        const safeComment = scanLineAssignments(body, "config", 0, false).text;
+        outLines.push(safeComment !== body ? `${marker}${safeComment}${cr}` : rawLine);
         continue;
       }
       const { ws } = indentInfo(body);
@@ -528,7 +678,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       if (termIdx !== -1) {
         const tail = body.slice(termIdx);
         const tailDepth = Math.max(flowDepth, 1);
-        const nextFlowCont = hasNonEmptyFlowContinuation(rawLines, lineIdx, isDiff, marker);
+        const nextFlowCont = hasNonEmptyFlowContinuation(lineIdx, marker);
         const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont);
         const hasValueBeforeTerm = body.slice(0, termIdx).trim() !== "";
         outLines.push(`${marker}${ws}${hasValueBeforeTerm ? MASK : ""}${scannedTail.text}${cr}`);
@@ -550,7 +700,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       if (closeIdx !== -1) {
         const tail = body.slice(closeIdx + state.quote.length);
         const tailDepth = flowDepth > 0 || tail.trimStart().startsWith(",") ? Math.max(flowDepth, 1) : 0;
-        const nextFlowCont = hasNonEmptyFlowContinuation(rawLines, lineIdx, isDiff, marker);
+        const nextFlowCont = hasNonEmptyFlowContinuation(lineIdx, marker);
         const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont);
         outLines.push(`${marker}${ws}${MASK}${state.quote}${scannedTail.text}${cr}`);
         flowDepth = scannedTail.endFlowDepth;
@@ -572,7 +722,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
     if (yamlKeyMatch) {
       const keyIndent = yamlKeyIndent(body);
       const afterColon = yamlKeyMatch[0].length;
-      const nextIsIndented = hasIndentedPlainContinuation(rawLines, lineIdx, keyIndent, isDiff, marker);
+      const nextIsIndented = hasIndentedPlainContinuation(lineIdx, keyIndent, marker);
       const { pos: valStart } = skipYamlNodeProperties(body, afterColon, nextIsIndented);
       const rest = body.slice(valStart);
 
@@ -583,7 +733,8 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       }
       if (flowDepth === 0) {
         if (rest === "" || rest.startsWith("#")) {
-          outLines.push(rawLine);
+          const safeRest = rest.startsWith("#") ? scanLineAssignments(rest, "config", 0, false).text : rest;
+          outLines.push(safeRest !== rest ? `${marker}${body.slice(0, valStart)}${safeRest}${cr}` : rawLine);
           state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
           continue;
         }
@@ -604,33 +755,22 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
       }
     }
 
-    // Track public YAML block scalars (`description: |`, `- |`, etc.) in config mode so literal `{`/`[` inside
-    // public descriptions never corrupt `flowDepth` for subsequent secret fields while still redacting embedded secrets.
+    // Track public YAML block scalars (`description: |`, `release notes: |`, `说明: |-`, `- |`, etc.) in config mode
+    // so literal `{`/`[` inside public descriptions never corrupt `flowDepth` for subsequent secret fields while still
+    // redacting embedded secrets inside the block.
     if (mode === "config" && flowDepth === 0 && publicBlock === null) {
-      const publicBlockMatch = PUBLIC_YAML_KEY_PREFIX_RE.exec(body);
-      if (publicBlockMatch) {
-        const { pos: valStart } = skipYamlNodeProperties(body, publicBlockMatch[0].length, false);
-        if (YAML_BLOCK_HEADER_RE.test(body.slice(valStart))) {
-          outLines.push(rawLine);
-          publicBlock = { keyIndent: yamlKeyIndent(body), sourceMarker: marker };
-          continue;
-        }
-      } else {
-        const seqBlockMatch = PUBLIC_YAML_SEQ_BLOCK_RE.exec(body);
-        if (seqBlockMatch) {
-          const { pos: valStart } = skipYamlNodeProperties(body, seqBlockMatch[0].length, false);
-          if (YAML_BLOCK_HEADER_RE.test(body.slice(valStart))) {
-            outLines.push(rawLine);
-            publicBlock = { keyIndent: indentInfo(body).width, sourceMarker: marker };
-            continue;
-          }
-        }
+      const publicBlockIndent = detectPublicYamlBlockIndent(body);
+      if (publicBlockIndent !== null) {
+        const safeHeader = body.includes("#") ? scanLineAssignments(body, "config", 0, false).text : body;
+        outLines.push(safeHeader !== body ? `${marker}${safeHeader}${cr}` : rawLine);
+        publicBlock = { keyIndent: publicBlockIndent, sourceMarker: marker };
+        continue;
       }
     }
 
     const nextFlowCont =
       mode === "config" && (flowDepth > 0 || body.includes("{") || body.includes("["))
-        ? hasNonEmptyFlowContinuation(rawLines, lineIdx, isDiff, marker)
+        ? hasNonEmptyFlowContinuation(lineIdx, marker)
         : false;
     const scanned = scanLineAssignments(body, mode, flowDepth, nextFlowCont);
     flowDepth = scanned.endFlowDepth;
@@ -652,7 +792,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode
 }
 
 const UNQUOTED_YAML_ENV_SECRET = new RegExp(
-  `(^[+\\- \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})(?=[ \\t]*(?:#|$))`,
+  `(^[+\\- \\t]*(?:(?:#|//)[ \\t]*)?)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})(?=[ \\t]*(?:#|$))`,
   "gim",
 );
 
