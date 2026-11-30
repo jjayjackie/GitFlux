@@ -99,11 +99,15 @@ async function trackedEntriesUnder(ctx: HandlerContext, paths: readonly string[]
 /** Queries git under the write lock for paths currently matched by ignore rules. */
 async function ignoredPaths(ctx: HandlerContext, paths: readonly string[]): Promise<Set<string>> {
   const ignored = new Set<string>();
-  for (const chunk of chunkPaths(paths)) {
-    const out = await ctx.read(["--literal-pathspecs", "check-ignore", "-z", "--", ...chunk], [1]);
-    for (const entry of out.split("\0")) {
-      if (entry !== "") ignored.add(entry.replace(/\/+$/, ""));
-    }
+  if (paths.length === 0) return ignored;
+  // `git check-ignore -z` requires `--stdin`, reading NUL-delimited literal pathnames without pathspec expansion.
+  const { stdout } = await ctx.git(["check-ignore", "-z", "--stdin"], {
+    kind: "read",
+    accept: [0, 1],
+    stdin: `${paths.join("\0")}\0`,
+  });
+  for (const entry of stdout.split("\0")) {
+    if (entry !== "") ignored.add(entry.replace(/\/+$/, ""));
   }
   return ignored;
 }
