@@ -121,11 +121,14 @@ function Repositories({ directory }: { directory: string }) {
 
   const data = discovery.data;
   const allDiscovered = data ? (data.parent ? [...data.repositories, data.parent] : data.repositories) : [];
-  const list = data ? (view.includeParent && data.parent ? allDiscovered : data.repositories) : [];
+  const chosenRepo = chosen !== null ? (allDiscovered.find((repository) => repository.root === chosen) ?? null) : null;
+  const parentRoot = data?.parent?.root ?? null;
+  const includeParent = view.includeParent || (parentRoot !== null && chosenRepo?.root === parentRoot);
+  const list = data ? (includeParent && data.parent ? allDiscovered : data.repositories) : [];
   const wanted = chosen ?? view.repository;
-  const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
+  const selected = chosenRepo ?? list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
   const selectedRoot = selected?.root ?? null;
-  const chosenStillExists = chosen !== null && allDiscovered.some((repository) => repository.root === chosen);
+  const chosenStillExists = chosenRepo !== null;
 
   // Reconcile the shared selection store with discovery: publish the resolved initial repository so a sibling
   // Diff tab can validate reloaded targets, and clear stale detail/viewer state only when a previously chosen root
@@ -173,8 +176,12 @@ function Repositories({ directory }: { directory: string }) {
         await queryClient.cancelQueries({ queryKey: discoveryKey, exact: true });
         refreshedDiscovery = true;
         queryClient.setQueryData(discoveryKey, fresh);
-        const freshList = view.includeParent && fresh.parent ? [...fresh.repositories, fresh.parent] : fresh.repositories;
-        nextSelectedRoot = (freshList.find((repository) => repository.root === wanted) ?? freshList[0])?.root ?? null;
+        const freshAll = fresh.parent ? [...fresh.repositories, fresh.parent] : fresh.repositories;
+        const freshChosen = chosen !== null ? (freshAll.find((repository) => repository.root === chosen) ?? null) : null;
+        const freshParentRoot = fresh.parent?.root ?? null;
+        const freshIncludeParent = view.includeParent || (freshParentRoot !== null && freshChosen?.root === freshParentRoot);
+        const freshList = freshIncludeParent && fresh.parent ? freshAll : fresh.repositories;
+        nextSelectedRoot = (freshChosen ?? freshList.find((repository) => repository.root === wanted) ?? freshList[0])?.root ?? null;
       } catch {
         // fall through to invalidation / refetch
       } finally {

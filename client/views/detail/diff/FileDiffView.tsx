@@ -109,14 +109,15 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
   const status = useGitQuery(repoStatusRpc, { cwd }, { enabled: working, refetchInterval: (data) => (data?.cutAt ? false : WORKING_REFRESH_MS) });
   const currentEntry = working && status.data !== undefined ? findListed(status.data, source, file) : undefined;
   const gone = working && status.data !== undefined && status.data.cutAt === null && currentEntry === undefined;
-  const waitingStatus = working && status.data === undefined && status.isPending;
+  const statusFailed = working && status.data === undefined && status.error !== null;
+  const waitingStatus = working && status.data === undefined && !statusFailed;
   const activeFile = currentEntry ?? file;
 
   const fixed = !working; // commits never change; the working tree keeps changing
   const fileId = JSON.stringify([cwd, source, activeFile.path, activeFile.status, activeFile.from ?? null]);
   const query = useGitQuery(
     diffFileRpc,
-    hunks || gone || waitingStatus ? null : { cwd, source, file: activeFile, highlight: prefs.syntaxHighlight, whitespace: prefs.diffWhitespace },
+    hunks || gone || waitingStatus || statusFailed ? null : { cwd, source, file: activeFile, highlight: prefs.syntaxHighlight, whitespace: prefs.diffWhitespace },
     { staleTime: fixed ? Infinity : 2_500, refetchInterval: false, keepPrevious: true },
   );
   // Refresh working diffs in step with the shared repoStatus poll instead of running a separate blind timer.
@@ -158,12 +159,16 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
     if (next !== prefs.diffMode) void setPref("diffMode", next);
   };
   const isDiff = !hunks && data?.kind === "diff";
-  const actions = useFileActions(cwd, source, activeFile);
+  const actions = useFileActions(cwd, source, activeFile, currentEntry);
 
   const body = (() => {
     if (gone || stale) return <NoLongerChanged cwd={cwd} source={source} file={activeFile} status={status.data} embedded={embedded} />;
+    if (statusFailed) return <ErrorNotice error={status.error} onRetry={() => void status.refetch()} testID="ag-diff-error" />;
     if (waitingStatus) return <Loading />;
-    if (hunks) return <HunkView cwd={cwd} file={activeFile} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
+    if (hunks) {
+      if (currentEntry === undefined) return <NoLongerChanged cwd={cwd} source={source} file={activeFile} status={status.data} embedded={embedded} />;
+      return <HunkView cwd={cwd} file={currentEntry} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
+    }
     if (query.error) return <ErrorNotice error={query.error} onRetry={() => void query.refetch()} testID="ag-diff-error" />;
     if (!data || !width) return <Loading />;
     if (data.kind === "binary")
@@ -185,7 +190,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
           testID="ag-diff-too-large"
         />
       );
-    if (data.kind === "diff" && data.changes.length === 0 && working && sameText(data)) return <NoLongerChanged cwd={cwd} source={source} file={file} status={status.data} embedded={embedded} />;
+    if (data.kind === "diff" && data.changes.length === 0 && working && sameText(data)) return <NoLongerChanged cwd={cwd} source={source} file={activeFile} status={status.data} embedded={embedded} />;
     return (
       <>
         {data.truncated && <Banner tone="warning" text={t("diff.truncated")} testID="ag-diff-truncated" />}
@@ -229,7 +234,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
           borderColor: th.c.border,
         }}
       >
-        {embedded && <PathLabel file={file} />}
+        {embedded && <PathLabel file={activeFile} />}
         <Segmented label={t("diff.layout")} value={layout} options={options} onChange={choose} testID="ag-diff-layout" />
         {!hunks && prefs.diffMode === "split" && narrow && (
           <Badge text={t("diff.inlineNarrow")} tone="muted" hint={t("diff.splitTooNarrow")} testID="ag-diff-inline-narrow" />
@@ -329,7 +334,7 @@ function NoLongerChanged({ cwd, source, file, status, embedded }: { cwd: string;
  * What can be done with the file shown: open it, its history and blame, copy its path, and for the working tree and
  * the index, stage, unstage or discard it whole. Inline buttons for the main ones, and the menu for all.
  */
-function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
+function useFileActions(cwd: string, source: DiffSource, file: FileChange, confirmedEntry: FileChange | undefined) {
   const { t } = useT();
   const toast = useToast();
   const dialogs = useDialogs();
@@ -339,7 +344,11 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
   const stage = useGitMutation(changesStageRpc, { cwd, label: "staging" });
   const unstage = useGitMutation(changesUnstageRpc, { cwd, label: "unstaging" });
   const discard = useGitMutation(changesDiscardRpc, { cwd, label: "discarding" });
-  const { name } = splitPath(file.path);
+  // Require the current repoStatus entry to confirm path/from/status before running working-tree or index mutations.
+  const target = isWorking(source) ? confirmedEntry : undefined;
+  const stageDisabled = stage.disabled || target === undefined;
+  const unstageDisabled = unstage.disabled || target === undefined;
+  const discardDisabled = discard.disabled || target === undefined;
   const deleted = file.status === "D";
 
   const openFile = open && !(isWorking(source) && deleted) ? () => open(`${cwd.replace(/[\\/]+$/, "")}/${file.path}`) : null;
@@ -349,22 +358,33 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
       () => toast.error(t("common.copyFailed")),
     );
   };
+  const stageFile = () => {
+    if (!target) return;
+    void stage.run({ files: [target] });
+  };
+  const unstageFile = () => {
+    if (!target) return;
+    void unstage.run({ files: [target] });
+  };
   const discardFile = () => {
+    if (!target) return;
+    const targetFile = target;
+    const { name } = splitPath(targetFile.path);
     const send = async () => {
-      const output = await discard.runAsync({ files: [file], trash: true, confirm: true });
-      if (output.trashFailed) toast.show(t("diff.trashFailed", { path: file.path }), { variant: "warning" });
+      const output = await discard.runAsync({ files: [targetFile], trash: true, confirm: true });
+      if (output.trashFailed) toast.show(t("diff.trashFailed", { path: targetFile.path }), { variant: "warning" });
     };
     if (!prefs.confirmDiscard) {
-      void discard.run({ files: [file], trash: true, confirm: true }).then((result) => {
-        if (result.status === "ok" && result.output.trashFailed) toast.show(t("diff.trashFailed", { path: file.path }), { variant: "warning" });
+      void discard.run({ files: [targetFile], trash: true, confirm: true }).then((result) => {
+        if (result.status === "ok" && result.output.trashFailed) toast.show(t("diff.trashFailed", { path: targetFile.path }), { variant: "warning" });
       });
       return;
     }
     void dialogs.confirm({
       title: t("diff.discardFile.title", { name }),
-      body: file.status === "?" ? t("diff.discardFile.untracked", { name }) : t("diff.discardFile.body", { name }),
-      lost: [file.path],
-      confirmLabel: file.status === "?" ? t("diff.discardFile.confirmUntracked") : t("diff.discardFile.confirm"),
+      body: targetFile.status === "?" ? t("diff.discardFile.untracked", { name }) : t("diff.discardFile.body", { name }),
+      lost: [targetFile.path],
+      confirmLabel: targetFile.status === "?" ? t("diff.discardFile.confirmUntracked") : t("diff.discardFile.confirm"),
       danger: true,
       onConfirm: send,
       testID: "ag-diff-discard-confirm",
@@ -382,20 +402,20 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
   if (source.kind === "changes")
     menu.push(
       separator("working"),
-      { id: "stage", label: t("diff.stageFile"), icon: codicon.add, disabled: stage.disabled, reason: stage.reason, onPress: () => void stage.run({ files: [file] }) },
-      { id: "discard", label: t("diff.discardFile.action"), icon: codicon.discard, danger: true, disabled: discard.disabled, reason: discard.reason, onPress: discardFile },
+      { id: "stage", label: t("diff.stageFile"), icon: codicon.add, disabled: stageDisabled, reason: stage.reason, onPress: stageFile },
+      { id: "discard", label: t("diff.discardFile.action"), icon: codicon.discard, danger: true, disabled: discardDisabled, reason: discard.reason, onPress: discardFile },
     );
   if (source.kind === "staged")
-    menu.push(separator("working"), { id: "unstage", label: t("diff.unstageFile"), icon: codicon.remove, disabled: unstage.disabled, reason: unstage.reason, onPress: () => void unstage.run({ files: [file] }) });
+    menu.push(separator("working"), { id: "unstage", label: t("diff.unstageFile"), icon: codicon.remove, disabled: unstageDisabled, reason: unstage.reason, onPress: unstageFile });
 
   const inline =
     source.kind === "changes" ? (
       <View style={{ flexDirection: "row", gap: 2 }}>
-        <IconButton icon={codicon.discard} label={t("diff.discardFile.action")} disabled={discard.disabled} reason={discard.reason} onPress={discardFile} testID="ag-diff-discard" />
-        <IconButton icon={codicon.add} label={t("diff.stageFile")} disabled={stage.disabled} reason={stage.reason} onPress={() => void stage.run({ files: [file] })} testID="ag-diff-stage" />
+        <IconButton icon={codicon.discard} label={t("diff.discardFile.action")} disabled={discardDisabled} reason={discard.reason} onPress={discardFile} testID="ag-diff-discard" />
+        <IconButton icon={codicon.add} label={t("diff.stageFile")} disabled={stageDisabled} reason={stage.reason} onPress={stageFile} testID="ag-diff-stage" />
       </View>
     ) : source.kind === "staged" ? (
-      <IconButton icon={codicon.remove} label={t("diff.unstageFile")} disabled={unstage.disabled} reason={unstage.reason} onPress={() => void unstage.run({ files: [file] })} testID="ag-diff-unstage" />
+      <IconButton icon={codicon.remove} label={t("diff.unstageFile")} disabled={unstageDisabled} reason={unstage.reason} onPress={unstageFile} testID="ag-diff-unstage" />
     ) : null;
 
   return { menu, inline, openFile };

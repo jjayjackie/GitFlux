@@ -4,14 +4,15 @@
 
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useWorkspace } from "@getpaseo/plugin/client";
+import { Loading } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef } from "react";
 import { View } from "react-native";
-import { repoStatusRpc } from "../../../shared/rpc/repo.ts";
+import { repoDiscoverRpc, repoStatusRpc } from "../../../shared/rpc/repo.ts";
 import { useT } from "../../i18n/messages.ts";
 import { LayoutModeContext } from "../../layout/pane.ts";
 import { allowedInInput, findShortcut } from "../../shortcuts.ts";
 import { DiffTabSurfaceContext, useWorkspaceViewer } from "../../state/diffTab.ts";
-import { clearWorkspaceViewer, getWorkspaceViewer, hydrateWorkspaceViewer, openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
+import { clearWorkspaceViewer, evictWorkspaceViewer, getWorkspaceViewer, hydrateWorkspaceViewer, openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
 import { HostProvider, useReconnectRefresh } from "../../state/host.ts";
 import { usePrefs } from "../../state/prefs.ts";
 import { useGitQuery } from "../../state/rpc.ts";
@@ -101,42 +102,61 @@ function DiffTabBody() {
   useReconnectRefresh();
   useDiffTabShortcuts();
 
-  // Validate any persisted or reload-hydrated target against the workspace's active repository (falling back to the
-  // cross-reload repository record written by Panel when this Diff tab opens standalone after a reload).
-  const activeRepo = selectedRepo ?? readStoredRepo(hostId, workspaceId);
-  const staleSaved =
-    view.viewerTarget !== null && (workspaceDir === null || (activeRepo !== null && view.viewerTarget.cwd !== activeRepo));
-  const staleHydrated =
-    live.hydrated && live.target !== null && (workspaceDir === null || (activeRepo !== null && live.target.cwd !== activeRepo));
-  const savedTarget = staleSaved ? null : view.viewerTarget;
+  // Validate any persisted or reload-hydrated target with a positive repository match. On web, `readStoredRepo`
+  // bridges reloads when this Diff tab opens standalone; on native (where `readStoredRepo` returns null), run
+  // discovery to resolve single-repository workspaces and suppress ambiguous or mismatched restored targets.
+  const explicitLive = workspaceDir !== null && live.seq > 0 && !live.hydrated;
+  const restoredCandidate = workspaceDir !== null && !explicitLive ? (live.hydrated ? live.target : view.viewerTarget) : null;
+  const restoredCwd = restoredCandidate?.cwd ?? null;
+  const knownRepo = selectedRepo ?? readStoredRepo(hostId, workspaceId);
+  const discoveryInput = workspaceDir !== null && knownRepo === null && restoredCwd !== null ? { cwd: workspaceDir, includeParent: true } : null;
+  const discovery = useGitQuery(repoDiscoverRpc, discoveryInput, { enabled: discoveryInput !== null });
+  const discoveredRepos = discovery.data
+    ? discovery.data.parent
+      ? [...discovery.data.repositories, discovery.data.parent]
+      : discovery.data.repositories
+    : null;
+  const resolvedRepo = knownRepo ?? (discoveredRepos !== null && discoveredRepos.length === 1 ? discoveredRepos[0].root : null);
+  const restoredMatched = restoredCwd !== null && resolvedRepo !== null && restoredCwd === resolvedRepo;
+  const restoredMismatch =
+    restoredCwd !== null &&
+    ((resolvedRepo !== null && restoredCwd !== resolvedRepo) ||
+      (discoveredRepos !== null && !discoveredRepos.some((repo) => repo.root === restoredCwd)));
 
   useEffect(() => {
-    if (staleHydrated) {
+    if (workspaceDir === null) {
+      evictWorkspaceViewer(hostId, workspaceId);
+      writeStoredRepo(hostId, workspaceId, null);
+      if (view.viewerTarget !== null) setView({ viewerTarget: null });
+      return;
+    }
+    if (live.hydrated && restoredMismatch) {
       clearWorkspaceViewer(hostId, workspaceId);
       if (view.viewerTarget !== null) setView({ viewerTarget: null });
-    } else if (live.seq === 0 && staleSaved) {
+    } else if (live.seq === 0 && restoredMismatch && view.viewerTarget !== null) {
       setView({ viewerTarget: null });
     }
-  }, [staleHydrated, live.seq, staleSaved, hostId, workspaceId, view.viewerTarget, setView]);
+  }, [workspaceDir, live.hydrated, live.seq, restoredMismatch, hostId, workspaceId, view.viewerTarget, setView]);
 
-  // Hydrate a validated reload target into the shared viewer store once so Explorer highlights the active file.
+  // Hydrate a positively matched reload target into the shared viewer store once so Explorer highlights the active file.
   useEffect(() => {
-    if (live.seq === 0 && savedTarget !== null) {
-      hydrateWorkspaceViewer(hostId, workspaceId, savedTarget);
+    if (live.seq === 0 && restoredMatched && restoredCandidate !== null) {
+      hydrateWorkspaceViewer(hostId, workspaceId, restoredCandidate);
     }
-  }, [live.seq, savedTarget, hostId, workspaceId]);
+  }, [live.seq, restoredMatched, restoredCandidate, hostId, workspaceId]);
 
   useEffect(() => {
-    if (live.seq > 0 && live.seq !== lastSavedSeq.current && !staleHydrated) {
+    if (workspaceDir === null) return;
+    if (live.seq > 0 && live.seq !== lastSavedSeq.current && (!live.hydrated || restoredMatched)) {
       lastSavedSeq.current = live.seq;
       if (!sameViewerTarget(view.viewerTarget, live.target)) {
         setView({ viewerTarget: live.target });
       }
     }
-  }, [live.seq, live.target, staleHydrated, view.viewerTarget, setView]);
+  }, [workspaceDir, live.seq, live.target, live.hydrated, restoredMatched, view.viewerTarget, setView]);
 
-  const target = staleHydrated ? null : live.seq > 0 ? live.target : savedTarget;
-  const hasSiblings = live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
+  const target = workspaceDir === null ? null : explicitLive ? live.target : restoredMatched ? restoredCandidate : null;
+  const hasSiblings = target !== null && live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
 
   // Share FileDiffView's cached repoStatus query so the header badge & rename label reflect live status (e.g. M → D).
   const workingFile = target?.kind === "file" && isWorking(target.source) ? target : null;
@@ -196,7 +216,11 @@ function DiffTabBody() {
           <View style={{ flex: 1 }} />
           <IconButton icon="PanelRight" label={t("diff.switchToPanelMode")} onPress={() => void switchToPanelMode()} testID="ag-diff-tab-inline-mode" />
         </View>
-        <EmptyState icon="FileDiff" title={t("diff.tabEmpty")} body={t("diff.tabEmptyHint")} testID="ag-diff-tab-empty" />
+        {discoveryInput !== null && discovery.isPending ? (
+          <Loading />
+        ) : (
+          <EmptyState icon="FileDiff" title={t("diff.tabEmpty")} body={t("diff.tabEmptyHint")} testID="ag-diff-tab-empty" />
+        )}
       </View>
     );
   }
