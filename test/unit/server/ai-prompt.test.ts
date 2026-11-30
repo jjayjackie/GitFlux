@@ -153,6 +153,32 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(longYamlOut.includes("TAILYAML88"), false);
   assert.ok(longYamlOut.includes("+  client_secret: ***"));
   assert.ok(longYamlOut.includes("  api_secret: ***"));
+
+  // Valid JSON/YAML/JS credentials containing apostrophes or escaped quotes must be redacted in full without leaking suffixes.
+  const quotedEdgeCases = [
+    '{"client_secret": "don\'t-leak-apostrophe-secret", "public": "stay"}',
+    '{"client_secret": "head\\"escaped-quote-tail-999", "ok": true}',
+    "client_secret: 'has \"double\" and ''yaml-escaped'' secret-suffix'",
+    "password = 'has \\'backslash\\' tail-secret-777'",
+    "api_key = `template \"q\" 'a' \\`escaped\\` tail-backtick-555`",
+    "api_key=`nospace-backtick with spaces tail-888`",
+    '{"client_secret": "clipped-don\'t\\"unterminated-tail-444',
+  ].join("\n");
+  const quotedOut = redactContent(quotedEdgeCases);
+  for (const leaked of [
+    "apostrophe-secret",
+    "escaped-quote-tail-999",
+    "yaml-escaped",
+    "secret-suffix",
+    "tail-secret-777",
+    "tail-backtick-555",
+    "tail-888",
+    "unterminated-tail-444",
+  ]) {
+    assert.equal(quotedOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${quotedOut}`);
+  }
+  assert.ok(quotedOut.includes('"public": "stay"'));
+  assert.ok(quotedOut.includes('"ok": true'));
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

@@ -66,16 +66,27 @@ const STRIPE_KEY = /\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g;
 const SECRET_FIELD_NAME =
   "(?:(?:access|auth|private|refresh|id|api|client|signing|webhook|session|csrf|jwt|encryption|master|db|database)[_-]?)?(?:token|password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|credential|dsn|connection[_-]?string)";
 
-const QUOTED_SECRET_ASSIGNMENT = new RegExp(
-  `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]{4,})\\2`,
-  "gi",
-);
+const SECRET_ASSIGNMENT_PREFIX = `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)`;
 
-// Handles quoted secret assignments clipped mid-value (no closing quote on the line).
-const QUOTED_SECRET_UNTERMINATED = new RegExp(
-  `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]+)$`,
-  "gim",
-);
+// Delimiter-aware quoted secret matchers with proper escape handling so apostrophes inside double-quoted JSON values,
+// escaped quotes (`\"`, `\'`, `` \` ``), and YAML doubled single quotes (`''`) are consumed in full without leaking suffixes.
+const QUOTED_SECRET_DELIMITERS: ReadonlyArray<{ quote: string; closed: RegExp; unterminated: RegExp }> = [
+  {
+    quote: '"',
+    closed: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}"((?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+)"`, "gi"),
+    unterminated: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}"((?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+\\\\?|\\\\)$`, "gim"),
+  },
+  {
+    quote: "'",
+    closed: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}'((?:\\\\[^\\r\\n]|''|[^'\\\\\\r\\n])+)'`, "gi"),
+    unterminated: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}'((?:\\\\[^\\r\\n]|''|[^'\\\\\\r\\n])+\\\\?|\\\\)$`, "gim"),
+  },
+  {
+    quote: "`",
+    closed: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}\`((?:\\\\[^\\r\\n]|[^\`\\\\\\r\\n])+)\``, "gi"),
+    unterminated: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}\`((?:\\\\[^\\r\\n]|[^\`\\\\\\r\\n])+\\\\?|\\\\)$`, "gim"),
+  },
+];
 
 const UNQUOTED_YAML_ENV_SECRET = new RegExp(
   `(^[+\\- \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})`,
@@ -102,20 +113,23 @@ export function redactContent(text: string): string {
   if (text === "") return text;
   let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
   out = out.replace(PEM_UNTERMINATED, `[REDACTED PRIVATE KEY ${MASK}]`);
+  for (const { quote, closed, unterminated } of QUOTED_SECRET_DELIMITERS) {
+    out = out.replace(closed, (match, prefix: string, value: string) => {
+      if (value.length < 4) return match;
+      const trimmed = value.trim();
+      if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
+      return `${prefix}${quote}${MASK}${quote}`;
+    });
+    out = out.replace(unterminated, (match, prefix: string, value: string) => {
+      const trimmed = value.trim();
+      if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
+      return `${prefix}${quote}${MASK}`;
+    });
+  }
   out = redact(out);
   out = out.replace(JWT_TOKEN, MASK);
   out = out.replace(GOOGLE_API_KEY, MASK);
   out = out.replace(STRIPE_KEY, MASK);
-  out = out.replace(QUOTED_SECRET_ASSIGNMENT, (match, prefix: string, quote: string, value: string) => {
-    const trimmed = value.trim();
-    if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
-    return `${prefix}${quote}${MASK}${quote}`;
-  });
-  out = out.replace(QUOTED_SECRET_UNTERMINATED, (match, prefix: string, quote: string, value: string) => {
-    const trimmed = value.trim();
-    if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
-    return `${prefix}${quote}${MASK}`;
-  });
   out = out.replace(UNQUOTED_YAML_ENV_SECRET, (match, lead: string, key: string, sep: string, value: string) => {
     const trimmed = value.trim();
     if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
