@@ -20,6 +20,8 @@ import { HostProvider } from "../state/host.ts";
 import { useGitQuery } from "../state/rpc.ts";
 import { T } from "../ui/Text.tsx";
 import { useTheme } from "../ui/theme.ts";
+import { resolveFieldDraftState, updateFieldDraft } from "./draftState.ts";
+import type { FieldDraft } from "./draftState.ts";
 
 export function SettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
   const value = useMemo(() => ({ theme, layout, host: { id: host.id, label: host.label } }), [theme, layout, host.id, host.label]);
@@ -106,9 +108,12 @@ function SafetyControls({ settings }: { settings: Loaded<SafetyPolicy> }) {
   const th = useTheme();
   const { t, tx } = useT();
   const values = settings.values;
-  // The draft keeps the revision it was started from, so that another client's save in between is a conflict.
-  const [draft, setDraft] = useState<{ text: string; revision: string } | null>(null);
+  const storedPatternsText = values.protectedBranches.join(", ");
+  // Rebase the draft onto newer revisions when other switches change; flag a conflict only if protectedBranches changed elsewhere.
+  const [draft, setDraft] = useState<FieldDraft | null>(null);
+  const [patternsInputKey, setPatternsInputKey] = useState(0);
   const [saved, setSaved] = useState(false);
+  const patternsState = resolveFieldDraftState(draft, storedPatternsText, settings.revision);
   const patterns = draft === null ? values.protectedBranches : parsePatterns(draft.text);
   const tooMany = patterns.length > PROTECTED_BRANCHES_MAX;
   const change = <Key extends keyof SafetyPolicy>(key: Key, value: SafetyPolicy[Key]) => {
@@ -116,8 +121,8 @@ function SafetyControls({ settings }: { settings: Loaded<SafetyPolicy> }) {
     void settings.save({ ...values, [key]: value }, settings.revision);
   };
   const savePatterns = async () => {
-    if (draft === null || tooMany) return;
-    const ok = await settings.save({ ...values, protectedBranches: parsePatterns(draft.text) }, draft.revision);
+    if (draft === null || tooMany || patternsState.conflict) return;
+    const ok = await settings.save({ ...values, protectedBranches: parsePatterns(draft.text) }, patternsState.effectiveRevision);
     if (ok) {
       setDraft(null);
       setSaved(true);
@@ -149,22 +154,35 @@ function SafetyControls({ settings }: { settings: Loaded<SafetyPolicy> }) {
       </SettingsCard>
       <SettingsCard>
         <SettingsInput
+          key={`patterns-${patternsInputKey}`}
           label={t("settings.safety.protectedBranches.label")}
           hint={t("settings.safety.protectedBranches.hint")}
-          error={tooMany ? t("settings.safety.protectedBranches.tooMany", { count: PROTECTED_BRANCHES_MAX }) : null}
-          initialValue={values.protectedBranches.join(", ")}
+          error={tooMany ? t("settings.safety.protectedBranches.tooMany", { count: PROTECTED_BRANCHES_MAX }) : patternsState.conflict ? t("commit.ai.dialog.conflict") : null}
+          initialValue={storedPatternsText}
           placeholder={t("settings.safety.protectedBranches.placeholder")}
           disabled={settings.saving}
           onChangeText={(text) => {
             setSaved(false);
-            setDraft((current) => ({ text, revision: current?.revision ?? settings.revision }));
+            setDraft((current) => updateFieldDraft(current, text, storedPatternsText, settings.revision));
           }}
           testID="ag-setting-protectedBranches"
         />
+        {patternsState.conflict && (
+          <SettingsAction
+            label={t("settings.reloadLabel")}
+            actionLabel={t("commit.ai.dialog.reload")}
+            disabled={settings.saving}
+            onPress={() => {
+              setDraft(null);
+              setPatternsInputKey((count) => count + 1);
+            }}
+            testID="ag-setting-protectedBranches-reload"
+          />
+        )}
         <SettingsAction
           label={saved ? t("settings.safety.protectedBranches.saved") : t("settings.safety.protectedBranches.saveLabel")}
           actionLabel={t("settings.safety.protectedBranches.save")}
-          disabled={settings.saving || draft === null || tooMany}
+          disabled={settings.saving || draft === null || tooMany || patternsState.conflict}
           onPress={() => void savePatterns()}
           testID="ag-setting-protectedBranches-save"
         />
@@ -218,11 +236,15 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
     [models, values.modelId],
   );
 
-  const [customModelDraft, setCustomModelDraft] = useState<{ text: string; revision: string } | null>(null);
+  const [customModelDraft, setCustomModelDraft] = useState<FieldDraft | null>(null);
+  const [customModelInputKey, setCustomModelInputKey] = useState(0);
   const [customModelSaved, setCustomModelSaved] = useState(false);
-  const [promptDraft, setPromptDraft] = useState<{ text: string; revision: string } | null>(null);
+  const [promptDraft, setPromptDraft] = useState<FieldDraft | null>(null);
+  const [promptInputKey, setPromptInputKey] = useState(0);
   const [promptSaved, setPromptSaved] = useState(false);
   const disabled = settings.saving;
+  const customModelState = resolveFieldDraftState(customModelDraft, values.modelId, settings.revision);
+  const promptState = resolveFieldDraftState(promptDraft, values.customPrompt, settings.revision);
 
   const change = <Key extends keyof AiCommitSettings>(key: Key, value: AiCommitSettings[Key]) => {
     setPromptSaved(false);
@@ -284,8 +306,11 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
   const promptTooLong = promptText.length > AI_PROMPT_MAX;
 
   const saveCustomModel = async () => {
-    if (customModelDraft === null) return;
-    const ok = await settings.save({ ...values, modelId: customModelDraft.text.trim(), modelSource: "custom" }, customModelDraft.revision);
+    if (customModelDraft === null || customModelState.conflict) return;
+    const ok = await settings.save(
+      { ...values, modelId: customModelDraft.text.trim(), modelSource: "custom" },
+      customModelState.effectiveRevision,
+    );
     if (ok) {
       setCustomModelDraft(null);
       setCustomModelSaved(true);
@@ -293,8 +318,8 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
   };
 
   const savePrompt = async () => {
-    if (promptDraft === null || promptTooLong) return;
-    const ok = await settings.save({ ...values, customPrompt: promptDraft.text }, promptDraft.revision);
+    if (promptDraft === null || promptTooLong || promptState.conflict) return;
+    const ok = await settings.save({ ...values, customPrompt: promptDraft.text }, promptState.effectiveRevision);
     if (ok) {
       setPromptDraft(null);
       setPromptSaved(true);
@@ -360,21 +385,35 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
         ) : (
           <>
             <SettingsInput
+              key={`model-${customModelInputKey}`}
               label={t("settings.ai.modelId.label")}
               hint={t("settings.ai.modelId.hint")}
+              error={customModelState.conflict ? t("commit.ai.dialog.conflict") : null}
               initialValue={values.modelId}
               placeholder={t("settings.ai.modelId.placeholder")}
               disabled={disabled || !values.enabled}
               onChangeText={(text) => {
                 setCustomModelSaved(false);
-                setCustomModelDraft((current) => ({ text, revision: current?.revision ?? settings.revision }));
+                setCustomModelDraft((current) => updateFieldDraft(current, text, values.modelId, settings.revision));
               }}
               testID="ag-setting-ai-modelId-input"
             />
+            {customModelState.conflict && (
+              <SettingsAction
+                label={t("settings.reloadLabel")}
+                actionLabel={t("commit.ai.dialog.reload")}
+                disabled={disabled}
+                onPress={() => {
+                  setCustomModelDraft(null);
+                  setCustomModelInputKey((count) => count + 1);
+                }}
+                testID="ag-setting-ai-modelId-reload"
+              />
+            )}
             <SettingsAction
               label={customModelSaved ? t("settings.ai.modelId.saved") : t("settings.ai.modelId.saveLabel")}
               actionLabel={t("settings.ai.modelId.save")}
-              disabled={disabled || !values.enabled || customModelDraft === null}
+              disabled={disabled || !values.enabled || customModelDraft === null || customModelState.conflict}
               onPress={() => void saveCustomModel()}
               testID="ag-setting-ai-modelId-save"
             />
@@ -454,22 +493,35 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
 
       <SettingsCard>
         <SettingsInput
+          key={`prompt-${promptInputKey}`}
           label={t("settings.ai.customPrompt.label")}
           hint={t("settings.ai.customPrompt.hint")}
-          error={promptTooLong ? t("settings.ai.customPrompt.tooLong", { count: AI_PROMPT_MAX }) : null}
+          error={promptTooLong ? t("settings.ai.customPrompt.tooLong", { count: AI_PROMPT_MAX }) : promptState.conflict ? t("commit.ai.dialog.conflict") : null}
           initialValue={values.customPrompt}
           placeholder={t("settings.ai.customPrompt.placeholder")}
           disabled={disabled || !values.enabled}
           onChangeText={(text) => {
             setPromptSaved(false);
-            setPromptDraft((current) => ({ text, revision: current?.revision ?? settings.revision }));
+            setPromptDraft((current) => updateFieldDraft(current, text, values.customPrompt, settings.revision));
           }}
           testID="ag-setting-ai-customPrompt"
         />
+        {promptState.conflict && (
+          <SettingsAction
+            label={t("settings.reloadLabel")}
+            actionLabel={t("commit.ai.dialog.reload")}
+            disabled={disabled}
+            onPress={() => {
+              setPromptDraft(null);
+              setPromptInputKey((count) => count + 1);
+            }}
+            testID="ag-setting-ai-customPrompt-reload"
+          />
+        )}
         <SettingsAction
           label={promptSaved ? t("settings.ai.customPrompt.saved") : t("settings.ai.customPrompt.saveLabel")}
           actionLabel={t("settings.ai.customPrompt.save")}
-          disabled={disabled || !values.enabled || promptDraft === null || promptTooLong}
+          disabled={disabled || !values.enabled || promptDraft === null || promptTooLong || promptState.conflict}
           onPress={() => void savePrompt()}
           testID="ag-setting-ai-customPrompt-save"
         />

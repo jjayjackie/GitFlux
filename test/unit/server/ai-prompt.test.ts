@@ -1626,4 +1626,49 @@ test("resolveAdapterFamily and buildProviderCommitLaunch cover all Paseo provide
   assert.equal(agyLaunch.modeId, "default");
   assert.equal(agyLaunch.options, undefined);
   assert.equal(agyLaunch.inlineSystemPrompt, true);
+  assert.equal(agyLaunch.useOutputSchema, false);
+
+  // OpenCode must omit outputSchema (Paseo OpenCode v2 turns outputSchema into a required tool call),
+  // whereas Claude and Codex use native tool-free outputSchema.
+  assert.equal(buildProviderCommitLaunch({ adapter: "claude", modelId: "m1", modes: [] }).useOutputSchema, true);
+  assert.equal(codexLaunch.useOutputSchema, true);
+  assert.equal(opencodeLaunch.useOutputSchema, false);
+
+  // Shadowed plugin provider IDs (e.g. `muse` with `extends: "codex"`) follow `extends` like Paseo's ProviderRegistry,
+  // while built-in provider IDs (`claude`, `codex`, etc.) cannot be shadowed.
+  const shadowedMap = {
+    providerOverrides: {
+      muse: { extends: "codex" },
+      antigravity: { extends: "claude" },
+      claude: { extends: "codex" },
+    },
+    providers: {},
+  };
+  assert.equal(resolveAdapterFamily("muse", shadowedMap), "codex");
+  assert.equal(resolveAdapterFamily("antigravity", shadowedMap), "claude");
+  assert.equal(resolveAdapterFamily("claude", shadowedMap), "claude");
+});
+
+test("redactContent redacts AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN in YAML, JSON, .env, and code", () => {
+  const deployYaml = [
+    "env:",
+    '  AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"',
+    "  SECRET_ACCESS_KEY: unquoted-aws-secret-value-1234",
+    '  AWS_SESSION_TOKEN: "FwoGZXIvYXdzEBYaDExampleSessionTokenValue"',
+    '  AWS_REGION: "us-east-1"',
+  ].join("\n");
+  const yamlOut = redactContent(deployYaml, { mode: "config" });
+  for (const leaked of [
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "unquoted-aws-secret-value-1234",
+    "FwoGZXIvYXdzEBYaDExampleSessionTokenValue",
+  ]) {
+    assert.equal(yamlOut.includes(leaked), false, `expected ${leaked} to be redacted in YAML`);
+  }
+  assert.ok(yamlOut.includes('AWS_REGION: "us-east-1"'));
+
+  const codeText = 'const cfg = { AWS_SECRET_ACCESS_KEY: "CODE_AWS_SECRET_9999", region: "KEEP_AWS_REGION" };';
+  const codeOut = redactContent(codeText, { mode: "code" });
+  assert.equal(codeOut.includes("CODE_AWS_SECRET_9999"), false);
+  assert.ok(codeOut.includes("KEEP_AWS_REGION"));
 });

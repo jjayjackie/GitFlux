@@ -333,20 +333,76 @@ function providersOf(paseo: ServerPaseoApi | undefined): ServerPaseoApi["provide
   }
 }
 
-async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promise<{ entries: AiProviderEntry[]; configMap: ProviderConfigMap }> {
+function autoProviderTier(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower === "claude") return 0;
+  if (lower === "codex") return 1;
+  if (lower === "antigravity") return 2;
+  return 3;
+}
+
+function shouldWaitForProviderSnapshot(
+  rawEntries: readonly RawProviderEntry[],
+  configMap: ProviderConfigMap,
+  selectionTarget?: { providerId: string; hasExplicitModel: boolean },
+): boolean {
+  if (rawEntries.length === 0) return true;
+  const anyLoading = rawEntries.some((entry) => entry?.status === "loading");
+  if (!anyLoading) return false;
+  if (!selectionTarget) return true;
+  if (selectionTarget.providerId !== "") {
+    const match = rawEntries.find((entry) => entry?.provider === selectionTarget.providerId);
+    if (!match) return true;
+    if (match.status === "loading") return true;
+    if (!selectionTarget.hasExplicitModel && (match.models?.length ?? 0) === 0 && match.status === "unknown") return true;
+    return false;
+  }
+  // Auto selection: skip waitForReady if an enabled, eligible, ready provider with models is already available
+  // AND no higher-priority enabled provider is still loading.
+  let bestReadyTier = Number.POSITIVE_INFINITY;
+  for (const entry of rawEntries) {
+    if (!entry?.provider || entry.enabled === false || entry.status !== "ready" || (entry.models?.length ?? 0) === 0) continue;
+    const eligibility = evaluateAdapterEligibility(entry.provider, resolveAdapterFamily(entry.provider, configMap), configMap);
+    if (!eligibility.commitEligible) continue;
+    bestReadyTier = Math.min(bestReadyTier, autoProviderTier(entry.provider));
+  }
+  if (!Number.isFinite(bestReadyTier)) return true;
+  const higherPriorityLoading = rawEntries.some(
+    (entry) =>
+      typeof entry?.provider === "string" &&
+      entry.enabled !== false &&
+      entry.status === "loading" &&
+      autoProviderTier(entry.provider) < bestReadyTier,
+  );
+  return higherPriorityLoading;
+}
+
+async function fetchSnapshotEntries(
+  paseo: ServerPaseoApi,
+  cwd?: string,
+  selectionTarget?: { providerId: string; hasExplicitModel: boolean },
+): Promise<{ entries: AiProviderEntry[]; configMap: ProviderConfigMap }> {
   const providers = providersOf(paseo);
   if (!providers) return { entries: [], configMap: { verified: false, providerOverrides: {}, providers: {} } };
   const configMap = await readProviderConfigMap(paseo);
   let rawEntries: readonly RawProviderEntry[] = [];
   try {
-    const ready = await providers.waitForReady({ ...(cwd ? { cwd } : {}), timeoutMs: 8_000 });
-    rawEntries = (ready?.entries ?? []) as readonly RawProviderEntry[];
+    const snap = await providers.snapshot(cwd ? { cwd } : undefined);
+    rawEntries = (snap?.entries ?? []) as readonly RawProviderEntry[];
   } catch {
+    rawEntries = [];
+  }
+
+  if (
+    typeof providers.waitForReady === "function" &&
+    shouldWaitForProviderSnapshot(rawEntries, configMap, selectionTarget)
+  ) {
     try {
-      const snap = await providers.snapshot(cwd ? { cwd } : undefined);
-      rawEntries = (snap?.entries ?? []) as readonly RawProviderEntry[];
+      const ready = await providers.waitForReady({ ...(cwd ? { cwd } : {}), timeoutMs: 8_000 });
+      const readyEntries = (ready?.entries ?? []) as readonly RawProviderEntry[];
+      if (readyEntries.length > 0) rawEntries = readyEntries;
     } catch {
-      rawEntries = [];
+      // Keep the snapshot entries already read above when waitForReady times out or fails.
     }
   }
 
@@ -474,10 +530,13 @@ async function resolveModelSelection(
   cwd: string,
   requested: { providerId: string; modelId: string; thinkingOptionId: string },
 ): Promise<ResolvedModel> {
-  const { entries, configMap } = await fetchSnapshotEntries(paseo, cwd);
   const explicitProvider = requested.providerId.trim();
   const explicitModel = requested.modelId.trim();
   const explicitThinking = requested.thinkingOptionId.trim();
+  const { entries, configMap } = await fetchSnapshotEntries(paseo, cwd, {
+    providerId: explicitProvider,
+    hasExplicitModel: explicitModel !== "",
+  });
 
   let providerEntry: AiProviderEntry | undefined;
   let providerId = explicitProvider;
@@ -532,16 +591,9 @@ async function resolveModelSelection(
     }
   } else {
     // Auto-select among enabled eligible providers with deterministic preference (Claude -> Codex -> Antigravity -> others).
-    const autoTier = (id: string): number => {
-      const lower = id.toLowerCase();
-      if (lower === "claude") return 0;
-      if (lower === "codex") return 1;
-      if (lower === "antigravity") return 2;
-      return 3;
-    };
     const verified = entries
       .filter((entry) => entry.enabled && entry.commitEligible)
-      .sort((a, b) => autoTier(a.id) - autoTier(b.id));
+      .sort((a, b) => autoProviderTier(a.id) - autoProviderTier(b.id));
     providerEntry =
       verified.find((entry) => entry.status === "ready" && entry.models.length > 0) ??
       verified.find((entry) => entry.models.length > 0) ??
@@ -1217,7 +1269,7 @@ async function executeGeneration(
         labels: { plugin: "gitflux", task: "commit-message" },
         config: agentConfig,
         prompt: prompt.userPrompt,
-        outputSchema: AI_COMMIT_OUTPUT_SCHEMA,
+        ...(launch.useOutputSchema ? { outputSchema: AI_COMMIT_OUTPUT_SCHEMA } : {}),
       });
 
     const createPromise = createInWorkspace(sandboxWorkspaceId).catch(async (error) => {

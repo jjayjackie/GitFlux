@@ -609,3 +609,61 @@ test("contributions and icon geometry: workspace badge, unified branch codicons,
   await assertGeometry();
   expect(problems).toEqual([]);
 });
+
+test("context menu: right-clicking another commit seamlessly switches menus without opening native browser menu", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-context-menu-switch");
+
+  const rows = page.locator('[data-testid="ag-graph-list"] [role="option"]');
+  await expect(rows.nth(1)).toBeVisible();
+
+  await page.evaluate(() => {
+    const win = window as unknown as { __ctxDefaultPrevented?: boolean[] };
+    win.__ctxDefaultPrevented = [];
+    window.addEventListener(
+      "contextmenu",
+      (event) => {
+        queueMicrotask(() => {
+          win.__ctxDefaultPrevented?.push(event.defaultPrevented);
+        });
+      },
+      true,
+    );
+  });
+
+  const box0 = await rows.nth(0).boundingBox();
+  const box1 = await rows.nth(1).boundingBox();
+  expect(box0).not.toBeNull();
+  expect(box1).not.toBeNull();
+
+  // 1. Right-click first commit -> opens GitFlux context menu.
+  await page.mouse.click(box0!.x + box0!.width * 0.35, box0!.y + box0!.height / 2, { button: "right" });
+  const menu = page.getByTestId("ag-menu");
+  await expect(menu).toBeVisible();
+  const menuBox0 = await menu.boundingBox();
+  expect(menuBox0).not.toBeNull();
+
+  // 2. While the first menu is still open, right-click the second commit (farther right so it sits outside menu 1).
+  await page.mouse.click(box1!.x + box1!.width * 0.85, box1!.y + box1!.height / 2, { button: "right" });
+  await expect(menu).toBeVisible();
+  const menuBox1 = await menu.boundingBox();
+  expect(menuBox1).not.toBeNull();
+  expect(Math.abs(menuBox1!.x - menuBox0!.x) > 10 || Math.abs(menuBox1!.y - menuBox0!.y) > 4).toBe(true);
+
+  // 3. Right-click directly on the open menu itself -> native menu suppressed, GitFlux menu remains open.
+  await page.mouse.click(menuBox1!.x + 20, menuBox1!.y + 20, { button: "right" });
+  await expect(menu).toBeVisible();
+
+  // 4. Right-click toolbar (non-context-menu area) -> native menu suppressed and GitFlux menu closes cleanly.
+  const toolbar = page.getByTestId("ag-toolbar-repository");
+  const toolbarBox = await toolbar.boundingBox();
+  expect(toolbarBox).not.toBeNull();
+  await page.mouse.click(toolbarBox!.x + toolbarBox!.width / 2, toolbarBox!.y + toolbarBox!.height / 2, { button: "right" });
+  await expect(menu).toHaveCount(0);
+
+  // Verify every single contextmenu event had defaultPrevented === true (zero native menus!).
+  const prevented = await page.evaluate(() => (window as unknown as { __ctxDefaultPrevented?: boolean[] }).__ctxDefaultPrevented ?? []);
+  expect(prevented.length).toBeGreaterThanOrEqual(4);
+  expect(prevented.every(Boolean)).toBe(true);
+  expect(problems).toEqual([]);
+});

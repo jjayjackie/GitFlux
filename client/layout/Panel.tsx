@@ -114,14 +114,22 @@ function Repositories({ directory }: { directory: string }) {
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
 
   useCommand(["refresh"], () => {
+    let refreshedDiscovery = false;
+    let nextSelectedRoot = selected?.root ?? null;
     void callDiscover({ cwd: directory, includeParent: true, refresh: true })
       .then((fresh) => {
+        refreshedDiscovery = true;
         queryClient.setQueryData(keys.repositories(host.id, directory, { includeParent: true }), fresh);
+        const freshList = view.includeParent && fresh.parent ? [...fresh.repositories, fresh.parent] : fresh.repositories;
+        nextSelectedRoot = (freshList.find((repository) => repository.root === wanted) ?? freshList[0])?.root ?? null;
       })
       .catch(() => {})
       .finally(() => {
-        if (selected) void invalidateRepo(selected.root);
-        else void discovery.refetch();
+        if (nextSelectedRoot) {
+          void invalidateRepo(nextSelectedRoot, refreshedDiscovery ? { skipDiscoveryDirectory: directory } : undefined);
+        } else if (!refreshedDiscovery) {
+          void discovery.refetch();
+        }
       });
   });
 

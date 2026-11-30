@@ -1012,6 +1012,11 @@ test("ai.generate-commit supports all Paseo providers with per-adapter options, 
         assert.equal(promptText.includes("<system_instructions>"), false, `${tc.providerId} must not duplicate system prompt`);
       }
       assert.deepEqual(cfg.options, tc.expectedOptions, `${tc.providerId} options mismatch`);
+      if (tc.providerId === "codex" || tc.providerId === "codex-limited") {
+        assert.ok(call.options.outputSchema, `${tc.providerId} should pass native outputSchema`);
+      } else {
+        assert.equal(call.options.outputSchema, undefined, `${tc.providerId} must omit outputSchema to avoid tool-call schema shims`);
+      }
     }
 
     const callsAfterMatrix = fake.calls.length;
@@ -3642,5 +3647,94 @@ test("ai Round 18 hardening: escaped JSON quotes, backslash continuations, publi
     }
   } finally {
     plugin.stop();
+  }
+});
+
+test("ai lightweight review fixes: shadowed plugin extends, snapshot-first fast path avoiding waitForReady stalls, and AWS_SECRET_ACCESS_KEY redaction", async (t) => {
+  const repo = repository(t);
+  repo.write("deploy.yml", "env:\n  AWS_REGION: us-east-1\n");
+  repo.commit("init");
+  repo.write(
+    "deploy.yml",
+    'env:\n  AWS_REGION: us-west-2\n  AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"\n',
+  );
+
+  // 1. Plugin provider `muse` shadowed by `extends: "codex"` runs with Codex options, toolPolicy, and outputSchema.
+  const fakeShadowed = createFakePaseo({
+    providerOverrides: {
+      muse: { extends: "codex" },
+    },
+  });
+  const pShadowed = startPlugin({ paseo: fakeShadowed.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = pShadowed.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-shadowed-muse",
+      scope: "all",
+      amend: false,
+      providerId: "muse",
+      modelId: "gpt-5-mini",
+    });
+    await sub.done;
+    assert.equal(sub.events.find((e) => e.type === "result")?.type, "result");
+    const call = fakeShadowed.calls[0]!;
+    const cfg = call.options.config as { toolPolicy?: unknown; options?: Record<string, unknown> };
+    assert.deepEqual(cfg.toolPolicy, { preapproved: [] });
+    assert.deepEqual(cfg.options, {
+      plan_mode: true,
+      approval_policy: "never",
+      sandbox_mode: "read-only",
+      web_search: "disabled",
+      features: { multi_agent_v2: false },
+    });
+    assert.ok(call.options.outputSchema, "shadowed muse extending codex should use Codex outputSchema");
+    const prompt = String(call.options.prompt ?? "");
+    assert.equal(prompt.includes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), false, "AWS_SECRET_ACCESS_KEY must be redacted");
+    assert.ok(prompt.includes("us-west-2"));
+  } finally {
+    pShadowed.stop();
+  }
+
+  // 2. Unrelated provider still "loading" must NOT block explicit ready provider or ready Auto provider on waitForReady.
+  const baseFake = createFakePaseo();
+  let waitForReadyCalls = 0;
+  const origSnap = baseFake.paseo.providers.snapshot.bind(baseFake.paseo.providers);
+  baseFake.paseo.providers.snapshot = async () => {
+    const snap = await origSnap();
+    return {
+      entries: snap.entries.map((entry) =>
+        entry.provider === "copilot" ? { ...entry, status: "loading", models: [] } : entry,
+      ),
+    };
+  };
+  baseFake.paseo.providers.waitForReady = async () => {
+    waitForReadyCalls += 1;
+    throw new Error("waitForReady must not be called when target provider is already ready in snapshot");
+  };
+
+  const pFast = startPlugin({ paseo: baseFake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const subExplicit = pFast.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-fast-codex",
+      scope: "all",
+      amend: false,
+      providerId: "codex",
+      modelId: "gpt-5-mini",
+    });
+    await subExplicit.done;
+    assert.equal(subExplicit.events.find((e) => e.type === "result")?.type, "result");
+
+    const subAuto = pFast.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-fast-auto",
+      scope: "all",
+      amend: false,
+    });
+    await subAuto.done;
+    assert.equal(subAuto.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(waitForReadyCalls, 0, "snapshot-first fast path must not stall on unrelated loading provider");
+  } finally {
+    pFast.stop();
   }
 });

@@ -89,6 +89,18 @@ test("invalidateRepo reads the repository and the host's discoveries again, noth
   assert.ok(!byPredicate.predicate!({ queryKey: keys.status("a", "/work/other") }));
 });
 
+test("invalidateRepo skips the freshly populated discovery query when skipDiscoveryDirectory is set", async () => {
+  const client = recorder();
+  await invalidateRepo(client, "a", CWD, { skipDiscoveryDirectory: CWD });
+  assert.equal(client.calls.length, 1);
+  const predicate = client.calls[0].predicate!;
+  assert.ok(!predicate({ queryKey: keys.repositories("a", CWD, { includeParent: true }) }), "must skip freshly cached discovery for CWD");
+  assert.ok(predicate({ queryKey: keys.status("a", CWD) }), "must still invalidate status for CWD");
+  assert.ok(predicate({ queryKey: keys.log("a", CWD, { limit: 200 }) }), "must still invalidate log for CWD");
+  assert.ok(predicate({ queryKey: keys.repositories("a", "/work/other", { includeParent: true }) }), "must still invalidate other discovery dirs");
+  assert.ok(!predicate({ queryKey: keys.status("b", CWD) }), "must never touch another host");
+});
+
 test("invalidateHost reads one host again, except its background fetches", async () => {
   const client = recorder();
   await invalidateHost(client, "a");

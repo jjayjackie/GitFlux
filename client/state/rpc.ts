@@ -92,10 +92,13 @@ export function useGitQuery<I extends ZodType, O extends ZodType, Data = ZodOutp
 }
 
 /** Reads a repository again (every query under it, and the repository lists). */
-export function useInvalidateRepo(): (cwd: string) => Promise<void> {
+export function useInvalidateRepo(): (cwd: string, options?: { skipDiscoveryDirectory?: string }) => Promise<void> {
   const { id } = useHost();
   const queryClient = useQueryClient();
-  return useCallback((cwd: string) => invalidateRepo(queryClient, id, cwd), [queryClient, id]);
+  return useCallback(
+    (cwd: string, options?: { skipDiscoveryDirectory?: string }) => invalidateRepo(queryClient, id, cwd, options),
+    [queryClient, id],
+  );
 }
 
 // --- mutations --------------------------------------------------------------------------------------------------------

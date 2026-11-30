@@ -51,10 +51,12 @@ export function useContextMenu(items: MenuItems, options: { disabled?: boolean }
   const ref = useRef<View>(null);
   const latest = useRef({ items, disabled: options.disabled });
   latest.current = { items, disabled: options.disabled };
-  const openAt = (anchor: Anchor | null) => {
-    if (latest.current.disabled || !anchor) return;
+  const openAt = (anchor: Anchor | null): boolean => {
+    if (latest.current.disabled || !anchor) return false;
     const built = build(latest.current.items);
-    if (built.length > 0) floating.menu(anchor, built);
+    if (built.length === 0) return false;
+    floating.menu(anchor, built);
+    return true;
   };
   // Right-click, on the web: React Native has no onContextMenu, so web.ts listens on the element itself.
   useEffect(() => bindContextMenu(ref.current, (point) => openAt(point)), []);

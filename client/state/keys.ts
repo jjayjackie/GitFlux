@@ -167,9 +167,26 @@ export function invalidateMutation(queryClient: Invalidator, hostId: string, cwd
 
 /**
  * Reads one repository again: every query under it, and the host's repository discoveries (they show its branch and
- * ahead/behind). Call after a manual refresh or an operation whose outcome is unknown.
+ * ahead/behind). Call after a manual refresh or an operation whose outcome is unknown. Pass `skipDiscoveryDirectory`
+ * when a forced discovery for that workspace directory was just written into the cache to avoid running it twice.
  */
-export function invalidateRepo(queryClient: Invalidator, hostId: string, cwd: string): Promise<void> {
+export function invalidateRepo(
+  queryClient: Invalidator,
+  hostId: string,
+  cwd: string,
+  options?: { skipDiscoveryDirectory?: string },
+): Promise<void> {
+  const skipDir = options?.skipDiscoveryDirectory;
+  if (skipDir !== undefined) {
+    return queryClient.invalidateQueries({
+      predicate: (query) => {
+        const key = query.queryKey;
+        if (!isHostKey(key, hostId)) return false;
+        if (isDiscoveryKey(key)) return key[3] !== skipDir;
+        return key[2] === "repo" && key[3] === cwd;
+      },
+    });
+  }
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: keys.repo(hostId, cwd) }),
     queryClient.invalidateQueries({ predicate: (query) => isHostKey(query.queryKey, hostId) && isDiscoveryKey(query.queryKey) }),

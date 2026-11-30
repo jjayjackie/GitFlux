@@ -42,6 +42,12 @@ export interface ProviderCommitLaunch {
    * `config.systemPrompt`, so GitFlux embeds `<system_instructions>` directly at the top of the user prompt once.
    */
   inlineSystemPrompt: boolean;
+  /**
+   * True only for adapters that enforce `outputSchema` natively without requiring a tool call (`claude`, `codex`).
+   * OpenCode v2 converts `outputSchema` into a required `paseo_structured_output` tool call, which conflicts with
+   * `permission: "deny"` and tool-free raw JSON synthesis; all other providers rely on `parseAiCommitOutput`.
+   */
+  useOutputSchema: boolean;
 }
 
 export type CodexCommitProviderOptions = {
@@ -84,7 +90,8 @@ export type MuseCommitProviderOptions = {
   trustWorkspace: false;
 };
 
-const KNOWN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
+/** Built-in Paseo adapters that cannot be shadowed by `extends` in `provider-registry.js`. */
+const BUILTIN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
   claude: "claude",
   codex: "codex",
   opencode: "opencode",
@@ -96,6 +103,10 @@ const KNOWN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
   traecli: "acp",
   omp: "omp",
   pi: "pi",
+};
+
+/** Plugin-registered Paseo adapters that CAN be shadowed by a configured provider with `extends`. */
+const PLUGIN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
   muse: "muse",
   antigravity: "plugin-acp",
   fx: "plugin-acp",
@@ -119,19 +130,29 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Resolves the underlying Paseo adapter family for built-in, plugin, and derived custom (`extends`) providers. */
+/**
+ * Resolves the underlying Paseo adapter family for built-in, plugin, and derived custom (`extends`) providers.
+ * Mirrors Paseo's `ProviderRegistry`: built-in IDs take precedence over `extends`, whereas shadowable plugin IDs
+ * (such as `muse` or `antigravity`) honor a configured `extends` first before falling back to the plugin adapter.
+ */
 export function resolveAdapterFamily(providerId: string, configMap?: ProviderConfigMapLike): AiAdapterFamily {
   const visited = new Set<string>();
   let current = providerId.trim();
   for (let depth = 0; depth <= 5 && current; depth++) {
-    const known = KNOWN_ADAPTER_BY_ID[current.toLowerCase()];
-    if (known) return known;
+    const lower = current.toLowerCase();
+    const builtin = BUILTIN_ADAPTER_BY_ID[lower];
+    if (builtin) return builtin;
     if (visited.has(current)) break;
     visited.add(current);
     const rawSpec: unknown = configMap?.providerOverrides[current] ?? configMap?.providers[current];
     const extended = isPlainRecord(rawSpec) ? rawSpec.extends : undefined;
-    if (typeof extended !== "string" || extended.trim() === "") break;
-    current = extended.trim();
+    if (typeof extended === "string" && extended.trim() !== "") {
+      current = extended.trim();
+      continue;
+    }
+    const plugin = PLUGIN_ADAPTER_BY_ID[lower];
+    if (plugin) return plugin;
+    break;
   }
   const lower = current.toLowerCase();
   if (lower.startsWith("antigravity")) return "plugin-acp";
@@ -238,6 +259,7 @@ export function buildProviderCommitLaunch(input: {
         toolPolicy: { preapproved: [] },
         options: buildClaudeCommitProviderOptions(modelId),
         inlineSystemPrompt: false,
+        useOutputSchema: true,
       };
     case "codex":
       return {
@@ -245,6 +267,7 @@ export function buildProviderCommitLaunch(input: {
         toolPolicy: { preapproved: [] },
         options: buildCodexCommitProviderOptions(),
         inlineSystemPrompt: false,
+        useOutputSchema: true,
       };
     case "opencode":
       return {
@@ -252,44 +275,52 @@ export function buildProviderCommitLaunch(input: {
         toolPolicy: { preapproved: [] },
         options: buildOpenCodeCommitProviderOptions(),
         inlineSystemPrompt: false,
+        useOutputSchema: false,
       };
     case "copilot":
       return {
         modeId: findPlanOrSafeModeId(modes, [COPILOT_PLAN_MODE, COPILOT_AGENT_MODE]),
         options: buildAcpCommitProviderOptions(),
         inlineSystemPrompt: true,
+        useOutputSchema: false,
       };
     case "acp":
       return {
         modeId: findPlanOrSafeModeId(modes, ["plan", "default", "agent"]),
         options: buildAcpCommitProviderOptions(),
         inlineSystemPrompt: true,
+        useOutputSchema: false,
       };
     case "omp":
       return {
         modeId: findModeId(modes, ["ask", "write"]),
         options: buildOmpCommitProviderOptions(modelId),
         inlineSystemPrompt: false,
+        useOutputSchema: false,
       };
     case "pi":
       return {
         inlineSystemPrompt: false,
+        useOutputSchema: false,
       };
     case "muse":
       return {
         modeId: findModeId(modes, ["denyUnmatched", "onRequest", "promptUnmatched"]),
         options: buildMuseCommitProviderOptions(),
         inlineSystemPrompt: false,
+        useOutputSchema: false,
       };
     case "plugin-acp":
       return {
         modeId: findPlanOrSafeModeId(modes, ["plan", "default"]),
         inlineSystemPrompt: true,
+        useOutputSchema: false,
       };
     case "generic":
       return {
         modeId: findPlanOrSafeModeId(modes, ["plan", "denyUnmatched", "ask", "default", "onRequest"]),
         inlineSystemPrompt: true,
+        useOutputSchema: false,
       };
   }
 }

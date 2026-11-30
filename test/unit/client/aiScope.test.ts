@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { resolveFieldDraftState, updateFieldDraft } from "../../../client/settings/draftState.ts";
 import { resolveUiScope, scopeFileCount, shortModelLabel, statusChangeSignature } from "../../../client/views/changes/aiScope.ts";
 
 const file = (path: string, status = "M") => ({ path, status });
@@ -31,4 +32,17 @@ test("shortModelLabel formats provider and slash-separated custom model IDs comp
   assert.equal(shortModelLabel("codex", ""), "codex");
   assert.equal(shortModelLabel("codex", "gpt-5-mini"), "codex/gpt-5-mini");
   assert.equal(shortModelLabel("openrouter", "anthropic/claude-3.5-haiku"), "openrouter/claude-3.5-haiku");
+});
+
+test("settings field draft rebases when unrelated settings change and flags conflict only when the same field changed", () => {
+  const started = updateFieldDraft(null, "Refs: PROJ-1", "", "rev-1");
+  assert.deepEqual(started, { text: "Refs: PROJ-1", baseValue: "", baseRevision: "rev-1" });
+
+  // Unrelated setting (e.g. language) advances revision to rev-2 while customPrompt is still "".
+  assert.deepEqual(resolveFieldDraftState(started, "", "rev-2"), { conflict: false, effectiveRevision: "rev-2" });
+  const continued = updateFieldDraft(started, "Refs: PROJ-12", "", "rev-2");
+  assert.deepEqual(continued, { text: "Refs: PROJ-12", baseValue: "", baseRevision: "rev-2" });
+
+  // Another client concurrently changes customPrompt itself to "Other" at rev-3 -> conflict!
+  assert.deepEqual(resolveFieldDraftState(continued, "Other", "rev-3"), { conflict: true, effectiveRevision: "rev-2" });
 });
