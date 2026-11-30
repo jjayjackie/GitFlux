@@ -2776,3 +2776,83 @@ test("ai Round 12 hardening: commented-out multiline YAML credentials, touching 
     plugin.stop();
   }
 });
+
+test("ai Round 13 hardening: blank-separated commented YAML scalars, credentials inside collection keys, and multiline TS template closing-line comments in outbound prompts", async (t) => {
+  const repo = repository(t);
+  repo.write("config/r13.yaml", "app:\n  name: demo\n");
+  repo.write("src/r13.ts", "export const greeting = `hi`;\n");
+  repo.commit("seed");
+
+  repo.write(
+    "config/r13.yaml",
+    [
+      "app:",
+      "  name: demo",
+      "# password: |-",
+      "#   TRACKED_R13_COMMENT_PARA_1",
+      "",
+      "#   TRACKED_R13_COMMENT_PARA_2",
+      "# harmless tracked r13 comment",
+      "{api_key: TRACKED_R13_KEY_CRED_SECRET}: |",
+      "  KEEP_R13_TRACKED_BLOCK_BODY",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/untracked-r13.yaml",
+    [
+      "# password: |-",
+      "#   UNTRACKED_R13_COMMENT_PARA_1",
+      "",
+      "#   UNTRACKED_R13_COMMENT_PARA_2",
+      "# harmless untracked r13 comment",
+      "{api_key: UNTRACKED_R13_KEY_CRED_SECRET}: |",
+      "  KEEP_R13_UNTRACKED_BLOCK_BODY",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "src/r13.ts",
+    [
+      "export const greeting = `hello",
+      "world`; // password: TRACKED_R13_AFTER_TEMPLATE_SECRET",
+      "export const done = true; // harmless r13 ts note",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r13-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "TRACKED_R13_COMMENT_PARA_1",
+      "TRACKED_R13_COMMENT_PARA_2",
+      "TRACKED_R13_KEY_CRED_SECRET",
+      "UNTRACKED_R13_COMMENT_PARA_1",
+      "UNTRACKED_R13_COMMENT_PARA_2",
+      "UNTRACKED_R13_KEY_CRED_SECRET",
+      "TRACKED_R13_AFTER_TEMPLATE_SECRET",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of [
+      "# harmless tracked r13 comment",
+      "KEEP_R13_TRACKED_BLOCK_BODY",
+      "# harmless untracked r13 comment",
+      "KEEP_R13_UNTRACKED_BLOCK_BODY",
+      "// harmless r13 ts note",
+    ]) {
+      assert.ok(prompt.includes(kept), `expected harmless comment or public block body ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+});

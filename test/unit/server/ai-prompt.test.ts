@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -673,6 +673,62 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(Date.now() - tWide < 1_000, "lookahead across B skipped lines before W spaces must stay O(B + W)");
   assert.equal(wideOut.includes("WIDE_INDENT_SECRET"), false);
   assert.ok(wideOut.includes("public_wide: KEEP_WIDE_INDENT"));
+
+  // Round 13 P0 #1: Blank line (without `#`) inside a commented-out YAML block scalar still carries scalar state
+  // across paragraphs while preserving a subsequent harmless comment.
+  const commentedWithBlankLine = [
+    "# password: |-",
+    "#   COMMENTED_PARA_1_SECRET",
+    "",
+    "#   COMMENTED_PARA_2_SECRET",
+    "# harmless comment after blank paragraph",
+  ].join("\n");
+  const blankCommentOut = redactContent(commentedWithBlankLine, { mode: "config" });
+  assert.equal(blankCommentOut.includes("COMMENTED_PARA_1_SECRET"), false);
+  assert.equal(blankCommentOut.includes("COMMENTED_PARA_2_SECRET"), false);
+  assert.ok(blankCommentOut.includes("# harmless comment after blank paragraph"));
+  assert.equal(redactContent(blankCommentOut, { mode: "config" }), blankCommentOut, "blank-separated commented YAML redaction must be idempotent");
+
+  // Round 13 P0 #2: Credentials embedded inside a YAML collection key starting a public block scalar are redacted
+  // while the public block body survives intact.
+  const credInCollectionKey = [
+    "{api_key: KEY_UNQUOTED_SECRET_123}: |",
+    "  PUBLIC_BLOCK_VALUE_LINE_1",
+    "[region, {password: KEY_NESTED_SECRET_456}]: |-",
+    "  PUBLIC_BLOCK_VALUE_LINE_2",
+  ].join("\n");
+  const collKeyCredOut = redactContent(credInCollectionKey, { mode: "config" });
+  assert.equal(collKeyCredOut.includes("KEY_UNQUOTED_SECRET_123"), false);
+  assert.equal(collKeyCredOut.includes("KEY_NESTED_SECRET_456"), false);
+  assert.ok(collKeyCredOut.includes("PUBLIC_BLOCK_VALUE_LINE_1"));
+  assert.ok(collKeyCredOut.includes("PUBLIC_BLOCK_VALUE_LINE_2"));
+  assert.equal(redactContent(collKeyCredOut, { mode: "config" }), collKeyCredOut, "collection-key credential redaction must be idempotent");
+
+  // Round 13 P0 #3: Multiline JS/TS template literal closing line followed by `// password: ...` and multiline
+  // `/* ... */` block comments (including an odd backtick inside JSDoc) carry lexical state across lines.
+  const tsMultilineTemplateAndBlockComment = [
+    "const msg = `hello",
+    "world`; // password: TEMPLATE_CLOSE_SECRET_111",
+    "const msg2 = `a ${item.name}",
+    "b`;//password: TEMPLATE_TOUCH_SECRET_222",
+    "/* JSDoc with odd ` backtick",
+    " * password: BLOCK_COMMENT_SECRET_333",
+    " */",
+    "const z = 1; // password: AFTER_BLOCK_COMMENT_SECRET_444",
+    '/* password: INLINE_BC_SECRET_555 */ const keep = "KEEP_AFTER_INLINE_BC"; // harmless ts note',
+  ].join("\n");
+  const tsLexOut = redactContent(tsMultilineTemplateAndBlockComment, { mode: "code" });
+  for (const leaked of [
+    "TEMPLATE_CLOSE_SECRET_111",
+    "TEMPLATE_TOUCH_SECRET_222",
+    "BLOCK_COMMENT_SECRET_333",
+    "AFTER_BLOCK_COMMENT_SECRET_444",
+    "INLINE_BC_SECRET_555",
+  ]) {
+    assert.equal(tsLexOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${tsLexOut}`);
+  }
+  assert.ok(tsLexOut.includes('const keep = "KEEP_AFTER_INLINE_BC"; // harmless ts note'));
+  assert.equal(redactContent(tsLexOut, { mode: "code" }), tsLexOut, "multiline template & block comment redaction must be idempotent");
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
@@ -815,6 +871,46 @@ test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap
     },
   });
   assert.equal(postSwapRes.ok, false, "directory replaced after git -C must fail closed via identity check");
+
+  // 5. Round 13 P1 #1: Replacing `.git` inside the verified directory (leaving the parent directory inode
+  //    unchanged!) during `beforeGitRead` or `afterGitRead` must fail closed via pinned `.git` marker identity.
+  const gitSwapDir = join(root, "git-marker-swap");
+  makeRepo(gitSwapDir, "orig-git");
+  const donorDir = join(root, "git-marker-donor");
+  makeRepo(donorDir, "donor-git");
+  const gitSwapRes = await fingerprintNestedDirectory(root, "git-marker-swap/", gitRun, undefined, {
+    beforeGitRead: async () => {
+      rmSync(join(gitSwapDir, ".git"), { recursive: true, force: true });
+      renameSync(join(donorDir, ".git"), join(gitSwapDir, ".git"));
+    },
+  });
+  assert.equal(gitSwapRes.ok, false, "replacing .git inside unchanged parent dir must fail closed");
+
+  // 6. Round 13 P1 #2: Valid POSIX pathname containing both an embedded newline and a trailing space tracks HEAD
+  //    accurately instead of splitting `--show-toplevel` into a false nonempty prefix (`D:plain`).
+  if (process.platform !== "win32") {
+    const nlName = "nested\nline ";
+    const nlDir = join(root, nlName);
+    makeRepo(nlDir, "nl-v1");
+    const nlRes1 = await fingerprintNestedDirectory(root, `${nlName}/`, gitRun);
+    assert.equal(nlRes1.ok, true, "nested repo with newline & trailing space in path must fingerprint cleanly");
+    assert.ok(nlRes1.token.startsWith("D:") && nlRes1.token !== "D:plain", `expected HEAD OID token, got ${nlRes1.token}`);
+
+    writeFileSync(join(nlDir, "file.txt"), "nl-v2\n", "utf8");
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    execFileSync("git", ["add", "--all"], { cwd: nlDir, stdio: "ignore", env });
+    execFileSync("git", ["commit", "--quiet", "-m", "nl-v2"], { cwd: nlDir, stdio: "ignore", env });
+
+    const nlRes2 = await fingerprintNestedDirectory(root, `${nlName}/`, gitRun);
+    assert.equal(nlRes2.ok, true);
+    assert.notEqual(nlRes2.token, nlRes1.token, "advancing HEAD inside newline-named nested repo must change fingerprint");
+  }
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

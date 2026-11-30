@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -605,11 +605,12 @@ export async function inspectDirectoryOnly(
 }
 
 /**
- * Pins a directory inside `cwd` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on POSIX, `lstat` on Windows) so regular
- * files and symlinks can never be opened, then checks `.git` and reads nested `HEAD` OID while re-verifying
- * directory identity (`dev`/`ino`, live `nlink > 0`, canonical `show-toplevel`) across every phase — including
- * before accepting `D:plain` after `ENOENT`. Any disappearance, symlink swap, or directory replacement returns
- * `{ ok: false }` fail-closed so Apply prompts for explicit confirmation.
+ * Pins BOTH the directory inside `cwd` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on POSIX, `lstat` on Windows)
+ * AND its `.git` marker (`O_RDONLY | O_NOFOLLOW` on POSIX, `lstat` on Windows) so regular files and symlinks can
+ * never be opened/followed, then reads `--show-prefix`, `--show-toplevel`, `--absolute-git-dir`, and `HEAD`
+ * independently (preserving embedded newlines and trailing spaces in valid POSIX paths) while verifying nanosecond
+ * `dev`/`ino`/`ctimeNs`/`mtimeNs` + live `nlink > 0n` on BOTH the directory AND `.git` across every phase.
+ * Any disappearance, symlink swap, directory replacement, or `.git` replacement returns `{ ok: false }` fail-closed.
  */
 export async function fingerprintNestedDirectory(
   cwd: string,
@@ -625,18 +626,26 @@ export async function fingerprintNestedDirectory(
     return { ok: false, token: "outside" };
   }
 
+  const stripTrailingLineEnd = (s: string): string =>
+    s.endsWith("\r\n") ? s.slice(0, -2) : s.endsWith("\n") ? s.slice(0, -1) : s;
+
   let dirFd: FileHandle | undefined;
-  let pinnedStat: Stats;
+  let gitMarkerFd: FileHandle | undefined;
+  let pinnedDirStat: BigIntStats;
+  let pinnedGitStat: BigIntStats | null = null;
+  let expectedRealGitDir: string | null = null;
+  const gitMarkerPath = join(abs, ".git");
+
   try {
     if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
       dirFd = await open(abs, OPEN_DIR_NOFOLLOW_FLAGS);
-      pinnedStat = await dirFd.stat();
-      if (!pinnedStat.isDirectory() || pinnedStat.isSymbolicLink()) {
+      pinnedDirStat = await dirFd.stat({ bigint: true });
+      if (!pinnedDirStat.isDirectory() || pinnedDirStat.isSymbolicLink()) {
         return { ok: false, token: "type-changed" };
       }
     } else {
-      pinnedStat = await lstat(abs);
-      if (!pinnedStat.isDirectory() || pinnedStat.isSymbolicLink()) {
+      pinnedDirStat = await lstat(abs, { bigint: true });
+      if (!pinnedDirStat.isDirectory() || pinnedDirStat.isSymbolicLink()) {
         return { ok: false, token: "type-changed" };
       }
     }
@@ -644,24 +653,34 @@ export async function fingerprintNestedDirectory(
     const expectedRealAbs = await realpath(abs);
     const verifyIdentity = async (): Promise<boolean> => {
       let postAbs: string;
-      let postSt: Stats;
+      let postSt: BigIntStats;
       try {
         postAbs = await resolveInside(cwd, repoPath, { real: true, followLast: false });
-        postSt = await lstat(postAbs);
+        postSt = await lstat(postAbs, { bigint: true });
       } catch {
         return false;
       }
       if (postAbs !== abs || !postSt.isDirectory() || postSt.isSymbolicLink()) return false;
-      if ((pinnedStat.ino !== 0 || postSt.ino !== 0) && (pinnedStat.dev !== postSt.dev || pinnedStat.ino !== postSt.ino)) {
+      if ((pinnedDirStat.ino !== 0n || postSt.ino !== 0n) && (pinnedDirStat.dev !== postSt.dev || pinnedDirStat.ino !== postSt.ino)) {
         return false;
       }
-      if (dirFd === undefined && pinnedStat.birthtimeMs !== postSt.birthtimeMs) {
+      if (pinnedDirStat.ctimeNs !== postSt.ctimeNs || pinnedDirStat.mtimeNs !== postSt.mtimeNs) {
+        return false;
+      }
+      if (dirFd === undefined && pinnedDirStat.birthtimeNs !== postSt.birthtimeNs) {
         return false;
       }
       if (dirFd !== undefined) {
         try {
-          const live = await dirFd.stat();
-          if (!live.isDirectory() || live.nlink === 0 || live.dev !== postSt.dev || live.ino !== postSt.ino) {
+          const live = await dirFd.stat({ bigint: true });
+          if (
+            !live.isDirectory() ||
+            live.nlink === 0n ||
+            live.dev !== postSt.dev ||
+            live.ino !== postSt.ino ||
+            live.ctimeNs !== pinnedDirStat.ctimeNs ||
+            live.mtimeNs !== pinnedDirStat.mtimeNs
+          ) {
             return false;
           }
         } catch {
@@ -674,6 +693,46 @@ export async function fingerprintNestedDirectory(
       } catch {
         return false;
       }
+
+      if (pinnedGitStat !== null) {
+        let postGitSt: BigIntStats;
+        try {
+          postGitSt = await lstat(gitMarkerPath, { bigint: true });
+        } catch {
+          return false;
+        }
+        if (
+          postGitSt.isSymbolicLink() ||
+          postGitSt.isDirectory() !== pinnedGitStat.isDirectory() ||
+          postGitSt.isFile() !== pinnedGitStat.isFile() ||
+          ((pinnedGitStat.ino !== 0n || postGitSt.ino !== 0n) &&
+            (pinnedGitStat.dev !== postGitSt.dev || pinnedGitStat.ino !== postGitSt.ino)) ||
+          postGitSt.size !== pinnedGitStat.size ||
+          postGitSt.ctimeNs !== pinnedGitStat.ctimeNs ||
+          postGitSt.mtimeNs !== pinnedGitStat.mtimeNs
+        ) {
+          return false;
+        }
+        if (gitMarkerFd === undefined && pinnedGitStat.birthtimeNs !== postGitSt.birthtimeNs) {
+          return false;
+        }
+        if (gitMarkerFd !== undefined) {
+          try {
+            const liveGit = await gitMarkerFd.stat({ bigint: true });
+            if (
+              liveGit.nlink === 0n ||
+              liveGit.dev !== postGitSt.dev ||
+              liveGit.ino !== postGitSt.ino ||
+              liveGit.ctimeNs !== pinnedGitStat.ctimeNs ||
+              liveGit.mtimeNs !== pinnedGitStat.mtimeNs
+            ) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+      }
       return true;
     };
 
@@ -683,16 +742,24 @@ export async function fingerprintNestedDirectory(
 
     if (hooks?.afterPin) await hooks.afterPin();
 
-    let hasGitMarker = false;
+    // Pin the `.git` marker itself (directory OR regular gitfile) with `O_NOFOLLOW` on POSIX (`lstat` on Windows)
+    // so replacing `.git` while keeping `abs`'s inode unchanged is detected immediately.
     try {
-      const gitSt = await lstat(join(abs, ".git"));
-      if (gitSt.isSymbolicLink()) {
+      if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
+        gitMarkerFd = await open(gitMarkerPath, OPEN_NOFOLLOW_FLAGS);
+        pinnedGitStat = await gitMarkerFd.stat({ bigint: true });
+      } else {
+        pinnedGitStat = await lstat(gitMarkerPath, { bigint: true });
+      }
+      if (pinnedGitStat.isSymbolicLink() || (!pinnedGitStat.isDirectory() && !pinnedGitStat.isFile())) {
         return { ok: false, token: "type-changed" };
       }
-      hasGitMarker = true;
+      if (pinnedGitStat.isDirectory()) {
+        expectedRealGitDir = await realpath(gitMarkerPath);
+      }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOTDIR") {
+      if (code === "ENOTDIR" || code === "ELOOP") {
         return { ok: false, token: "type-changed" };
       }
       if (code !== "ENOENT") {
@@ -700,9 +767,9 @@ export async function fingerprintNestedDirectory(
       }
     }
 
-    if (!hasGitMarker) {
+    if (pinnedGitStat === null) {
       // Re-verify pinned directory identity before accepting `D:plain`: if the directory disappeared or was
-      // swapped during `lstat(.git)`, `ENOENT` must fail closed instead of returning a complete fingerprint.
+      // swapped during `.git` lookup, `ENOENT` must fail closed instead of returning a complete fingerprint.
       if (!(await verifyIdentity())) {
         return { ok: false, token: "type-changed" };
       }
@@ -715,23 +782,35 @@ export async function fingerprintNestedDirectory(
     }
 
     try {
-      const topAndPrefix = (await runRead(["-C", abs, "rev-parse", "--show-toplevel", "--show-prefix"])).stdout;
-      const [rawTop = "", rawPrefix = ""] = topAndPrefix.split(/\r?\n/);
-      const trimmedTop = rawTop.trim();
-      const trimmedPrefix = rawPrefix.trim();
-      if (!trimmedTop) return { ok: false, token: "dir-unreadable" };
-      if (trimmedPrefix !== "") {
+      // Query `--show-prefix`, `--show-toplevel`, and `--absolute-git-dir` independently and strip ONLY Git's single
+      // terminating line break so valid POSIX pathnames containing newlines or trailing spaces are preserved verbatim.
+      const [prefixOut, topOut, gitDirOut] = await Promise.all([
+        runRead(["-C", abs, "rev-parse", "--show-prefix"]),
+        runRead(["-C", abs, "rev-parse", "--show-toplevel"]),
+        runRead(["-C", abs, "rev-parse", "--absolute-git-dir"]),
+      ]);
+      const rawPrefix = stripTrailingLineEnd(prefixOut.stdout);
+      const rawTop = stripTrailingLineEnd(topOut.stdout);
+      const rawGitDir = stripTrailingLineEnd(gitDirOut.stdout);
+      if (!rawTop || !rawGitDir) return { ok: false, token: "dir-unreadable" };
+      if (rawPrefix !== "") {
         if (!(await verifyIdentity())) return { ok: false, token: "type-changed" };
         return { ok: true, token: "D:plain" };
       }
-      const gitRealTop = await realOrSelf(trimmedTop);
+      const gitRealTop = await realOrSelf(rawTop);
       if (!samePathText(gitRealTop, expectedRealAbs)) {
         return { ok: false, token: "type-changed" };
+      }
+      if (expectedRealGitDir !== null) {
+        const gitRealDir = await realOrSelf(rawGitDir);
+        if (!samePathText(gitRealDir, expectedRealGitDir)) {
+          return { ok: false, token: "type-changed" };
+        }
       }
 
       // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
       // or safe.directory refusal) throws and marks the fingerprint incomplete fail-closed.
-      const nestedHead = (await runRead(["-C", abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout.trim();
+      const nestedHead = stripTrailingLineEnd((await runRead(["-C", abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout);
       if (hooks?.afterGitRead) await hooks.afterGitRead();
       if (!(await verifyIdentity())) {
         return { ok: false, token: "type-changed" };
@@ -748,6 +827,7 @@ export async function fingerprintNestedDirectory(
     if (code === "ENOENT") return { ok: false, token: "missing" };
     return { ok: false, token: "dir-unreadable" };
   } finally {
+    await gitMarkerFd?.close().catch(() => {});
     await dirFd?.close().catch(() => {});
   }
 }

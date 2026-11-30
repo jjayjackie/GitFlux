@@ -362,14 +362,102 @@ function detectPublicYamlBlockIndent(body: string, initialFlowDepth: number): nu
   return YAML_BLOCK_HEADER_RE.test(body.slice(valStart)) ? keyIndent : null;
 }
 
+interface CodeLexState {
+  inBlockComment: boolean;
+  templateBraceDepths: number[];
+}
+
+function emptyCodeLexState(): CodeLexState {
+  return { inBlockComment: false, templateBraceDepths: [] };
+}
+
 interface FlowScanState {
   depth: number;
   quote: '"' | "'" | "`" | null;
   inComment: boolean;
+  inBlockComment: boolean;
+  templateBraceDepths: number[];
 }
 
 function advanceFlowState(state: FlowScanState, text: string, from: number, to: number, mode: RedactMode): void {
   if (state.inComment) return;
+  if (mode === "code") {
+    for (let i = from; i < to; i++) {
+      const ch = text[i]!;
+      if (state.inBlockComment) {
+        if (ch === "*" && i + 1 < to && text[i + 1] === "/") {
+          state.inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (state.quote !== null) {
+        if (ch === "\\") {
+          if (i + 1 < to) i += 1;
+          continue;
+        }
+        if (ch === state.quote) {
+          state.quote = null;
+        }
+        continue;
+      }
+      const tmplDepths = state.templateBraceDepths;
+      if (tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1] === 0) {
+        if (ch === "\\") {
+          if (i + 1 < to) i += 1;
+          continue;
+        }
+        if (ch === "$" && i + 1 < to && text[i + 1] === "{") {
+          tmplDepths[tmplDepths.length - 1] = 1;
+          i += 1;
+          continue;
+        }
+        if (ch === "`") {
+          tmplDepths.pop();
+        }
+        continue;
+      }
+      // Outside quotes, block comments, and template text: `//` starts a line comment anywhere even when touching
+      // the preceding token (`foo();// password: ...`); `/*` starts a block comment; `# ` starts a shell/Ruby comment.
+      if (ch === "/" && i + 1 < to && text[i + 1] === "/") {
+        state.inComment = true;
+        return;
+      }
+      if (ch === "/" && i + 1 < to && text[i + 1] === "*") {
+        state.inBlockComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "#" && i + 1 < to && (text[i + 1] === " " || text[i + 1] === "\t")) {
+        state.inComment = true;
+        return;
+      }
+      if (ch === '"' || ch === "'") {
+        state.quote = ch;
+        continue;
+      }
+      if (ch === "`") {
+        tmplDepths.push(0);
+        continue;
+      }
+      if (ch === "{") {
+        if (tmplDepths.length > 0) tmplDepths[tmplDepths.length - 1]! += 1;
+        state.depth += 1;
+        continue;
+      }
+      if (ch === "}") {
+        if (tmplDepths.length > 0 && tmplDepths[tmplDepths.length - 1]! > 0) {
+          tmplDepths[tmplDepths.length - 1]! -= 1;
+        }
+        state.depth = Math.max(0, state.depth - 1);
+        continue;
+      }
+      if (ch === "[") state.depth += 1;
+      else if (ch === "]") state.depth = Math.max(0, state.depth - 1);
+    }
+    return;
+  }
+
   for (let i = from; i < to; i++) {
     const ch = text[i]!;
     if (state.quote !== null) {
@@ -390,22 +478,9 @@ function advanceFlowState(state: FlowScanState, text: string, from: number, to: 
       state.quote = ch;
       continue;
     }
-    if (mode === "config" && ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t")) {
+    if (ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "\t")) {
       state.inComment = true;
       return;
-    }
-    if (mode === "code") {
-      // Outside string literals, `//` always starts a line comment in JS/TS/Go/Rust/C-family languages even when
-      // touching the preceding token (e.g. `foo();// password: ...`); `# ` (followed by space/tab) starts a
-      // shell/Ruby comment without affecting JS/TS `#privateField` identifiers.
-      if (ch === "/" && i + 1 < to && text[i + 1] === "/") {
-        state.inComment = true;
-        return;
-      }
-      if (ch === "#" && i + 1 < to && (text[i + 1] === " " || text[i + 1] === "\t")) {
-        state.inComment = true;
-        return;
-      }
     }
     if (ch === "{" || ch === "[") state.depth += 1;
     else if (ch === "}" || ch === "]") state.depth = Math.max(0, state.depth - 1);
@@ -426,21 +501,38 @@ function findFlowTerminatorIndex(text: string): number {
 /**
  * Strictly linear O(line.length) forward-only scan of credential assignments in a single line (or the tail remaining
  * after a closing multiline quote or flow terminator), accumulating chunks without string reallocation and carrying
- * flow nesting depth incrementally without prefix rescans. Handles quoted/triple-quoted values, unquoted
- * flow-mapping credential values (deferring placeholder exemption when wrapped across lines), and commented-out
- * credential assignments (redacted independently without mutating multiline/flow parser state).
+ * flow nesting depth & JS/TS multiline lexical state (`/* ... *\/`, template literals) incrementally without prefix
+ * rescans. Handles quoted/triple-quoted values, unquoted flow-mapping credential values (deferring placeholder
+ * exemption when wrapped across lines), and commented-out credential assignments (both line and block comments).
  */
 function scanLineAssignments(
   input: string,
   mode: RedactMode,
   initialFlowDepth: number,
   nextLineContinuesFlow: boolean,
-): { text: string; enteredQuote: QuoteDelimiter | null; enteredFlowPlain: boolean; endFlowDepth: number } {
+  initialCodeLex?: CodeLexState,
+): {
+  text: string;
+  enteredQuote: QuoteDelimiter | null;
+  enteredFlowPlain: boolean;
+  endFlowDepth: number;
+  endCodeLex: CodeLexState;
+} {
   SECRET_ASSIGNMENT_RE.lastIndex = 0;
   const out: string[] = [];
   let emitPos = 0;
   let depthPos = 0;
-  const flowState: FlowScanState = { depth: initialFlowDepth, quote: null, inComment: false };
+  const flowState: FlowScanState = {
+    depth: initialFlowDepth,
+    quote: null,
+    inComment: false,
+    inBlockComment: mode === "code" ? (initialCodeLex?.inBlockComment ?? false) : false,
+    templateBraceDepths: mode === "code" ? [...(initialCodeLex?.templateBraceDepths ?? [])] : [],
+  };
+  const snapshotCodeLex = (): CodeLexState => ({
+    inBlockComment: flowState.inBlockComment,
+    templateBraceDepths: [...flowState.templateBraceDepths],
+  });
 
   let aMatch = SECRET_ASSIGNMENT_RE.exec(input);
   while (aMatch) {
@@ -454,19 +546,31 @@ function scanLineAssignments(
       advanceFlowState(flowState, input, depthPos, qStart, mode);
       depthPos = qStart;
     }
+    const inAnyComment = flowState.inComment || flowState.inBlockComment;
+    const commentLimit = flowState.inBlockComment ? input.indexOf("*/", qStart) : -1;
+    const commentEnd = commentLimit !== -1 ? commentLimit : input.length;
+
     const quote = readQuoteAt(input, qStart);
     if (quote) {
       const valStart = qStart + quote.length;
       const closeIdx = findClosingQuoteIndex(input, valStart, quote);
-      if (closeIdx === -1) {
-        if (flowState.inComment) {
-          // Unclosed quote inside a single-line comment: mask the rest of the comment without entering multiline state.
-          let endPos = input.length;
+      if (closeIdx === -1 || (flowState.inBlockComment && closeIdx >= commentEnd)) {
+        if (inAnyComment) {
+          // Unclosed quote inside a comment: mask up to comment end without entering multiline `quoted` state.
+          let endPos = commentEnd;
           while (endPos > valStart && (input[endPos - 1] === " " || input[endPos - 1] === "\t")) endPos--;
           const inner = input.slice(valStart, endPos).trim();
           if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner)) {
             out.push(input.slice(emitPos, valStart), MASK);
             emitPos = endPos;
+          }
+          if (flowState.inBlockComment && commentLimit !== -1) {
+            const afterBc = commentLimit + 2;
+            flowState.inBlockComment = false;
+            depthPos = afterBc;
+            SECRET_ASSIGNMENT_RE.lastIndex = afterBc;
+            aMatch = SECRET_ASSIGNMENT_RE.exec(input);
+            continue;
           }
           break;
         }
@@ -476,6 +580,7 @@ function scanLineAssignments(
           enteredQuote: quote,
           enteredFlowPlain: false,
           endFlowDepth: flowState.depth,
+          endCodeLex: snapshotCodeLex(),
         };
       }
       const inner = input.slice(valStart, closeIdx);
@@ -491,19 +596,27 @@ function scanLineAssignments(
       continue;
     }
 
-    // Commented-out unquoted credential assignment (e.g. `# password: mysecret` or `// api_key: secret_123`):
+    // Commented-out unquoted credential assignment (line `#`/`//` or block `/* ... */`):
     // mask independently of YAML/flow state without entering multiline state or altering flowDepth.
-    if (flowState.inComment) {
-      if (qStart < input.length) {
+    if (inAnyComment) {
+      if (qStart < commentEnd) {
         const first = input[qStart]!;
         if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
-          let valEnd = input.length;
+          let valEnd = commentEnd;
           while (valEnd > qStart && (input[valEnd - 1] === " " || input[valEnd - 1] === "\t")) valEnd--;
           const trimmed = input.slice(qStart, valEnd).trim();
           const alreadyMasked = /^\*{3,}$/.test(trimmed);
           if (!alreadyMasked && trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
             out.push(input.slice(emitPos, qStart), MASK);
             emitPos = valEnd;
+            if (flowState.inBlockComment && commentLimit !== -1) {
+              const afterBc = commentLimit + 2;
+              flowState.inBlockComment = false;
+              depthPos = afterBc;
+              SECRET_ASSIGNMENT_RE.lastIndex = afterBc;
+              aMatch = SECRET_ASSIGNMENT_RE.exec(input);
+              continue;
+            }
             break;
           }
         }
@@ -519,18 +632,35 @@ function scanLineAssignments(
       if (qStart >= input.length || input[qStart] === "#") {
         if (inFlowContext) {
           if (qStart < input.length && input[qStart] === "#") {
-            // Also scan any trailing inline comment on this line for commented-out credentials before entering `flow-plain`.
             const commentTail = scanLineAssignments(input.slice(qStart), mode, 0, false).text;
             if (commentTail !== input.slice(qStart)) {
               out.push(input.slice(emitPos, qStart), commentTail);
-              return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+              return {
+                text: out.join(""),
+                enteredQuote: null,
+                enteredFlowPlain: true,
+                endFlowDepth: flowState.depth,
+                endCodeLex: snapshotCodeLex(),
+              };
             }
           }
           if (emitPos === 0) {
-            return { text: input, enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+            return {
+              text: input,
+              enteredQuote: null,
+              enteredFlowPlain: true,
+              endFlowDepth: flowState.depth,
+              endCodeLex: snapshotCodeLex(),
+            };
           }
           out.push(input.slice(emitPos));
-          return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+          return {
+            text: out.join(""),
+            enteredQuote: null,
+            enteredFlowPlain: true,
+            endFlowDepth: flowState.depth,
+            endCodeLex: snapshotCodeLex(),
+          };
         }
       } else {
         const first = input[qStart]!;
@@ -566,7 +696,13 @@ function scanLineAssignments(
               const tail = input.slice(emitPos);
               const safeTail = tail.includes("#") ? scanLineAssignments(tail, mode, 0, false).text : tail;
               out.push(safeTail);
-              return { text: out.join(""), enteredQuote: null, enteredFlowPlain: true, endFlowDepth: flowState.depth };
+              return {
+                text: out.join(""),
+                enteredQuote: null,
+                enteredFlowPlain: true,
+                endFlowDepth: flowState.depth,
+                endCodeLex: snapshotCodeLex(),
+              };
             }
             SECRET_ASSIGNMENT_RE.lastIndex = valEnd;
             aMatch = SECRET_ASSIGNMENT_RE.exec(input);
@@ -583,10 +719,22 @@ function scanLineAssignments(
     advanceFlowState(flowState, input, depthPos, input.length, mode);
   }
   if (emitPos === 0) {
-    return { text: input, enteredQuote: null, enteredFlowPlain: false, endFlowDepth: flowState.depth };
+    return {
+      text: input,
+      enteredQuote: null,
+      enteredFlowPlain: false,
+      endFlowDepth: flowState.depth,
+      endCodeLex: snapshotCodeLex(),
+    };
   }
   out.push(input.slice(emitPos));
-  return { text: out.join(""), enteredQuote: null, enteredFlowPlain: false, endFlowDepth: flowState.depth };
+  return {
+    text: out.join(""),
+    enteredQuote: null,
+    enteredFlowPlain: false,
+    endFlowDepth: flowState.depth,
+    endCodeLex: snapshotCodeLex(),
+  };
 }
 
 /**
@@ -639,6 +787,8 @@ function redactMultilineLines(
   let state: MultilineState = { kind: "none" };
   let publicBlock: { keyIndent: number; sourceMarker: string } | null = null;
   let flowDepth = 0;
+  let codeLex: CodeLexState = emptyCodeLexState();
+  let codeLexMarker = "";
 
   for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
     const rawLine = rawLines[lineIdx]!;
@@ -649,6 +799,8 @@ function redactMultilineLines(
       state = { kind: "none" };
       publicBlock = null;
       flowDepth = 0;
+      codeLex = emptyCodeLexState();
+      codeLexMarker = "";
       outLines.push(rawLine);
       continue;
     }
@@ -656,6 +808,13 @@ function redactMultilineLines(
     const { marker, body } = splitLineMarker(line, isDiff);
     if (state.kind !== "none" && !markerAllowsContinuation(isDiff, state.sourceMarker, marker)) {
       state = { kind: "none" };
+    }
+    if (
+      mode === "code" &&
+      (codeLex.inBlockComment || codeLex.templateBraceDepths.length > 0) &&
+      !markerAllowsContinuation(isDiff, codeLexMarker, marker)
+    ) {
+      codeLex = emptyCodeLexState();
     }
     if (publicBlock !== null) {
       if (!markerAllowsContinuation(isDiff, publicBlock.sourceMarker, marker)) {
@@ -672,9 +831,10 @@ function redactMultilineLines(
       }
     }
 
-    // Unwrap contiguous full-line `#` comment runs in config/YAML mode and run the same multiline redactor on them
-    // (1-to-1, bounded depth) so commented-out multiline credentials (`# password: |-`, `# password:\n#   secret`,
-    // `# api_key: "multi\n#   line"`) are fully redacted while preserving harmless comments and outer parser state.
+    // Unwrap contiguous full-line `#` comment runs (including intervening blank lines without `#`) in config/YAML
+    // mode and run the same multiline redactor on them (1-to-1, bounded depth) so commented-out multiline
+    // credentials (`# password: |-` even across blank lines, `# password:\n#   secret`, `# api_key: "multi\n#   line"`)
+    // are fully redacted while preserving harmless comments and outer parser state.
     if (
       unwrapComments &&
       mode === "config" &&
@@ -682,7 +842,7 @@ function redactMultilineLines(
       /^[ \t]*#/.test(body)
     ) {
       const innerLines: string[] = [];
-      const meta: Array<{ marker: string; prefix: string; maskedPrefix: string; cr: string }> = [];
+      const meta: Array<{ raw: string; marker: string; prefix: string | null; maskedPrefix: string; cr: string }> = [];
       let k = lineIdx;
       while (k < rawLines.length) {
         const kRaw = rawLines[k]!;
@@ -693,19 +853,30 @@ function redactMultilineLines(
         if (state.kind !== "none" && !markerAllowsContinuation(isDiff, state.sourceMarker, kMarker)) break;
         if (publicBlock !== null) {
           if (!markerAllowsContinuation(isDiff, publicBlock.sourceMarker, kMarker)) break;
-          if (k > lineIdx && indentInfo(kBody).width <= publicBlock.keyIndent) break;
+          if (k > lineIdx && kBody.trim() !== "" && indentInfo(kBody).width <= publicBlock.keyIndent) break;
+        }
+        if (kBody.trim() === "") {
+          // Keep blank lines inside the comment run so commented YAML block/plain scalars carry state across paragraphs.
+          innerLines.push(kRaw);
+          meta.push({ raw: kRaw, marker: kMarker, prefix: null, maskedPrefix: "", cr: kCr });
+          k++;
+          continue;
         }
         const hashMatch = /^([ \t]*#+)/.exec(kBody);
         if (!hashMatch) break;
         const prefix = hashMatch[1]!;
         const maskedPrefix = prefix.replace(/#/g, " ");
         innerLines.push(`${kMarker}${maskedPrefix}${kBody.slice(prefix.length)}${kCr}`);
-        meta.push({ marker: kMarker, prefix, maskedPrefix, cr: kCr });
+        meta.push({ raw: kRaw, marker: kMarker, prefix, maskedPrefix, cr: kCr });
         k++;
       }
       const redactedInner = redactMultilineLines(innerLines, isDiff, mode, false);
       for (let idx = 0; idx < redactedInner.length; idx++) {
         const m = meta[idx]!;
+        if (m.prefix === null) {
+          outLines.push(m.raw);
+          continue;
+        }
         const rRaw = redactedInner[idx]!;
         const rNoCr = m.cr && rRaw.endsWith("\r") ? rRaw.slice(0, -1) : rRaw;
         const rBody = m.marker ? rNoCr.slice(m.marker.length) : rNoCr;
@@ -769,10 +940,12 @@ function redactMultilineLines(
         const tail = body.slice(termIdx);
         const tailDepth = Math.max(flowDepth, 1);
         const nextFlowCont = hasNonEmptyFlowContinuation(lineIdx, marker);
-        const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont);
+        const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont, codeLex);
         const hasValueBeforeTerm = body.slice(0, termIdx).trim() !== "";
         outLines.push(`${marker}${ws}${hasValueBeforeTerm ? MASK : ""}${scannedTail.text}${cr}`);
         flowDepth = scannedTail.endFlowDepth;
+        codeLex = scannedTail.endCodeLex;
+        codeLexMarker = marker;
         if (scannedTail.enteredQuote) {
           state = { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker };
         } else if (scannedTail.enteredFlowPlain) {
@@ -791,9 +964,11 @@ function redactMultilineLines(
         const tail = body.slice(closeIdx + state.quote.length);
         const tailDepth = flowDepth > 0 || tail.trimStart().startsWith(",") ? Math.max(flowDepth, 1) : 0;
         const nextFlowCont = hasNonEmptyFlowContinuation(lineIdx, marker);
-        const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont);
+        const scannedTail = scanLineAssignments(tail, mode, tailDepth, nextFlowCont, codeLex);
         outLines.push(`${marker}${ws}${MASK}${state.quote}${scannedTail.text}${cr}`);
         flowDepth = scannedTail.endFlowDepth;
+        codeLex = scannedTail.endCodeLex;
+        codeLexMarker = marker;
         if (scannedTail.enteredQuote) {
           state = { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker };
         } else if (scannedTail.enteredFlowPlain) {
@@ -807,8 +982,10 @@ function redactMultilineLines(
       continue;
     }
 
-    // State 0: inspect YAML key-at-line-start constructs first using forward-only tag/anchor scanning.
-    const yamlKeyMatch = YAML_KEY_PREFIX_RE.exec(body);
+    // State 0: inspect YAML key-at-line-start constructs first (skip in `code` mode while inside a multiline
+    // block comment or template literal so JS/TS lexical closing tokens on this line are never bypassed).
+    const inCodeMultilineLex = mode === "code" && (codeLex.inBlockComment || codeLex.templateBraceDepths.length > 0);
+    const yamlKeyMatch = inCodeMultilineLex ? null : YAML_KEY_PREFIX_RE.exec(body);
     if (yamlKeyMatch) {
       const keyIndent = yamlKeyIndent(body);
       const afterColon = yamlKeyMatch[0].length;
@@ -846,12 +1023,12 @@ function redactMultilineLines(
     }
 
     // Track public YAML block scalars (`description: |`, `release notes: |`, `说明: |-`, `[region, service]: |`,
-    // `]: |`, `- |`, etc.) in config mode so literal `{`/`[` inside public blocks never corrupt `flowDepth` for
-    // subsequent secret fields while still redacting embedded secrets inside the block.
+    // `{api_key: SECRET}: |`, `]: |`, `- |`, etc.) in config mode so literal `{`/`[` inside public blocks never
+    // corrupt `flowDepth` for subsequent secret fields while scanning the header key itself for credentials.
     if (mode === "config" && publicBlock === null) {
       const publicBlockIndent = detectPublicYamlBlockIndent(body, flowDepth);
       if (publicBlockIndent !== null) {
-        const safeHeader = body.includes("#") ? scanLineAssignments(body, "config", 0, false).text : body;
+        const safeHeader = scanLineAssignments(body, mode, flowDepth, false).text;
         outLines.push(safeHeader !== body ? `${marker}${safeHeader}${cr}` : rawLine);
         flowDepth = 0;
         publicBlock = { keyIndent: publicBlockIndent, sourceMarker: marker };
@@ -863,8 +1040,10 @@ function redactMultilineLines(
       mode === "config" && (flowDepth > 0 || body.includes("{") || body.includes("["))
         ? hasNonEmptyFlowContinuation(lineIdx, marker)
         : false;
-    const scanned = scanLineAssignments(body, mode, flowDepth, nextFlowCont);
+    const scanned = scanLineAssignments(body, mode, flowDepth, nextFlowCont, codeLex);
     flowDepth = scanned.endFlowDepth;
+    codeLex = scanned.endCodeLex;
+    codeLexMarker = marker;
     if (scanned.enteredQuote) {
       outLines.push(`${marker}${scanned.text}${cr}`);
       state = { kind: "quoted", quote: scanned.enteredQuote, sourceMarker: marker };
