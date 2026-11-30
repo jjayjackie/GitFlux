@@ -34,6 +34,10 @@ export const aiProviderEntrySchema = z.object({
   status: z.string(),
   enabled: z.boolean(),
   error: z.string().nullable(),
+  /** Whether this provider's Paseo adapter passes GitFlux's verified tool-denial and hook-isolation checks. */
+  commitEligible: z.boolean().default(true),
+  /** Human-readable explanation when `commitEligible` is false. */
+  ineligibleReason: z.string().nullable().default(null),
   models: z.array(aiModelEntrySchema),
 });
 export type AiProviderEntry = z.infer<typeof aiProviderEntrySchema>;
@@ -127,6 +131,7 @@ export const aiGenerateCommitSub = defineSubscription({
     requestId: z.string().trim().min(1, invalid("requestId cannot be empty")).max(128, invalid("requestId is too long")),
     workspaceId: z.string().trim().min(1).max(NAME_MAX).optional(),
     scope: aiCommitScopeSchema.default("auto"),
+    expectedResolvedScope: z.enum(["staged", "all", "unstaged"]).optional(),
     amend: z.boolean().default(false),
     providerId: z.string().trim().max(NAME_MAX).optional(),
     modelId: z.string().trim().max(NAME_MAX).optional(),

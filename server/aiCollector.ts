@@ -290,12 +290,14 @@ export interface CollectedAiContext {
 
 export interface CollectOptions {
   scope: AiCommitScope;
+  /** Optional UI-displayed effective scope; rejects with STALE_STATE before collecting diffs if the index drifted. */
+  expectedResolvedScope?: AiResolvedScope;
   amend: boolean;
   includeUntrackedContent: boolean;
   signal?: AbortSignal;
   /** Shared collection budget in ms (defaults to AI_COLLECT_TIMEOUT_MS). */
   timeoutMs?: number;
-  /** When false, collects metadata + fingerprint without full patches (for lightweight context preview RPC). */
+  /** When false, collects metadata + file-level fingerprint without bounded diff patches. Defaults to true. */
   includePatches?: boolean;
 }
 
@@ -337,6 +339,13 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     unstagedCount,
     untrackedCount,
   });
+
+  if (options.expectedResolvedScope !== undefined && resolvedScope !== options.expectedResolvedScope) {
+    throw new GitError(
+      "STALE_STATE",
+      `Commit scope changed from ${options.expectedResolvedScope} to ${resolvedScope}; refresh and try again`,
+    );
+  }
 
   let emptyTree: string | null = null;
   const getEmptyTree = async () => {
@@ -603,6 +612,11 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     filesIncluded = selectedCandidates.length;
   }
 
+  const diffEvidence = diffBlocks.join("\n\n");
+  // Fold the exact bounded evidence into the fingerprint so same-length edits to a middle hunk of a large tracked
+  // file always invalidate stale suggestions even when head/tail bytes and file size are unchanged.
+  fingerprintHash.update(`\0E:${diffEvidence}`);
+
   const recentCommits = recentOut.stdout
     .split(/\r?\n/)
     .map((line) => redactContent(line.trim()))
@@ -626,6 +640,6 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     previousCommitMessage,
     recentCommits,
     files: promptFiles,
-    diffEvidence: diffBlocks.join("\n\n"),
+    diffEvidence,
   };
 }

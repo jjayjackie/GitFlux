@@ -67,7 +67,7 @@ const SECRET_FIELD_NAME =
   "(?:(?:access|auth|private|refresh|id|api|client|signing|webhook|session|csrf|jwt|encryption|master|db|database)[_-]?)?(?:token|password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|credential|dsn|connection[_-]?string)";
 
 const QUOTED_SECRET_ASSIGNMENT = new RegExp(
-  `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]{4,256})\\2`,
+  `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]{4,})\\2`,
   "gi",
 );
 
@@ -78,7 +78,7 @@ const QUOTED_SECRET_UNTERMINATED = new RegExp(
 );
 
 const UNQUOTED_YAML_ENV_SECRET = new RegExp(
-  `(^|[\\r\\n+\\-][ \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,256})`,
+  `(^[+\\- \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})`,
   "gim",
 );
 

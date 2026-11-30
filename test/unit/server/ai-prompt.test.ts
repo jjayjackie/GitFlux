@@ -138,6 +138,21 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(redactContent(truncatedPem).includes("MIIEvQIBADAN"), false);
   const truncatedQuoted = '{"api_key": "super-secret-value-cut-before-closing';
   assert.equal(redactContent(truncatedQuoted).includes("super-secret-value"), false);
+
+  // Complete closed JSON secrets and unquoted YAML secrets longer than 256 characters must be fully masked.
+  const longJsonSecret = `LONGJSON_${"a".repeat(280)}_TAILSECRET99`;
+  const longJsonOut = redactContent(`{"client_secret": "${longJsonSecret}", "ok": true}`);
+  assert.equal(longJsonOut.includes("LONGJSON_"), false);
+  assert.equal(longJsonOut.includes("TAILSECRET99"), false);
+  assert.ok(longJsonOut.includes('"client_secret": "***"'));
+  assert.ok(longJsonOut.includes('"ok": true'));
+
+  const longYamlSecret = `LONGYAML_${"b".repeat(280)}_TAILYAML88`;
+  const longYamlOut = redactContent(`+  client_secret: ${longYamlSecret}\n  api_secret: ${longYamlSecret}`);
+  assert.equal(longYamlOut.includes("LONGYAML_"), false);
+  assert.equal(longYamlOut.includes("TAILYAML88"), false);
+  assert.ok(longYamlOut.includes("+  client_secret: ***"));
+  assert.ok(longYamlOut.includes("  api_secret: ***"));
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {
