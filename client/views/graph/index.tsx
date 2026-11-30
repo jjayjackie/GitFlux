@@ -16,7 +16,7 @@ import { View } from "react-native";
 import type { GestureResponderEvent, TextInput as NativeTextInput } from "react-native";
 import { LOG_PAGE, LOG_PAGE_MAX } from "../../../shared/limits.ts";
 import { historyLogRpc, isFilterEmpty } from "../../../shared/rpc/history.ts";
-import type { LogFilter, LogScope } from "../../../shared/rpc/history.ts";
+import type { Log, LogFilter, LogScope } from "../../../shared/rpc/history.ts";
 import type { Commit } from "../../../shared/schemas.ts";
 import { SnapshotsDialog } from "../../dialogs/history/SnapshotsDialog.tsx";
 import { useT } from "../../i18n/messages.ts";
@@ -124,27 +124,64 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   const filtered = !isFilterEmpty(filter);
   const filterKey = JSON.stringify(filter ?? null);
 
-  // A new scope or search starts from the first page again.
-  const [limit, setLimit] = useState(LOG_PAGE);
-  useEffect(() => setLimit(LOG_PAGE), [scopeKey, filterKey]);
-
   const head = status.data?.head ?? null;
   const branch = status.data?.branch ?? null;
   const ready = status.data !== undefined && head !== null;
-  const log = useGitQuery(historyLogRpc, ready ? { cwd, scope: logScope, limit, skip: 0, filter } : null, { keepPrevious: true });
-
-  // Read the history again whenever HEAD or any ref moves (upstream's History keyed its query on them).
   const stamp = `${head ?? ""}\u0000${status.data?.refs ?? ""}`;
+  const queryEpochKey = `${cwd}\u0000${scopeKey}\u0000${filterKey}\u0000${stamp}`;
+
+  // Incremental skip-based paging: each "Load more" reads only the next LOG_PAGE commits instead of re-fetching 0..N.
+  const [page, setPage] = useState(0);
+  const [accumulated, setAccumulated] = useState<{ key: string; commits: readonly Commit[]; sync: Log["sync"]; more: boolean }>({
+    key: "",
+    commits: NONE,
+    sync: null,
+    more: false,
+  });
+
+  useEffect(() => {
+    setPage(0);
+  }, [cwd, scopeKey, filterKey]);
+
+  const log = useGitQuery(historyLogRpc, ready ? { cwd, scope: logScope, limit: LOG_PAGE, skip: page * LOG_PAGE, filter } : null, { keepPrevious: true });
+
+  // Read page 0 again whenever HEAD or any ref moves.
   const lastStamp = useRef(stamp);
   const refetch = log.refetch;
   useEffect(() => {
     if (lastStamp.current === stamp) return;
     lastStamp.current = stamp;
-    if (ready) void refetch();
-  }, [stamp, ready, refetch]);
+    if (page !== 0) setPage(0);
+    else if (ready) void refetch();
+  }, [stamp, page, ready, refetch]);
 
-  const commits = log.data?.commits ?? NONE;
-  const sync = log.data?.sync ?? null;
+  // Merge newly arrived pages into the accumulated list for the active epoch.
+  useEffect(() => {
+    if (!ready || !log.data || log.isPlaceholderData) return;
+    const incoming = log.data;
+    if (page === 0) {
+      setAccumulated({ key: queryEpochKey, commits: incoming.commits, sync: incoming.sync, more: incoming.more });
+      return;
+    }
+    setAccumulated((prev) => {
+      if (prev.key !== queryEpochKey) {
+        return { key: queryEpochKey, commits: incoming.commits, sync: incoming.sync, more: incoming.more };
+      }
+      const seen = new Set(prev.commits.map((commit) => commit.hash));
+      const added = incoming.commits.filter((commit) => !seen.has(commit.hash));
+      return {
+        key: queryEpochKey,
+        commits: added.length > 0 ? [...prev.commits, ...added] : prev.commits,
+        sync: prev.sync,
+        more: incoming.more,
+      };
+    });
+  }, [ready, log.data, log.isPlaceholderData, page, queryEpochKey]);
+
+  const useAccumulated = accumulated.key === queryEpochKey && (accumulated.commits.length > 0 || page > 0);
+  const commits = useAccumulated ? accumulated.commits : (log.data?.commits ?? NONE);
+  const sync = useAccumulated ? accumulated.sync : (log.data?.sync ?? null);
+  const more = useAccumulated ? accumulated.more : (log.data?.more ?? false);
   const names = useMemo(() => ({ branch: branch ?? (head ? shortHash(head) : ""), upstream: status.data?.upstream ?? "" }), [branch, head, status.data?.upstream]);
   // Incoming and outgoing rows belong to the current branch's history: not drawn when the graph shows other refs only.
   const limited = only.refs !== null;
@@ -202,8 +239,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
     { id: "snapshots", label: t("graph.snapshots"), icon: codicon.history, onPress: () => dialogs.open(SnapshotsDialog, { cwd }), testID: "ag-graph-snapshots" },
   ];
 
-  const more = log.data?.more ?? false;
-  const capped = !filtered && more && limit >= LOG_PAGE_MAX;
+  const capped = !filtered && more && commits.length >= LOG_PAGE_MAX;
   const footer = filtered && more ? (
     <T size={th.small} tone="muted" style={{ padding: th.space.md }}>
       {t("graph.searchCapped", { count: commits.length })}
@@ -281,9 +317,13 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
           error={log.error ?? undefined}
           onRetry={() => void log.refetch()}
           empty={filtered ? t("graph.noMatches") : t("graph.empty")}
-          hasMore={!filtered && more && limit < LOG_PAGE_MAX}
-          loadingMore={log.isFetching}
-          onLoadMore={() => setLimit((current) => Math.min(current + LOG_PAGE, LOG_PAGE_MAX))}
+          hasMore={!filtered && more && commits.length < LOG_PAGE_MAX}
+          loadingMore={log.isFetching && page > 0}
+          onLoadMore={() => {
+            if (!log.isFetching && !filtered && more && commits.length < LOG_PAGE_MAX) {
+              setPage((current) => current + 1);
+            }
+          }}
           footer={footer}
           accessibilityLabel={t("graph.title")}
           testID="ag-graph-list"

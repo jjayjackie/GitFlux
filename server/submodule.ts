@@ -18,6 +18,7 @@ import { chunkPaths, mapLimit, onPaths, type GitTools } from "./core/exec.ts";
 import { handle, type HandlerContext, type Registrar, type ServerDeps } from "./core/handler.ts";
 import { redactUrl } from "./core/sanitize.ts";
 import { assertInside } from "./core/validate.ts";
+import { invalidateDiscoveryTopology } from "./repo.ts";
 
 export function register(server: Registrar, deps: ServerDeps): void {
   handle(server, deps, submoduleListRpc, { kind: "read" }, (_input, ctx) => list(ctx));
@@ -27,6 +28,7 @@ export function register(server: Registrar, deps: ServerDeps): void {
     // Never --force: local changes in a submodule make the update fail (WOULD_OVERWRITE_CHANGES), not vanish.
     if (paths === null) await ctx.git(args);
     else await onPaths(ctx.git, args, paths);
+    invalidateDiscoveryTopology();
     return {};
   });
   handle(server, deps, submoduleSyncRpc, { kind: "write", index: false }, async (input, ctx) => {
@@ -34,6 +36,7 @@ export function register(server: Registrar, deps: ServerDeps): void {
     const args = ["submodule", "sync", ...(input.recursive ? ["--recursive"] : [])];
     if (paths === null) await ctx.git(args);
     else await onPaths(ctx.git, args, paths);
+    invalidateDiscoveryTopology();
     return {};
   });
 }

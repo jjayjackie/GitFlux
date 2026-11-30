@@ -75,6 +75,7 @@ export const keys = {
   conflict: family("git.conflict.sides"),
   rebasePlan: family("git.rebase.plan"),
   snapshots: family("git.safety.snapshots"),
+  aiCommitContext: family("git.ai.commit-context"),
   /** git.safety.policy: the host's, not a repository's. */
   policy: (hostId: string): GitQueryKey => rpcKey(hostId, "git.safety.policy", {}),
   /** The background fetch of a repository. Outside the repository's prefix: reading a repository again does not fetch. */
@@ -101,9 +102,74 @@ export interface Invalidator {
   invalidateQueries(filters: { queryKey?: readonly unknown[]; predicate?: (query: { queryKey: readonly unknown[] }) => boolean }): Promise<void>;
 }
 
+/** Working-tree-only mutations that never move refs, commits, branches, tags, remotes or stashes. */
+const WORKING_TREE_MUTATIONS = new Set([
+  "git.changes.stage",
+  "git.changes.unstage",
+  "git.changes.discard",
+  "git.changes.remove",
+  "git.changes.ignore",
+  "git.changes.apply-hunks",
+  "git.conflict.resolve",
+]);
+
+/** Repository query families affected by working-tree-only mutations. */
+const WORKING_TREE_QUERIES = new Set([
+  "git.repo.status",
+  "git.changes.hunks",
+  "git.changes.markers",
+  "git.conflict.sides",
+  "git.safety.snapshots",
+  "git.ai.commit-context",
+]);
+
+/** Whether a `git.diff.file` query compares the working tree or index (as opposed to an immutable commit/stash/compare). */
+function isWorkingDiffKey(key: readonly unknown[]): boolean {
+  if (key[4] !== "git.diff.file") return false;
+  const params = key[5];
+  if (!params || typeof params !== "object") return true;
+  const source = (params as { source?: { kind?: string } }).source;
+  return source === undefined || source.kind === "changes" || source.kind === "staged";
+}
+
+/** Whether a repo query caches immutable commit content (a specific commit hash's details or commit diff). */
+function isImmutableCommitQuery(key: readonly unknown[]): boolean {
+  const rpc = key[4];
+  if (rpc === "git.history.show") return true;
+  if (rpc === "git.diff.file") {
+    const params = key[5];
+    const source = params && typeof params === "object" ? (params as { source?: { kind?: string } }).source : undefined;
+    return source?.kind === "commit";
+  }
+  return false;
+}
+
+/**
+ * Targeted invalidation after a mutation with a known outcome:
+ * - Working-tree mutations only refresh status, working diffs, hunks, markers, conflicts, snapshots, AI context and discovery.
+ * - Other mutations refresh the repository's mutable queries while preserving immutable commit details/diffs.
+ */
+export function invalidateMutation(queryClient: Invalidator, hostId: string, cwd: string, rpcName: string): Promise<void> {
+  const isThisRepo = (key: readonly unknown[]) => isHostKey(key, hostId) && key[2] === "repo" && key[3] === cwd;
+  const workingOnly = WORKING_TREE_MUTATIONS.has(rpcName);
+  return queryClient.invalidateQueries({
+    predicate: (query) => {
+      const key = query.queryKey;
+      if (!isHostKey(key, hostId)) return false;
+      if (isDiscoveryKey(key)) return true;
+      if (!isThisRepo(key)) return false;
+      if (workingOnly) {
+        const familyName = typeof key[4] === "string" ? key[4] : "";
+        return WORKING_TREE_QUERIES.has(familyName) || isWorkingDiffKey(key);
+      }
+      return !isImmutableCommitQuery(key);
+    },
+  });
+}
+
 /**
  * Reads one repository again: every query under it, and the host's repository discoveries (they show its branch and
- * ahead/behind). Call after any operation on it.
+ * ahead/behind). Call after a manual refresh or an operation whose outcome is unknown.
  */
 export function invalidateRepo(queryClient: Invalidator, hostId: string, cwd: string): Promise<void> {
   return Promise.all([

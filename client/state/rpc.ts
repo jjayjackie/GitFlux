@@ -31,7 +31,7 @@ import { startBusy, useBusy } from "./busy.ts";
 import type { BusyLabel } from "./busy.ts";
 import { useErrorToast } from "./errors.ts";
 import { useHost } from "./host.ts";
-import { invalidateRepo, rpcKey } from "./keys.ts";
+import { invalidateMutation, invalidateRepo, rpcKey } from "./keys.ts";
 
 // --- errors ---------------------------------------------------------------------------------------------------------
 
@@ -219,7 +219,7 @@ export function useGitMutation<I extends ZodType, O extends ZodType>(
       const watchdog = new Promise<typeof TIMED_OUT>((resolve) => {
         timer = setTimeout(() => resolve(TIMED_OUT), watchdogMs(contract.name, o.deadline));
       });
-      let result: GitMutationResult<Output>;
+      let result: GitMutationResult<Output> = { status: "unknown" };
       try {
         const answer = await Promise.race([send(Object.assign({}, input, { cwd }) as unknown as ZodInput<I>), watchdog]);
         result = answer === TIMED_OUT ? { status: "unknown" } : { status: "ok", output: answer as Output };
@@ -229,7 +229,9 @@ export function useGitMutation<I extends ZodType, O extends ZodType>(
         clearTimeout(timer);
         end();
         inFlight.current = false;
-        if (o.invalidate !== false) void invalidateRepo(cache, h.id, cwd);
+        if (o.invalidate !== false) {
+          void (result.status === "unknown" ? invalidateRepo(cache, h.id, cwd) : invalidateMutation(cache, h.id, cwd, contract.name));
+        }
       }
       if (mounted.current) setState({ pending: false, error: result.status === "error" ? result.error : null });
       if (result.status === "ok") {

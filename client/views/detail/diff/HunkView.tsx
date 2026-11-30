@@ -45,11 +45,12 @@ export interface HunkViewProps {
   staged: boolean;
   fontSize: number;
   wrap: boolean;
+  /** Updated by the parent's shared repoStatus poll so hunks refresh in lockstep instead of running a blind timer. */
+  refreshTick?: number;
   navigator?: MutableRefObject<DiffNavigator | null>;
   onPosition?: (current: number, total: number) => void;
 }
 
-const REFRESH_MS = 3000;
 const MAX_UNWRAPPED_WIDTH = 200_000;
 const NO_MARKS: [number, number][] = [];
 
@@ -58,13 +59,20 @@ const keyOf = (item: Item) => (item.kind === "header" ? `h${item.hunk.id}` : `l$
 
 type Action = "stage" | "unstage" | "discard";
 
-export function HunkView({ cwd, file, staged, fontSize, wrap, navigator, onPosition }: HunkViewProps) {
+export function HunkView({ cwd, file, staged, fontSize, wrap, refreshTick, navigator, onPosition }: HunkViewProps) {
   const th = useTheme();
   const { t } = useT();
   const toast = useToast();
   const toastError = useErrorToast();
   const dialogs = useDialogs();
-  const query = useGitQuery(changesHunksRpc, { cwd, file, staged }, { refetchInterval: REFRESH_MS });
+  const query = useGitQuery(changesHunksRpc, { cwd, file, staged }, { staleTime: 2_500, refetchInterval: false });
+  const lastTick = useRef(refreshTick ?? 0);
+  const refetchHunks = query.refetch;
+  useEffect(() => {
+    if (!refreshTick || lastTick.current === refreshTick) return;
+    lastTick.current = refreshTick;
+    void refetchHunks();
+  }, [refreshTick, refetchHunks]);
   const hunks = useMemo(() => query.data?.hunks ?? [], [query.data]);
   const [chosen, setChosen] = useState<LineSelection>(NO_SELECTION);
   const selection = useMemo(() => prune(chosen, hunks), [chosen, hunks]);

@@ -40,7 +40,7 @@ import { Shell } from "./Shell.tsx";
 import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
 
 /** How often the workspace's repositories are listed again (their branches and sync state change under the panel). */
-const DISCOVERY_REFRESH_MS = 10_000;
+const DISCOVERY_REFRESH_MS = 30_000;
 
 export function Panel({ theme, layout, host, workspaceId, tab }: PluginWorkspacePanelProps) {
   const value = useMemo(() => ({ theme, layout, host: { id: host.id, label: host.label } }), [theme, layout, host.id, host.label]);
@@ -111,7 +111,7 @@ function Repositories({ directory }: { directory: string }) {
 
   useCommand(["refresh"], () => {
     if (selected) void invalidateRepo(selected.root);
-    void discovery.refetch();
+    else void discovery.refetch();
   });
 
   const banner =

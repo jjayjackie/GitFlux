@@ -92,7 +92,18 @@ export function SplitPane({
   const start = useRef(0);
   const lastPress = useRef(0);
   const moved = useRef(false);
+  const frameTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(
+    () => () => {
+      if (frameTimer.current !== null) {
+        clearTimeout(frameTimer.current);
+        frameTimer.current = null;
+      }
+    },
+    [],
+  );
 
   const responder = useMemo(
     () =>
@@ -110,9 +121,19 @@ export function SplitPane({
           const delta = across ? gesture.dx : gesture.dy;
           if (Math.abs(delta) > 2) moved.current = true;
           liveRef.current = clampSize(start.current + (sized === "first" ? delta : -delta), room, min, minOther);
-          setLive(liveRef.current);
+          // Throttle live re-renders to ~60fps so resizing large diffs stays responsive.
+          if (frameTimer.current === null) {
+            frameTimer.current = setTimeout(() => {
+              frameTimer.current = null;
+              if (liveRef.current !== null) setLive(liveRef.current);
+            }, 16);
+          }
         },
         onPanResponderRelease: () => {
+          if (frameTimer.current !== null) {
+            clearTimeout(frameTimer.current);
+            frameTimer.current = null;
+          }
           setDragging(false);
           const now = Date.now();
           const dropped = liveRef.current;
@@ -126,10 +147,15 @@ export function SplitPane({
             return;
           }
           lastPress.current = 0;
+          setLive(dropped);
           // The dragged size stays shown until the saved one comes back as `size` (the effect below).
           state.current.onSize(dropped);
         },
         onPanResponderTerminate: () => {
+          if (frameTimer.current !== null) {
+            clearTimeout(frameTimer.current);
+            frameTimer.current = null;
+          }
           liveRef.current = null;
           setDragging(false);
           setLive(null);

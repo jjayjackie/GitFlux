@@ -6,6 +6,7 @@
 // A work-tree file is read only inside the repository's root: a symlink is shown as its target's name, as git shows it,
 // never followed. With `highlight`, sides up to HIGHLIGHT_MAX_BYTES come with syntax tokens (server/highlight.ts).
 
+import { createHash } from "node:crypto";
 import { lstat, open, readlink } from "node:fs/promises";
 import { DefaultLinesDiffComputer } from "vscode-diff";
 import { BINARY_SNIFF_BYTES, DIFF_MAX_BYTES, DIFF_MAX_LINES, HIGHLIGHT_MAX_BYTES } from "../shared/limits.ts";
@@ -113,8 +114,84 @@ export interface DiffOptions {
   whitespace: WhitespaceMode;
 }
 
+const DIFF_CACHE_MAX = 48;
+const DIFF_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const HASH_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const diffCache = new Map<string, FileDiff>();
+const inFlightDiff = new Map<string, Promise<FileDiff>>();
+
+function approxDiffBytes(diff: FileDiff): number {
+  if (diff.kind === "binary" || diff.kind === "too-large") return 64;
+  if (diff.kind === "file") return diff.lines.reduce((sum, line) => sum + line.length, 0);
+  return diff.original.reduce((sum, line) => sum + line.length, 0) + diff.modified.reduce((sum, line) => sum + line.length, 0);
+}
+
+function cacheGet(key: string): FileDiff | undefined {
+  const hit = diffCache.get(key);
+  if (hit === undefined) return undefined;
+  diffCache.delete(key);
+  diffCache.set(key, hit);
+  return hit;
+}
+
+function cacheSet(key: string, value: FileDiff): void {
+  if (approxDiffBytes(value) > DIFF_CACHE_MAX_BYTES) return;
+  diffCache.delete(key);
+  if (diffCache.size >= DIFF_CACHE_MAX) {
+    const oldest = diffCache.keys().next();
+    if (!oldest.done) diffCache.delete(oldest.value);
+  }
+  diffCache.set(key, value);
+}
+
+/** Fast immutable key when both sides are fixed commit hashes or exact staged blob OIDs. */
+async function preReadCacheKey(tools: GitTools, source: DiffSource, file: FileChange, options: DiffOptions, from: Side | null, to: Side | null): Promise<string | null> {
+  const suffix = `${options.highlight ? "1" : "0"}:${options.whitespace}:${file.path}:${file.from ?? ""}:${file.status}`;
+  if ((source.kind === "commit" || source.kind === "stash") && HASH_RE.test(source.hash)) {
+    return `${tools.cwd}\0${source.kind}:${source.hash}\0${suffix}`;
+  }
+  if ((source.kind === "incoming" || source.kind === "outgoing" || source.kind === "compare") && HASH_RE.test(source.from) && HASH_RE.test(source.to)) {
+    return `${tools.cwd}\0${source.kind}:${source.from}:${source.to}\0${suffix}`;
+  }
+  if (source.kind === "staged") {
+    const oidOf = async (side: Side | null): Promise<string | null> => {
+      if (side === null) return "none";
+      if ("worktree" in side) return null;
+      const oid = (await tools.read(["rev-parse", "--verify", "--quiet", `${side.revision}:${side.path}`], [1])).trim();
+      return oid !== "" ? oid : null;
+    };
+    const [fromOid, toOid] = await Promise.all([oidOf(from), oidOf(to)]);
+    if (fromOid !== null && toOid !== null) return `${tools.cwd}\0staged:${fromOid}:${toOid}\0${suffix}`;
+  }
+  return null;
+}
+
+const bytesDigest = (bytes: Buffer | null) => (bytes === null ? "null" : createHash("sha1").update(bytes).digest("hex"));
+
 export async function diffFile(tools: GitTools, source: DiffSource, file: FileChange, options: DiffOptions): Promise<FileDiff> {
   const [from, to] = sides(source, file);
+  const key = await preReadCacheKey(tools, source, file, options, from, to);
+  if (key !== null) {
+    const cached = cacheGet(key);
+    if (cached !== undefined) return cached;
+    const inflight = inFlightDiff.get(key);
+    if (inflight !== undefined) return inflight;
+  }
+
+  const run = computeDiffFile(tools, file, options, from, to).then((result) => {
+    if (key !== null) cacheSet(key, result);
+    return result;
+  });
+  if (key === null) return run;
+  inFlightDiff.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightDiff.get(key) === run) inFlightDiff.delete(key);
+  }
+}
+
+async function computeDiffFile(tools: GitTools, file: FileChange, options: DiffOptions, from: Side | null, to: Side | null): Promise<FileDiff> {
   const [original, modified] = await Promise.all([from && read(tools, from), to && read(tools, to)]);
   const present = [original, modified].filter((side): side is Content => side !== null);
   const large = present.filter((side): side is { kind: "too-large"; size: number } => side.kind === "too-large");
@@ -124,6 +201,11 @@ export async function diffFile(tools: GitTools, source: DiffSource, file: FileCh
 
   const decode = (side: Content | null) => (side === null || side.kind !== "text" ? null : side.bytes);
   const [beforeBytes, afterBytes] = [decode(original), decode(modified)];
+  const language = options.highlight ? languageFor(file.path) : null;
+  const contentKey = `bytes:${bytesDigest(beforeBytes)}:${bytesDigest(afterBytes)}:${language ?? ""}:${options.whitespace}`;
+  const contentHit = cacheGet(contentKey);
+  if (contentHit !== undefined) return contentHit;
+
   let truncated = false;
   const linesOf = (bytes: Buffer) => {
     const lines = splitLines(bytes.toString("utf8"));
@@ -131,14 +213,15 @@ export async function diffFile(tools: GitTools, source: DiffSource, file: FileCh
     truncated = true;
     return lines.slice(0, DIFF_MAX_LINES);
   };
-  const language = options.highlight ? languageFor(file.path) : null;
   const highlightable = language !== null && texts.every((side) => side.bytes.length <= HIGHLIGHT_MAX_BYTES);
   const tokensOf = (lines: string[]): Tokens | null => (highlightable && language !== null ? highlightLines(lines, language) : null);
 
   if (beforeBytes === null || afterBytes === null) {
     const lines = linesOf(beforeBytes ?? afterBytes ?? Buffer.alloc(0));
     const tokens = tokensOf(lines);
-    return { kind: "file", lines, truncated, ...(tokens !== null && language !== null && { tokens, language }) };
+    const out: FileDiff = { kind: "file", lines, truncated, ...(tokens !== null && language !== null && { tokens, language }) };
+    cacheSet(contentKey, out);
+    return out;
   }
 
   const [before, after] = [linesOf(beforeBytes), linesOf(afterBytes)];
@@ -147,7 +230,7 @@ export async function diffFile(tools: GitTools, source: DiffSource, file: FileCh
     [r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn] as [number, number, number, number];
   const tokensBefore = tokensOf(before);
   const tokensAfter = tokensBefore === null ? null : tokensOf(after);
-  return {
+  const out: FileDiff = {
     kind: "diff",
     original: before,
     modified: after,
@@ -160,4 +243,6 @@ export async function diffFile(tools: GitTools, source: DiffSource, file: FileCh
     truncated,
     ...(tokensBefore !== null && tokensAfter !== null && language !== null && { tokens: { original: tokensBefore, modified: tokensAfter }, language }),
   };
+  cacheSet(contentKey, out);
+  return out;
 }

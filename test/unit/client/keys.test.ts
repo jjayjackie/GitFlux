@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { gitKey, invalidateHost, invalidateRepo, isAutoFetchKey, isDiscoveryKey, keys, QUERY_PREFIX, rpcKey } from "../../../client/state/keys.ts";
+import { gitKey, invalidateHost, invalidateMutation, invalidateRepo, isAutoFetchKey, isDiscoveryKey, keys, QUERY_PREFIX, rpcKey } from "../../../client/state/keys.ts";
 
 const CWD = "/work/app";
 const FACTORIES = Object.entries(keys).filter(([name]) => name !== "host" && name !== "repo" && name !== "policy" && name !== "autoFetch") as [
@@ -98,4 +98,27 @@ test("invalidateHost reads one host again, except its background fetches", async
   assert.ok(!predicate({ queryKey: keys.autoFetch("a", CWD) }));
   assert.ok(!predicate({ queryKey: keys.status("b", CWD) }));
   assert.ok(!predicate({ queryKey: ["source-control", "a"] }));
+});
+
+test("invalidateMutation narrows working-tree mutations and preserves immutable commit caches", async () => {
+  const working = recorder();
+  await invalidateMutation(working, "a", CWD, "git.changes.stage");
+  const isWorkingHit = working.calls[0].predicate!;
+  assert.ok(isWorkingHit({ queryKey: keys.status("a", CWD) }));
+  assert.ok(isWorkingHit({ queryKey: keys.hunks("a", CWD) }));
+  assert.ok(isWorkingHit({ queryKey: keys.diff("a", CWD, { source: { kind: "changes" } }) }));
+  assert.ok(isWorkingHit({ queryKey: keys.repositories("a", "/work", { includeParent: true }) }));
+  assert.ok(!isWorkingHit({ queryKey: keys.log("a", CWD) }));
+  assert.ok(!isWorkingHit({ queryKey: keys.branches("a", CWD) }));
+  assert.ok(!isWorkingHit({ queryKey: keys.commit("a", CWD, { hash: "a".repeat(40) }) }));
+  assert.ok(!isWorkingHit({ queryKey: keys.diff("a", CWD, { source: { kind: "commit", hash: "a".repeat(40) } }) }));
+
+  const committed = recorder();
+  await invalidateMutation(committed, "a", CWD, "git.commit.create");
+  const isCommitHit = committed.calls[0].predicate!;
+  assert.ok(isCommitHit({ queryKey: keys.status("a", CWD) }));
+  assert.ok(isCommitHit({ queryKey: keys.log("a", CWD) }));
+  assert.ok(isCommitHit({ queryKey: keys.branches("a", CWD) }));
+  assert.ok(!isCommitHit({ queryKey: keys.commit("a", CWD, { hash: "a".repeat(40) }) }));
+  assert.ok(!isCommitHit({ queryKey: keys.diff("a", CWD, { source: { kind: "commit", hash: "a".repeat(40) } }) }));
 });
