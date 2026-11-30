@@ -90,13 +90,12 @@ export type MuseCommitProviderOptions = {
   trustWorkspace: false;
 };
 
-/** Built-in Paseo manifest adapters (plus the `acp` base) that cannot be shadowed by `extends`. */
+/** Built-in Paseo manifest adapters that cannot be shadowed by `extends`. */
 const BUILTIN_ADAPTER_BY_ID: Readonly<Record<string, AiAdapterFamily>> = {
   claude: "claude",
   codex: "codex",
   opencode: "opencode",
   copilot: "copilot",
-  acp: "acp",
   omp: "omp",
   pi: "pi",
 };
@@ -147,7 +146,9 @@ export function resolveAdapterFamily(providerId: string, configMap?: ProviderCon
     const rawSpec: unknown = configMap?.providerOverrides[current] ?? configMap?.providers[current];
     const extended = isPlainRecord(rawSpec) ? rawSpec.extends : undefined;
     if (typeof extended === "string" && extended.trim() !== "") {
-      current = extended.trim();
+      const next = extended.trim();
+      if (next.toLowerCase() === "acp") return "acp";
+      current = next;
       continue;
     }
     const plugin = SHADOWABLE_ADAPTER_BY_ID[lower];

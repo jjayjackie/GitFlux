@@ -1641,6 +1641,7 @@ test("resolveAdapterFamily and buildProviderCommitLaunch cover all Paseo provide
       muse: { extends: "codex" },
       antigravity: { extends: "claude" },
       cursor: { extends: "codex" },
+      acp: { extends: "codex" },
       claude: { extends: "codex" },
     },
     providers: {},
@@ -1648,6 +1649,7 @@ test("resolveAdapterFamily and buildProviderCommitLaunch cover all Paseo provide
   assert.equal(resolveAdapterFamily("muse", shadowedMap), "codex");
   assert.equal(resolveAdapterFamily("antigravity", shadowedMap), "claude");
   assert.equal(resolveAdapterFamily("cursor", shadowedMap), "codex");
+  assert.equal(resolveAdapterFamily("acp", shadowedMap), "codex");
   assert.equal(resolveAdapterFamily("cursor", { providerOverrides: {}, providers: {} }), "acp");
   assert.equal(resolveAdapterFamily("claude", shadowedMap), "claude");
 });

@@ -370,8 +370,14 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
           ]}
           disabled={disabled || !values.enabled}
           onValueChange={(source) => {
-            setCustomModelDraft(null);
-            change("modelSource", source);
+            setPromptSaved(false);
+            setCustomModelSaved(false);
+            void settings.save({ ...values, modelSource: source }, settings.revision).then((ok) => {
+              if (ok) {
+                setCustomModelDraft(null);
+                setCustomModelInputKey((count) => count + 1);
+              }
+            });
           }}
           testID="ag-setting-ai-modelSource"
         />
