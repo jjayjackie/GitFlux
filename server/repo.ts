@@ -164,13 +164,19 @@ export function parseStatus(out: string): ParsedStatus {
  * than STATUS_LIMIT files are listed: a folder of untracked files can hold hundreds of thousands, and listing them all
  * chokes the panel. `cut` tells whether files were left out.
  */
-export async function readPorcelain(tools: GitTools, untracked: "all" | "normal"): Promise<{ records: string[]; cut: boolean }> {
+export async function readPorcelain(
+  tools: GitTools,
+  untracked: "all" | "normal",
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<{ records: string[]; cut: boolean }> {
   const records: string[] = [];
   let files = 0;
   let renamed = false; // the next record is the old path of a rename, which ends its entry
   let cut = false;
   await tools.stream(["status", "--porcelain=v2", "--branch", "--show-stash", "-z", `--untracked-files=${untracked}`], {
     delimiter: "\0",
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal,
     onRecord: (record) => {
       if (renamed) {
         renamed = false;

@@ -143,6 +143,18 @@ export const AI_FILE_MAX_CHARS = 4_000;
 /** Maximum files whose full patch hunks are considered before switching to a compact manifest. */
 export const AI_DETAILED_FILES_MAX = 80;
 
+/** Maximum files serialized into the `<changed_files>` manifest of an AI prompt. */
+export const AI_MANIFEST_FILES_MAX = 200;
+
+/** Hard byte ceiling when streaming a single file's patch (guards huge single-line blobs). */
+export const AI_FILE_PATCH_MAX_BYTES = 128 * 1024;
+
+/** Hard ceiling for the complete user prompt handed to Paseo AI. */
+export const AI_USER_PROMPT_MAX_CHARS = 64_000;
+
+/** Maximum concurrent active AI commit generations on one host daemon. */
+export const AI_ACTIVE_JOBS_MAX = 8;
+
 /** Recent commit subjects included as style context for the model. */
 export const AI_RECENT_COMMITS_MAX = 10;
 

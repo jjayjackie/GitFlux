@@ -13,6 +13,7 @@ import {
   AI_DETAILED_FILES_MAX,
   AI_DIFF_MAX_CHARS,
   AI_FILE_MAX_CHARS,
+  AI_FILE_PATCH_MAX_BYTES,
   AI_RECENT_COMMITS_MAX,
   BINARY_SNIFF_BYTES,
   MESSAGE_MAX,
@@ -20,9 +21,9 @@ import {
 import type { AiResolvedScope } from "../shared/rpc/ai.ts";
 import type { AiCommitScope } from "../shared/settings.ts";
 import type { PromptFileEntry } from "./aiPrompt.ts";
-import { GitError } from "./core/errors.ts";
-import { chunkPaths, type GitTools } from "./core/exec.ts";
-import { redact } from "./core/sanitize.ts";
+import { GitError, isGitError } from "./core/errors.ts";
+import type { GitTools } from "./core/exec.ts";
+import { redactContent } from "./core/sanitize.ts";
 import { resolveInside } from "./core/validate.ts";
 import { parseStatusRecords, readPorcelain } from "./repo.ts";
 
@@ -31,18 +32,24 @@ import { parseStatusRecords, readPorcelain } from "./repo.ts";
 const SAFE_ENV_SUFFIX = /\.(?:example|sample|template|dist|schema)$/i;
 const SENSITIVE_NAME = /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|credentials\.json)$/i;
 const SENSITIVE_EXT = /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|tfvars)$/i;
-const SENSITIVE_SEGMENT = /(?:^|\/)(?:\.aws|\.ssh|secrets?|credentials?)(?:\/|$)/i;
+const SENSITIVE_DIR = /(?:^|\/)(?:\.aws|\.ssh|\.gnupg|secrets?|credentials?)\//i;
 
 /** Whether a repository-relative path looks like a secret/key file whose contents must never be sent to an LLM. */
 export function isSensitivePath(repoPath: string): boolean {
   const normalized = repoPath.replace(/\\/g, "/");
   const name = basename(normalized);
+  // Sensitive directories always take precedence over ordinary file extensions (e.g. secrets/production.txt).
+  if (SENSITIVE_DIR.test(normalized)) return true;
   if (SAFE_ENV_SUFFIX.test(name)) return false;
   if (SENSITIVE_NAME.test(name)) return true;
   if (SENSITIVE_EXT.test(name)) return true;
-  if (SENSITIVE_SEGMENT.test(normalized) && !/\.(?:md|txt|ts|tsx|js|jsx|test\.[a-z]+)$/i.test(name)) return true;
   if (/(?:secret|credential|private[_-]?key)/i.test(name) && /\.(?:json|ya?ml|toml|ini|env|conf|cfg|txt|properties|xml|plist)$/i.test(name)) return true;
   return false;
+}
+
+/** Screens both destination and source paths (e.g. renames/copies out of sensitive paths). */
+export function isSensitiveEntry(entry: { path: string; from?: string }): boolean {
+  return isSensitivePath(entry.path) || (entry.from !== undefined && isSensitivePath(entry.from));
 }
 
 const LOCKFILE_NAMES = new Set([
@@ -101,6 +108,7 @@ interface DiffEntry {
   deletions?: number;
   binary?: boolean;
   untracked?: boolean;
+  note?: string;
 }
 
 /** Parses `git diff --name-status -z`. */
@@ -157,31 +165,52 @@ function parseNumstatZ(output: string): Map<string, { additions?: number; deleti
   return stats;
 }
 
-/** Splits unified `git diff` output into per-file sections while trimming git index noise. */
-function splitDiffSections(rawPatch: string): Array<{ path: string; text: string }> {
-  if (!rawPatch.trim()) return [];
-  const sections: Array<{ path: string; text: string }> = [];
-  const lines = rawPatch.split(/\r?\n/);
-  let currentPath = "";
-  let currentLines: string[] = [];
-  const flush = () => {
-    if (currentLines.length === 0) return;
-    sections.push({ path: currentPath, text: currentLines.join("\n").trimEnd() });
-    currentLines = [];
-  };
-  for (const line of lines) {
-    if (line.startsWith("diff --git ")) {
-      flush();
-      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      currentPath = match ? match[2] : line;
-      currentLines.push(line);
-    } else if (currentLines.length > 0) {
-      if (line.startsWith("index ") && currentLines.length <= 2) continue; // noisy hash line
-      currentLines.push(line);
+/** Streams one file's literal-path unified diff up to `charCap`, stopping git early if the file is huge. */
+async function streamFilePatch(
+  tools: GitTools,
+  diffBaseArgs: readonly string[],
+  entry: DiffEntry,
+  charCap: number,
+  remainingMs: () => number,
+  signal?: AbortSignal,
+): Promise<{ text: string; truncated: boolean }> {
+  const literalPaths = entry.from && entry.from !== entry.path ? [entry.from, entry.path] : [entry.path];
+  const args = ["-c", "core.quotepath=false", "--literal-pathspecs", ...diffBaseArgs, "-U3", "--", ...literalPaths];
+  const lines: string[] = [];
+  let chars = 0;
+  let clipped = false;
+  try {
+    const { stopped } = await tools.stream(args, {
+      kind: "read",
+      delimiter: "\n",
+      timeoutMs: remainingMs(),
+      maxBytes: Math.max(AI_FILE_PATCH_MAX_BYTES, charCap * 4),
+      signal,
+      onRecord: (rawLine) => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.startsWith("index ") && lines.length <= 2) return true;
+        const nextChars = chars + line.length + 1;
+        if (nextChars > charCap) {
+          const room = Math.max(0, charCap - chars);
+          if (room > 0) lines.push(line.slice(0, room));
+          clipped = true;
+          return false;
+        }
+        lines.push(line);
+        chars = nextChars;
+        return true;
+      },
+    });
+    if (stopped) clipped = true;
+  } catch (error) {
+    if (isGitError(error) && error.code === "OUTPUT_TOO_LARGE") {
+      clipped = true;
+    } else {
+      throw error;
     }
   }
-  flush();
-  return sections;
+  const joined = lines.join("\n").trimEnd();
+  return { text: joined, truncated: clipped };
 }
 
 /** Safely reads an untracked regular file inside `cwd`, skipping symlinks and binary files. */
@@ -249,6 +278,8 @@ export interface CollectOptions {
   amend: boolean;
   includeUntrackedContent: boolean;
   signal?: AbortSignal;
+  /** Shared collection budget in ms (defaults to AI_COLLECT_TIMEOUT_MS). */
+  timeoutMs?: number;
   /** When false, collects metadata + fingerprint without full patches (for lightweight context preview RPC). */
   includePatches?: boolean;
 }
@@ -256,17 +287,35 @@ export interface CollectOptions {
 const SAFE_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"] as const;
 
 export async function collectAiCommitContext(tools: GitTools, options: CollectOptions): Promise<CollectedAiContext> {
-  const timeoutMs = AI_COLLECT_TIMEOUT_MS;
+  const deadlineAt = Date.now() + Math.max(500, options.timeoutMs ?? AI_COLLECT_TIMEOUT_MS);
   const { signal } = options;
+  const remainingMs = (): number => {
+    if (signal?.aborted) throw new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+    const left = deadlineAt - Date.now();
+    if (left <= 0) throw new GitError("TIMEOUT", "Timed out while collecting Git diff context");
+    return left;
+  };
   const runRead = (args: readonly string[], accept: readonly number[] = []) =>
-    tools.git(args, { kind: "read", accept, timeoutMs, signal });
+    tools.git(["-c", "core.quotepath=false", ...args], { kind: "read", accept, timeoutMs: remainingMs(), signal });
 
-  const { records } = await readPorcelain(tools, "all");
+  const { records, cut: statusCut } = await readPorcelain(tools, "all", { timeoutMs: remainingMs(), signal });
   const status = parseStatusRecords(records);
-  const stagedCount = status.staged.length;
+  let stagedCount = status.staged.length;
   const untrackedFiles = status.changes.filter((entry) => entry.status === "?");
   const unstagedCount = status.changes.length - untrackedFiles.length;
   const untrackedCount = untrackedFiles.length;
+
+  // Independently verify staged index presence when status hit the 10k cap (or on auto resolution)
+  // so an overflowing untracked tree never hides staged changes and expands Auto -> All.
+  if (stagedCount === 0 && (statusCut || options.scope === "auto")) {
+    if (status.head !== null) {
+      const probe = await runRead(["diff", "--cached", "--quiet"], [1]);
+      if (probe.code === 1) stagedCount = 1;
+    } else {
+      const stagedOut = await runRead(["ls-files", "--cached", "-z"]);
+      if (stagedOut.stdout.length > 0) stagedCount = 1;
+    }
+  }
 
   const resolvedScope = resolveCommitScope(options.scope, options.amend, {
     stagedCount,
@@ -277,7 +326,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   let emptyTree: string | null = null;
   const getEmptyTree = async () => {
     if (emptyTree === null) {
-      emptyTree = (await tools.git(["hash-object", "-t", "tree", "--stdin"], { kind: "read", stdin: "", timeoutMs, signal })).stdout.trim();
+      emptyTree = (await tools.git(["hash-object", "-t", "tree", "--stdin"], { kind: "read", stdin: "", timeoutMs: remainingMs(), signal })).stdout.trim();
     }
     return emptyTree;
   };
@@ -290,7 +339,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     if (status.head === null) {
       throw new GitError("NOTHING_TO_COMMIT", "There is no commit to amend yet");
     }
-    previousCommitMessage = redact((await runRead(["log", "-1", "--format=%B", "HEAD", "--"])).stdout.trim().slice(0, MESSAGE_MAX));
+    previousCommitMessage = redactContent((await runRead(["log", "-1", "--format=%B", "HEAD", "--"])).stdout.trim().slice(0, MESSAGE_MAX));
     const parentHash = (await runRead(["rev-parse", "--verify", "--quiet", "HEAD^1"], [1])).stdout.trim();
     const base = parentHash || (await getEmptyTree());
     if (stagedCount > 0) {
@@ -339,10 +388,21 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   });
 
   if (includeUntracked) {
-    const trackedPaths = new Set(allEntries.map((entry) => entry.path));
+    const byPath = new Map<string, number>();
+    for (let i = 0; i < allEntries.length; i++) byPath.set(allEntries[i].path, i);
     for (const file of untrackedFiles) {
-      if (!trackedPaths.has(file.path)) {
+      const existingIdx = byPath.get(file.path);
+      if (existingIdx === undefined) {
+        byPath.set(file.path, allEntries.length);
         allEntries.push({ path: file.path, status: "?", untracked: true });
+      } else if (allEntries[existingIdx].status === "D") {
+        // Staged deletion whose path was recreated on disk: represent the replacement file instead of a pure deletion.
+        allEntries[existingIdx] = {
+          path: file.path,
+          status: "M",
+          untracked: true,
+          note: "recreated in working tree",
+        };
       }
     }
   }
@@ -354,6 +414,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   // Include file mtime+size for working-tree files (where `git diff --raw` prints 0000... for the worktree side)
   // so fingerprints stay identical between `includePatches: false` and `includePatches: true` AND detect edits.
   const statForFingerprint = async (repoPath: string): Promise<string> => {
+    remainingMs();
     try {
       const abs = await resolveInside(tools.cwd, repoPath, { real: true, followLast: false });
       const info = await lstat(abs);
@@ -372,14 +433,14 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
 
   let sensitiveSkipped = 0;
   let filesSummarized = 0;
-  let truncated = false;
+  let truncated = statusCut;
 
   const promptFiles: PromptFileEntry[] = [];
   const trackedForPatch: DiffEntry[] = [];
   const untrackedForPreview: DiffEntry[] = [];
 
   for (const entry of allEntries) {
-    if (isSensitivePath(entry.path)) {
+    if (isSensitiveEntry(entry)) {
       sensitiveSkipped++;
       promptFiles.push({
         path: entry.path,
@@ -408,6 +469,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
       status: entry.status,
       additions: entry.additions,
       deletions: entry.deletions,
+      ...(entry.note ? { note: entry.note } : {}),
     };
     promptFiles.push(promptEntry);
     if (entry.untracked) {
@@ -419,7 +481,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
 
   // Sort detailed candidates by priority (source code before docs/tests, smaller diffs before massive ones).
   const candidateEntries = [...trackedForPatch, ...untrackedForPreview].sort((a, b) => filePriority(a) - filePriority(b));
-  const selectedSet = new Set(candidateEntries.slice(0, AI_DETAILED_FILES_MAX).map((entry) => entry.path));
+  const selectedCandidates = candidateEntries.slice(0, AI_DETAILED_FILES_MAX);
   if (candidateEntries.length > AI_DETAILED_FILES_MAX) {
     truncated = true;
     filesSummarized += candidateEntries.length - AI_DETAILED_FILES_MAX;
@@ -430,19 +492,8 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   let filesIncluded = 0;
 
   if (options.includePatches !== false) {
-    const selectedTrackedPaths = trackedForPatch.filter((entry) => selectedSet.has(entry.path)).map((entry) => entry.path);
-    const patchByPath = new Map<string, string>();
-    if (selectedTrackedPaths.length > 0) {
-      for (const chunk of chunkPaths(selectedTrackedPaths)) {
-        const res = await runRead([...diffBaseArgs, "-U3", "--", ...chunk]);
-        for (const section of splitDiffSections(res.stdout)) {
-          patchByPath.set(section.path, section.text);
-        }
-      }
-    }
-
-    for (const entry of candidateEntries) {
-      if (!selectedSet.has(entry.path)) continue;
+    for (const entry of selectedCandidates) {
+      remainingMs();
       if (entry.untracked) {
         const preview = options.includeUntrackedContent ? await readUntrackedPreview(tools.cwd, entry.path) : null;
         if (!options.includeUntrackedContent || !preview) {
@@ -465,29 +516,41 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
           filesSummarized++;
           continue;
         }
-        const rawPreview = redact(preview.content);
+        const rawPreview = redactContent(preview.content);
         const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
         const clipped = rawPreview.length > cap ? `${rawPreview.slice(0, cap)}\n... [truncated]` : rawPreview;
         if (rawPreview.length > cap) truncated = true;
         const formatted = [
           `diff --git a/${entry.path} b/${entry.path}`,
-          "new file (untracked)",
+          entry.note ? `file (${entry.note})` : "new file (untracked)",
           ...clipped.split(/\r?\n/).map((line) => `+${line}`),
         ].join("\n");
         diffBlocks.push(formatted);
         remainingBudget -= formatted.length;
         filesIncluded++;
       } else {
-        const rawPatch = patchByPath.get(entry.path);
-        if (!rawPatch) continue;
         if (remainingBudget <= 0) {
           truncated = true;
           filesSummarized++;
           continue;
         }
-        const safePatch = redact(rawPatch);
         const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
-        const clipped = safePatch.length > cap ? `${safePatch.slice(0, cap)}\n... [truncated]` : safePatch;
+        const streamed = await streamFilePatch(tools, diffBaseArgs, entry, cap, remainingMs, signal);
+        if (streamed.truncated) truncated = true;
+        if (!streamed.text) {
+          if ((entry.additions ?? 0) > 0 || (entry.deletions ?? 0) > 0) {
+            truncated = true;
+          }
+          filesSummarized++;
+          continue;
+        }
+        const safePatch = redactContent(streamed.text);
+        const clipped =
+          safePatch.length > cap
+            ? `${safePatch.slice(0, cap)}\n... [truncated]`
+            : streamed.truncated
+              ? `${safePatch}\n... [truncated]`
+              : safePatch;
         if (safePatch.length > cap) truncated = true;
         diffBlocks.push(clipped);
         remainingBudget -= clipped.length;
@@ -495,12 +558,12 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
       }
     }
   } else {
-    filesIncluded = selectedSet.size;
+    filesIncluded = selectedCandidates.length;
   }
 
   const recentCommits = recentOut.stdout
     .split(/\r?\n/)
-    .map((line) => redact(line.trim()))
+    .map((line) => redactContent(line.trim()))
     .filter(Boolean)
     .slice(0, AI_RECENT_COMMITS_MAX);
 
@@ -511,7 +574,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     fingerprint: fingerprintHash.digest("hex"),
     hasChanges: allEntries.length > 0,
     totalFiles: allEntries.length,
-    stagedCount,
+    stagedCount: status.staged.length > 0 ? status.staged.length : stagedCount,
     unstagedCount,
     untrackedCount,
     filesIncluded,

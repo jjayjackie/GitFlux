@@ -2,8 +2,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AI_PROMPT_MAX, AI_SUBJECT_MAX } from "../../../shared/limits.ts";
-import { isSensitivePath, isSummaryOnlyPath, resolveCommitScope } from "../../../server/aiCollector.ts";
+import { AI_MANIFEST_FILES_MAX, AI_PROMPT_MAX, AI_SUBJECT_MAX, AI_USER_PROMPT_MAX_CHARS } from "../../../shared/limits.ts";
+import { isSensitiveEntry, isSensitivePath, isSummaryOnlyPath, resolveCommitScope } from "../../../server/aiCollector.ts";
 import {
   AI_COMMIT_OUTPUT_SCHEMA,
   BASE_COMMIT_SYSTEM_PROMPT,
@@ -13,6 +13,7 @@ import {
   sanitizeCustomPrompt,
 } from "../../../server/aiPrompt.ts";
 import { GitError } from "../../../server/core/errors.ts";
+import { redactContent } from "../../../server/core/sanitize.ts";
 
 test("system prompt forbids tool calls, isolates untrusted data, and demands JSON", () => {
   assert.match(BASE_COMMIT_SYSTEM_PROMPT, /Do NOT invoke any tools/i);
@@ -90,9 +91,22 @@ test("parseAiCommitOutput parses strict JSON, fenced JSON, embedded JSON, and pl
 });
 
 test("sensitive and summary-only path classifiers protect secrets and summarize lockfiles", () => {
-  for (const secret of [".env", ".env.local", "apps/api/.env.production", "certs/server.key", "certs/ca.pem", ".ssh/id_ed25519", "config/credentials.json", "secrets/prod.yaml"]) {
+  for (const secret of [
+    ".env",
+    ".env.local",
+    "apps/api/.env.production",
+    "certs/server.key",
+    "certs/ca.pem",
+    ".ssh/id_ed25519",
+    "config/credentials.json",
+    "secrets/prod.yaml",
+    "secrets/production.txt",
+    ".aws/config",
+  ]) {
     assert.equal(isSensitivePath(secret), true, secret);
   }
+  assert.equal(isSensitiveEntry({ from: "secrets/prod.yaml", path: "config.txt" }), true);
+  assert.equal(isSensitiveEntry({ from: "src/old.ts", path: "src/new.ts" }), false);
   for (const safe of [".env.example", ".env.sample", "src/app.ts", "docs/secrets.md", "test/unit/credentials.test.ts"]) {
     assert.equal(isSensitivePath(safe), false, safe);
   }
@@ -100,6 +114,47 @@ test("sensitive and summary-only path classifiers protect secrets and summarize 
     assert.equal(isSummaryOnlyPath(summary), true, summary);
   }
   assert.equal(isSummaryOnlyPath("src/index.ts"), false);
+});
+
+test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keeping placeholders", () => {
+  const sample = [
+    '{"api_key": "live-secret-998877", "token": "placeholder", "password": "MyRealPassword!42"}',
+    "client_secret: super_yaml_secret_value",
+    "token: true",
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestkeydata\n-----END RSA PRIVATE KEY-----",
+    "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789",
+  ].join("\n");
+  const out = redactContent(sample);
+  assert.equal(out.includes("live-secret-998877"), false);
+  assert.equal(out.includes("MyRealPassword!42"), false);
+  assert.equal(out.includes("super_yaml_secret_value"), false);
+  assert.equal(out.includes("MIIEowIBAAKCAQEAtestkeydata"), false);
+  assert.equal(out.includes("abc123def456ghi789"), false);
+  assert.ok(out.includes('"token": "placeholder"'));
+  assert.ok(out.includes("token: true"));
+});
+
+test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {
+  const manyFiles = Array.from({ length: AI_MANIFEST_FILES_MAX + 50 }, (_, idx) => ({
+    path: `src/module-${idx}/file-${idx}.ts`,
+    status: "M",
+    additions: 1,
+    deletions: 0,
+  }));
+  const built = buildCommitPrompt({
+    branch: "main",
+    resolvedScope: "all",
+    amend: false,
+    style: "conventional",
+    language: "en",
+    recentCommits: [],
+    files: manyFiles,
+    diffEvidence: "x".repeat(AI_USER_PROMPT_MAX_CHARS + 10_000),
+    truncated: true,
+    sensitiveSkipped: 0,
+  });
+  assert.ok(built.userPrompt.includes("50 more file(s) omitted from manifest"));
+  assert.ok(built.userPrompt.length <= AI_USER_PROMPT_MAX_CHARS);
 });
 
 test("resolveCommitScope resolves auto staged-first and amend", () => {

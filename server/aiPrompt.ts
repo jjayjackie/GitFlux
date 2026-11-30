@@ -1,7 +1,7 @@
 // Prompt engineering, safe prompt injection, and output sanitization for AI commit message generation.
 // Pure functions only (no Node I/O or git calls), so unit tests exercise every rule directly.
 
-import { AI_PROMPT_MAX, AI_SUBJECT_MAX } from "../shared/limits.ts";
+import { AI_MANIFEST_FILES_MAX, AI_PROMPT_MAX, AI_SUBJECT_MAX, AI_USER_PROMPT_MAX_CHARS } from "../shared/limits.ts";
 import type { AiResolvedScope } from "../shared/rpc/ai.ts";
 import type { AiCommitLanguage, AiCommitStyle } from "../shared/settings.ts";
 import { GitError } from "./core/errors.ts";
@@ -184,7 +184,9 @@ export function buildCommitPrompt(input: CommitPromptInput): BuiltCommitPrompt {
     );
   }
 
-  const manifest = input.files.map((file) => {
+  const manifestTruncated = input.files.length > AI_MANIFEST_FILES_MAX;
+  const shownFiles = manifestTruncated ? input.files.slice(0, AI_MANIFEST_FILES_MAX) : input.files;
+  const manifest = shownFiles.map((file) => {
     const rename = file.from ? `${file.from} -> ${file.path}` : file.path;
     const stats = file.binary
       ? "binary"
@@ -194,15 +196,34 @@ export function buildCommitPrompt(input: CommitPromptInput): BuiltCommitPrompt {
     const meta = [stats, file.note].filter(Boolean).join(", ");
     return meta ? `${file.status} ${rename} (${meta})` : `${file.status} ${rename}`;
   });
+  if (manifestTruncated) {
+    manifest.push(`... and ${input.files.length - AI_MANIFEST_FILES_MAX} more file(s) omitted from manifest`);
+  }
   parts.push("", "<changed_files>", escapeSection(manifest.join("\n")), "</changed_files>");
 
-  if (input.diffEvidence.trim() !== "") {
-    parts.push("", "<diff_evidence>", escapeSection(input.diffEvidence.trim()), "</diff_evidence>");
+  const prefixText = parts.join("\n");
+  const trimmedDiff = input.diffEvidence.trim();
+  if (trimmedDiff !== "") {
+    const escapedDiff = escapeSection(trimmedDiff);
+    const wrapperOverhead = "\n\n<diff_evidence>\n\n</diff_evidence>".length;
+    const room = AI_USER_PROMPT_MAX_CHARS - prefixText.length - wrapperOverhead;
+    if (room > 64) {
+      const boundedDiff =
+        escapedDiff.length > room
+          ? `${escapedDiff.slice(0, Math.max(0, room - 20))}\n... [truncated]`
+          : escapedDiff;
+      parts.push("", "<diff_evidence>", boundedDiff, "</diff_evidence>");
+    }
+  }
+
+  let userPrompt = parts.join("\n");
+  if (userPrompt.length > AI_USER_PROMPT_MAX_CHARS) {
+    userPrompt = userPrompt.slice(0, AI_USER_PROMPT_MAX_CHARS);
   }
 
   return {
     systemPrompt: BASE_COMMIT_SYSTEM_PROMPT,
-    userPrompt: parts.join("\n"),
+    userPrompt,
     resolvedLanguage,
   };
 }

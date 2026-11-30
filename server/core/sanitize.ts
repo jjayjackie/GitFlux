@@ -47,6 +47,29 @@ const BEARER = /\b(bearer)[ \t]+[A-Za-z0-9._~+/=-]{8,}/gi;
 const KEY_VALUE =
   /\b((?:access_|auth_|private_|refresh_|id_|api_)?token|password|passwd|secret|client_secret|api_?key|access_key|secret_access_key|aws_secret_access_key|credentials?)=([^\s&;,"'<>]+)/gi;
 
+// Additional patterns for outbound file/diff content sent to external AI providers (`redactContent`).
+const PEM_PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{35}\b/g;
+const STRIPE_KEY = /\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g;
+
+// Quoted or structured JSON/YAML/TOML/.env/code secret assignments (e.g. `"api_key": "..."`, `password: "..."`,
+// `secret: supersecret123`, `DATABASE_URL = "..."`). Keeps key name visible while masking the literal value.
+const SECRET_FIELD_NAME =
+  "(?:(?:access|auth|private|refresh|id|api|client|signing|webhook|session|csrf|jwt|encryption|master|db|database)[_-]?)?(?:token|password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|credential|dsn|connection[_-]?string)";
+
+const QUOTED_SECRET_ASSIGNMENT = new RegExp(
+  `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)(["'\`])([^"'\\\`\\r\\n]{4,256})\\2`,
+  "gi",
+);
+
+const UNQUOTED_YAML_ENV_SECRET = new RegExp(
+  `(^|[\\r\\n+\\-][ \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,256})`,
+  "gim",
+);
+
+const SAFE_PLACEHOLDER_VALUE = /^(?:true|false|null|undefined|string|number|boolean|none|empty|changeme|placeholder|example|your[_-]?[a-z0-9_-]*|<[^>]+>|\$\{?[A-Za-z0-9_.-]+\}?|\*{3,})$/i;
+
 export function redact(text: string): string {
   if (text === "") return text;
   let out = text.replace(USERINFO, (match, scheme: string, user: string) => (user.includes(":") || tokenLike(user) ? `${scheme}${MASK}@` : match));
@@ -54,6 +77,30 @@ export function redact(text: string): string {
   out = out.replace(BEARER, (_match, word: string) => `${word} ${MASK}`);
   out = out.replace(KEY_VALUE, (_match, key: string) => `${key}=${MASK}`);
   for (const pattern of TOKENS) out = out.replace(pattern, MASK);
+  return out;
+}
+
+/**
+ * Stricter outbound redaction for file contents and diffs sent to an AI provider: covers everything in `redact()`
+ * plus PEM private key blocks, JWTs, cloud/payment tokens, and JSON/YAML/TOML/env credential assignments.
+ */
+export function redactContent(text: string): string {
+  if (text === "") return text;
+  let out = text.replace(PEM_PRIVATE_KEY, `-----BEGIN PRIVATE KEY-----\n${MASK}\n-----END PRIVATE KEY-----`);
+  out = redact(out);
+  out = out.replace(JWT_TOKEN, MASK);
+  out = out.replace(GOOGLE_API_KEY, MASK);
+  out = out.replace(STRIPE_KEY, MASK);
+  out = out.replace(QUOTED_SECRET_ASSIGNMENT, (match, prefix: string, quote: string, value: string) => {
+    const trimmed = value.trim();
+    if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
+    return `${prefix}${quote}${MASK}${quote}`;
+  });
+  out = out.replace(UNQUOTED_YAML_ENV_SECRET, (match, lead: string, key: string, sep: string, value: string) => {
+    const trimmed = value.trim();
+    if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
+    return `${lead}${key}${sep}${MASK}`;
+  });
   return out;
 }
 
