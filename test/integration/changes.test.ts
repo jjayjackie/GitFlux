@@ -161,6 +161,29 @@ test("discard refuses STALE_STATE when confirmed file state, tracked descendants
   repo.write("only-untracked.txt", "untracked\n");
   assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "only-untracked.txt", status: "M" }], trash: false, confirm: true }))).code, "STALE_STATE");
   assert.equal(existsSync(repo.path("only-untracked.txt")), true);
+
+  // 5. Stale rename where one endpoint (`new-name.txt`) is tracked, while the other (`old-name`) became a directory
+  //    with tracked modified children -> STALE_STATE, and child edits must survive untouched.
+  repo.write("new-name.txt", "tracked v1\n");
+  repo.write("old-name/child.txt", "committed child\n");
+  repo.commit("seed rename collision");
+  repo.write("new-name.txt", "dirty new-name\n");
+  repo.write("old-name/child.txt", "dirty child edits to preserve\n");
+  assert.equal(
+    (
+      await failure(
+        plugin.call(changesDiscardRpc, {
+          cwd: repo.cwd,
+          files: [{ path: "new-name.txt", from: "old-name", status: "R" }],
+          trash: false,
+          confirm: true,
+        }),
+      )
+    ).code,
+    "STALE_STATE",
+  );
+  assert.equal(lf(repo.read("old-name/child.txt")), "dirty child edits to preserve\n");
+  assert.equal(lf(repo.read("new-name.txt")), "dirty new-name\n");
 });
 
 test("legacy refs/advanced-git/snapshots/ entries remain listed and restorable", async (t) => {

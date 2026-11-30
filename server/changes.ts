@@ -114,17 +114,26 @@ async function ignoredPaths(ctx: HandlerContext, paths: readonly string[]): Prom
 
 const stripTrailingSlash = (path: string) => path.replace(/\/+$/, "");
 
-function hasTrackedAtOrUnder(tracked: ReadonlySet<string>, normalizedPath: string): { exact: boolean; descendant: boolean } {
-  const exact = tracked.has(normalizedPath);
-  const prefix = `${normalizedPath}/`;
-  let descendant = false;
+/** Indexes every strict directory ancestor of every tracked path once in O(N * depth) for O(1) descendant checks. */
+function buildTrackedAncestors(tracked: ReadonlySet<string>): Set<string> {
+  const ancestors = new Set<string>();
   for (const entry of tracked) {
-    if (entry.startsWith(prefix)) {
-      descendant = true;
-      break;
+    let slash = entry.indexOf("/");
+    while (slash !== -1) {
+      ancestors.add(entry.slice(0, slash));
+      slash = entry.indexOf("/", slash + 1);
     }
   }
-  return { exact, descendant };
+  return ancestors;
+}
+
+async function isExistingDirectory(ctx: HandlerContext, repoPath: string): Promise<boolean> {
+  try {
+    const absolute = await resolveInside(ctx.cwd, repoPath, { real: true, followLast: false });
+    return (await lstat(absolute)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 async function existingPaths(ctx: HandlerContext, paths: readonly string[]): Promise<string[]> {
@@ -150,6 +159,7 @@ async function discard(
   // Verify current index membership, tracked descendants, ignore status, and file type under the repository write lock
   // against the originally confirmed intent before mutating anything.
   const indexEntries = await trackedEntriesUnder(ctx, allPaths);
+  const trackedAncestors = buildTrackedAncestors(indexEntries);
 
   const tracked: string[] = [];
   const untracked: string[] = [];
@@ -160,32 +170,33 @@ async function discard(
     const confirmedUntracked = file.status === "?";
     if (confirmedUntracked) {
       const normalized = stripTrailingSlash(file.path);
-      const { exact, descendant } = hasTrackedAtOrUnder(indexEntries, normalized);
-      if (exact || descendant) {
+      if (indexEntries.has(normalized) || trackedAncestors.has(normalized)) {
         throw new GitError("STALE_STATE", `${file.path} is now tracked or contains tracked files; refresh before discarding`);
       }
       const confirmedDir = file.path.endsWith("/");
-      try {
-        const absolute = await resolveInside(ctx.cwd, file.path, { real: true, followLast: false });
-        const info = await lstat(absolute);
-        if (info.isDirectory() && !confirmedDir) {
-          throw new GitError("STALE_STATE", `${file.path} changed from a file to a directory; refresh before discarding`);
-        }
-      } catch (error) {
-        if (error instanceof GitError) throw error;
-        // ENOENT is handled below by toTrash / git clean.
+      if (!confirmedDir && (await isExistingDirectory(ctx, file.path))) {
+        throw new GitError("STALE_STATE", `${file.path} changed from a file to a directory; refresh before discarding`);
       }
       if (!untrackedSeen.has(file.path)) {
         untrackedSeen.add(file.path);
         untracked.push(file.path);
       }
     } else {
-      const filePaths = file.from ? [file.from, file.path] : [file.path];
-      const anyTracked = filePaths.some((path) => hasTrackedAtOrUnder(indexEntries, stripTrailingSlash(path)).exact);
-      if (!anyTracked) {
+      const endpoints = file.from ? [file.from, file.path] : [file.path];
+      const trackedEndpoints: string[] = [];
+      for (const endpoint of endpoints) {
+        const normalized = stripTrailingSlash(endpoint);
+        if (trackedAncestors.has(normalized) || (await isExistingDirectory(ctx, endpoint))) {
+          throw new GitError("STALE_STATE", `${endpoint} is now a directory or contains tracked files; refresh before discarding`);
+        }
+        if (indexEntries.has(normalized)) {
+          trackedEndpoints.push(endpoint);
+        }
+      }
+      if (trackedEndpoints.length === 0) {
         throw new GitError("STALE_STATE", `${file.path} is no longer tracked in the index; refresh before discarding`);
       }
-      for (const path of filePaths) {
+      for (const path of trackedEndpoints) {
         if (!trackedSeen.has(path)) {
           trackedSeen.add(path);
           tracked.push(path);
