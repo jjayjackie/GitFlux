@@ -181,6 +181,22 @@ function createPreviewFixturePaseo() {
       ],
     },
     {
+      provider: "opencode",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "OpenCode",
+      models: [
+        {
+          provider: "opencode",
+          id: "openai/gpt-5-mini",
+          label: "GPT-5 Mini",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
       provider: "openrouter",
       status: "ready",
       enabled: true,
@@ -294,9 +310,12 @@ function createPreviewFixturePaseo() {
         return {
           provider,
           modes:
-            provider === "codex"
-              ? [{ id: "auto", label: "Default Permissions" }]
-              : [{ id: "read-only", label: "Read-only" }],
+            provider === "claude" || provider === "openrouter"
+              ? [
+                  { id: "plan", label: "Plan Mode" },
+                  { id: "default", label: "Always Ask" },
+                ]
+              : [{ id: "auto", label: "Default Permissions" }],
           error: null,
           fetchedAt: new Date().toISOString(),
           requestId: "preview",
@@ -307,7 +326,7 @@ function createPreviewFixturePaseo() {
       async get() {
         return {
           requestId: "preview",
-          config: { providerOverrides: { openrouter: { extends: "opencode" } } },
+          config: { providerOverrides: { openrouter: { extends: "claude" } } },
         };
       },
     },

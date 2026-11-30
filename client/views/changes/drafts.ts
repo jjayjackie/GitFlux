@@ -8,6 +8,7 @@
 export const KEPT_MAX = 1_000;
 
 const drafts = new Map<string, string>();
+const revisions = new Map<string, number>();
 const listeners = new Set<() => void>();
 const scope = (hostId: string, cwd: string) => `${hostId}\u0000${cwd}`;
 
@@ -26,17 +27,28 @@ export function getDraft(hostId: string, cwd: string): string | undefined {
   return drafts.get(scope(hostId, cwd));
 }
 
+/** Monotonic write revision for a repository's draft, used to guard async writers against concurrent edits. */
+export function getDraftRevision(hostId: string, cwd: string): number {
+  return revisions.get(scope(hostId, cwd)) ?? 0;
+}
+
 export function setDraft(hostId: string, cwd: string, message: string): void {
   const key = scope(hostId, cwd);
   if (drafts.get(key) === message) return;
   drafts.set(key, message);
+  revisions.set(key, (revisions.get(key) ?? 0) + 1);
   emit();
 }
 
 /** Forgets one host's drafts, or every draft. */
 export function clearDrafts(hostId?: string): void {
-  if (hostId === undefined) drafts.clear();
-  else for (const key of [...drafts.keys()]) if (key.startsWith(`${hostId}\u0000`)) drafts.delete(key);
+  if (hostId === undefined) {
+    drafts.clear();
+    revisions.clear();
+  } else {
+    for (const key of [...drafts.keys()]) if (key.startsWith(`${hostId}\u0000`)) drafts.delete(key);
+    for (const key of [...revisions.keys()]) if (key.startsWith(`${hostId}\u0000`)) revisions.delete(key);
+  }
   emit();
 }
 

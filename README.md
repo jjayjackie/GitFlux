@@ -40,8 +40,9 @@ where it does not.
     <td width="50%" valign="top">
       <h3>✏️ Precise staging &amp; AI commits</h3>
       Stage, unstage or discard a file, a folder, a hunk or a single line. Commit, amend, sign off, commit &amp; push
-      or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by any configured Paseo
-      provider or custom model, scoped to staged or working-tree changes with custom prompt injection.
+      or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by isolated Paseo
+      providers (Claude or custom providers extending Claude, with custom model IDs), scoped to staged or working-tree
+      changes with custom prompt injection.
     </td>
   </tr>
   <tr>

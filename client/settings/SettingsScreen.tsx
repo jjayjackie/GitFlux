@@ -241,9 +241,14 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
   const providerOptions = useMemo(() => {
     const list: Array<{ value: string; label: string }> = [{ value: "", label: t("settings.ai.providerId.auto") }];
     for (const provider of providers) {
+      if (!provider.commitEligible && provider.id !== values.providerId) continue;
       list.push({
         value: provider.id,
-        label: provider.source === "custom" ? t("settings.ai.providerId.customBadge", { name: provider.label }) : provider.label,
+        label: !provider.commitEligible
+          ? t("settings.ai.providerId.unsupportedBadge", { name: provider.label })
+          : provider.source === "custom"
+            ? t("settings.ai.providerId.customBadge", { name: provider.label })
+            : provider.label,
       });
     }
     if (values.providerId !== "" && !list.some((opt) => opt.value === values.providerId)) {
@@ -318,6 +323,13 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
           onValueChange={changeProvider}
           testID="ag-setting-ai-providerId"
         />
+        {selectedProvider && !selectedProvider.commitEligible && (
+          <SettingsRow
+            label={t("settings.ai.providerId.unsupportedBadge", { name: selectedProvider.label })}
+            hint={selectedProvider.ineligibleReason ?? t("settings.ai.providerId.ineligibleHint")}
+            testID="ag-setting-ai-provider-ineligible"
+          />
+        )}
         <SettingsSelect<AiModelSource>
           label={t("settings.ai.modelSource.label")}
           hint={t("settings.ai.modelSource.hint")}

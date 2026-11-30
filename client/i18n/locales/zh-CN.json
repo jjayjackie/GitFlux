@@ -449,10 +449,10 @@
     },
     "ai": {
       "title": "AI 提交信息",
-      "info": "使用此主机上 Paseo 配置的模型提供商（包括自定义提供商和自定义模型 ID）生成提交信息。发送差异前会自动跳过敏感文件并脱敏密钥。",
+      "info": "使用此主机上具备隔离能力的 Paseo 模型提供商（Claude 或继承自 Claude 的自定义提供商，支持自定义模型 ID）生成提交信息。发送差异前会自动跳过敏感文件并脱敏密钥。",
       "unavailable": {
         "label": "当前环境无法访问 Paseo AI 提供商",
-        "hint": "请在已连接且启用了至少一个模型提供商的 Paseo 主机中使用 GitFlux，以读取模型列表并生成提交信息。"
+        "hint": "请在已连接且启用了至少一个受支持隔离提供商（Claude 或继承自 Claude 的自定义提供商）的 Paseo 主机中使用 GitFlux。"
       },
       "refresh": {
         "label": "刷新 Paseo 提供商列表",
@@ -465,11 +465,13 @@
       },
       "providerId": {
         "label": "Paseo 模型提供商",
-        "hint": "选择在 Paseo 中配置的内置或自定义提供商，或留空自动使用首个就绪提供商。",
+        "hint": "选择受支持的 Paseo 提供商（Claude 或继承自 Claude 的自定义提供商），或留空自动使用首个就绪提供商。",
         "auto": "自动（首个就绪）",
         "customBadge": "{{name}}（自定义）",
+        "unsupportedBadge": "{{name}}（暂不支持）",
+        "ineligibleHint": "在 Paseo 0.18.1 上，提交信息生成仅支持具备已验证工具拒绝与钩子隔离能力的提供商（Claude 或继承自 Claude 的自定义提供商）。",
         "customInput": "提供商 ID（可选覆盖）",
-        "placeholder": "例如 codex、claude、openrouter"
+        "placeholder": "例如 claude、openrouter"
       },
       "modelSource": {
         "label": "模型选择方式",
@@ -481,7 +483,7 @@
         "label": "模型",
         "hint": "留空则使用提供商默认模型。支持含斜杠的自定义模型 ID（如 anthropic/claude-3.5-haiku）。",
         "default": "提供商默认",
-        "placeholder": "例如 gpt-5-mini 或 anthropic/claude-3.5-haiku",
+        "placeholder": "例如 claude-3.5-haiku 或 anthropic/claude-3.5-haiku",
         "saveLabel": "保存自定义模型 ID",
         "saved": "已保存自定义模型 ID",
         "save": "保存"

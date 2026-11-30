@@ -232,15 +232,15 @@ test("ai: confirms before applying when context validation fails despite cached 
 test("ai: probes authoritative auto scope when status is truncated with no staged prefix entries", async ({ page }) => {
   const problems = watchProblems(page);
   const contextScopes: string[] = [];
-  const generateScopes: string[] = [];
+  const generatePayloads: Array<{ scope?: string; expectedResolvedScope?: string }> = [];
 
   page.on("request", (req) => {
     if (req.url().includes("/rpc/e2e-ai-truncated-auto/git.ai.commit-context")) {
       const payload = req.postDataJSON() as { scope?: string } | null;
       if (payload?.scope) contextScopes.push(payload.scope);
     } else if (req.url().includes("/sub/e2e-ai-truncated-auto/git.ai.generate-commit")) {
-      const payload = req.postDataJSON() as { scope?: string } | null;
-      if (payload?.scope) generateScopes.push(payload.scope);
+      const payload = req.postDataJSON() as { scope?: string; expectedResolvedScope?: string } | null;
+      if (payload) generatePayloads.push({ scope: payload.scope, expectedResolvedScope: payload.expectedResolvedScope });
     }
   });
 
@@ -264,7 +264,144 @@ test("ai: probes authoritative auto scope when status is truncated with no stage
   await page.getByTestId("ag-ai-generate").click();
   await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
   await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("staged");
-  expect(generateScopes).toEqual(["staged"]);
+  expect(generatePayloads).toEqual([{ scope: "auto", expectedResolvedScope: "staged" }]);
+  expect(problems).toEqual([]);
+});
+
+test("ai: rejects warm truncated All probe when index has staged changes and falls back to Auto on probe failure", async ({ page }) => {
+  const problems = watchProblems(page);
+  const generatePayloads: Array<{ scope?: string; expectedResolvedScope?: string }> = [];
+
+  page.on("request", (req) => {
+    if (req.url().includes("/sub/e2e-ai-truncated-drift/git.ai.generate-commit")) {
+      const payload = req.postDataJSON() as { scope?: string; expectedResolvedScope?: string } | null;
+      if (payload) generatePayloads.push({ scope: payload.scope, expectedResolvedScope: payload.expectedResolvedScope });
+    }
+  });
+
+  await page.route("**/rpc/e2e-ai-truncated-drift/git.repo.status", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+    if (body.ok && body.value) {
+      body.value.cutAt = 10_000;
+      body.value.staged = [];
+      if (!Array.isArray(body.value.changes) || body.value.changes.length === 0) {
+        body.value.changes = [{ path: "README.md", status: "M" }];
+      }
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
+  // First commit-context returns a warm "all" answer (simulating state before an external git add beyond cutAt);
+  // subsequent commit-context refetches fail (simulating a failed refetch with warm cached "all" data).
+  let contextCalls = 0;
+  await page.route("**/rpc/e2e-ai-truncated-drift/git.ai.commit-context", async (route) => {
+    contextCalls += 1;
+    if (contextCalls === 1) {
+      const response = await route.fetch();
+      const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+      if (body.ok && body.value) {
+        body.value.resolvedScope = "all";
+        body.value.stagedCount = 0;
+        body.value.totalFiles = 2;
+      }
+      await route.fulfill({ response, body: JSON.stringify(body) });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: false, message: "[[gitflux:UNKNOWN]]probe refetch failed[[/gitflux]]" }),
+    });
+  });
+
+  await openAi(page, "e2e-ai-truncated-drift");
+  await expect(page.getByTestId("ag-ai-scope")).toContainText("All · 2");
+
+  // 1. Clicking Generate sends { scope: "auto", expectedResolvedScope: "all" }; daemon sees real staged file -> STALE_STATE!
+  //    On STALE_STATE, UI invalidates repo -> commit-context refetches and fails -> pill falls back to "Auto" (not stale "All").
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-error")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion")).toHaveCount(0);
+  await expect(page.getByTestId("ag-ai-scope")).toHaveText("Auto");
+  expect(generatePayloads[0]).toEqual({ scope: "auto", expectedResolvedScope: "all" });
+
+  // 2. Clicking Generate again after failed probe refetch omits expectedResolvedScope and sends "auto" -> daemon resolves "staged".
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("staged");
+  expect(generatePayloads[1]).toEqual({ scope: "auto", expectedResolvedScope: undefined });
+  expect(problems).toEqual([]);
+});
+
+test("ai: invalidates pending Apply when switching repositories and returning before typing", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-nav-apply");
+
+  const warm = page.waitForResponse((res) => res.url().includes("/rpc/e2e-ai-nav-apply/git.ai.commit-context"));
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await warm;
+
+  let markInFlight!: () => void;
+  const inFlight = new Promise<void>((resolve) => {
+    markInFlight = resolve;
+  });
+  let releaseRefetch!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseRefetch = resolve;
+  });
+  let holdOnce = true;
+  await page.route("**/rpc/e2e-ai-nav-apply/git.ai.commit-context", async (route) => {
+    if (holdOnce) {
+      holdOnce = false;
+      markInFlight();
+      await gate;
+    }
+    await route.continue();
+  });
+
+  await page.getByTestId("ag-ai-apply").click();
+  await inFlight;
+
+  // Navigate away to the nested `tools` repo (unmounts workspace's keyed ChangesView) and return to `workspace`.
+  await page.getByTestId("ag-repository-tools").click();
+  await expect(page.getByTestId("ag-toolbar-repository")).toHaveText("tools");
+  await page.getByTestId("ag-repository-workspace").click();
+  await expect(page.getByTestId("ag-toolbar-repository")).toHaveText("workspace");
+
+  await page.getByTestId("ag-commit-message").fill("typed after returning");
+  releaseRefetch();
+
+  // Wait briefly for the released old refetch to settle; the unmounted Apply must not overwrite the new draft or prompt.
+  await page.waitForTimeout(150);
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue("typed after returning");
+  await expect(page.getByTestId("ag-ai-replace-confirm")).toHaveCount(0);
+  await expect(page.getByTestId("ag-ai-stale-confirm")).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
+test("ai: shows provider eligibility and disables unsupported providers in settings dialog", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-eligibility");
+
+  await page.getByTestId("ag-ai-settings").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-dialog-provider-claude")).not.toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByTestId("ag-ai-dialog-provider-openrouter")).not.toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByTestId("ag-ai-dialog-provider-codex")).toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByTestId("ag-ai-dialog-provider-opencode")).toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByTestId("ag-ai-dialog-eligibility-note")).toBeVisible();
+
+  // Typing an ineligible provider ID shows its warning banner and disables saving.
+  await page.getByTestId("ag-ai-dialog-provider-input").fill("opencode");
+  await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-settings-dialog-submit")).toHaveAttribute("aria-disabled", "true");
+
+  // Switching back to an eligible provider re-enables saving.
+  await page.getByTestId("ag-ai-dialog-provider-claude").click();
+  await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toHaveCount(0);
+  await expect(page.getByTestId("ag-ai-settings-dialog-submit")).not.toHaveAttribute("aria-disabled", "true");
   expect(problems).toEqual([]);
 });
 

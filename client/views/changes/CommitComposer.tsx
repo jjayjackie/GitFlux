@@ -37,7 +37,7 @@ import { AiCommitBar } from "./AiCommitBar.tsx";
 import { registerComposer } from "./commitRequests.ts";
 import { commitAvailability, composerState, continueAvailability, primaryAction, smartNeedsStaging, SUBJECT_HARD, SUBJECT_SOFT, subjectHint } from "./composer.ts";
 import type { Availability, CommitKind } from "./composer.ts";
-import { draftKey, getDraft, keptDraft, setDraft, subscribeDrafts } from "./drafts.ts";
+import { draftKey, getDraft, getDraftRevision, keptDraft, setDraft, subscribeDrafts } from "./drafts.ts";
 import { operationKey } from "./useOperation.ts";
 import type { OperationControl } from "./useOperation.ts";
 
@@ -225,7 +225,8 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
         status={status}
         draft={message}
         busy={primaryBusy}
-        onApplyMessage={(next) => {
+        onApplyMessage={(next, expectedRevision) => {
+          if (expectedRevision !== undefined && getDraftRevision(host.id, cwd) !== expectedRevision) return;
           if (error !== null) setError(null);
           write(next);
           input.current?.focus();

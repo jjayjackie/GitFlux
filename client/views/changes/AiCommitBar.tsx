@@ -11,6 +11,7 @@
 import { useSubscription } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
+import { gitErrorFrom } from "../../../shared/errors.ts";
 import { aiCommitContextRpc, aiGenerateCommitSub } from "../../../shared/rpc/ai.ts";
 import type { AiGenerateEvent, AiGenerateProgressPhase, AiResolvedScope } from "../../../shared/rpc/ai.ts";
 import type { Status } from "../../../shared/schemas.ts";
@@ -19,7 +20,7 @@ import { useT } from "../../i18n/messages.ts";
 import { chordFor, formatChord } from "../../shortcuts.ts";
 import { useAiSettings } from "../../state/aiPrefs.ts";
 import { useHost } from "../../state/host.ts";
-import { useGitQuery } from "../../state/rpc.ts";
+import { useGitQuery, useInvalidateRepo } from "../../state/rpc.ts";
 import { useScope } from "../../state/selection.ts";
 import { useViewExtra } from "../../state/view.ts";
 import { Badge } from "../../ui/Badge.tsx";
@@ -39,12 +40,14 @@ import { resolveUiScope, scopeFileCount, shortModelLabel, statusChangeSignature 
 import type { EffectiveUiScope } from "./aiScope.ts";
 import { AiSettingsDialog } from "./AiSettingsDialog.tsx";
 import { registerAiGenerator } from "./commitRequests.ts";
+import { getDraft, getDraftRevision } from "./drafts.ts";
 
 type GenerateInput = {
   cwd: string;
   requestId: string;
   workspaceId?: string;
   scope: AiCommitScope;
+  expectedResolvedScope?: EffectiveUiScope;
   amend: boolean;
   providerId?: string;
   modelId?: string;
@@ -74,7 +77,7 @@ export interface AiCommitBarProps {
   cwd: string;
   status: Status;
   draft: string;
-  onApplyMessage: (message: string) => void;
+  onApplyMessage: (message: string, expectedDraftRevision?: number) => void;
   busy?: boolean;
 }
 
@@ -82,6 +85,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const th = useTheme();
   const { t, tx, locale } = useT();
   const host = useHost();
+  const invalidateRepo = useInvalidateRepo();
   const { workspaceId } = useScope();
   const dialogs = useDialogs();
   const menu = useMenu();
@@ -98,6 +102,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const [aiError, setAiError] = useState<unknown>(null);
   const [checkingApply, setCheckingApply] = useState(false);
   const lastApplied = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const applyTokenRef = useRef(0);
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
   const latestTemplateRef = useRef(status.template);
@@ -107,8 +113,17 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const currentCwdRef = useRef(cwd);
   currentCwdRef.current = cwd;
 
-  // Clear stale error/suggestion when switching repository.
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      applyTokenRef.current += 1;
+    };
+  }, []);
+
+  // Clear stale error/suggestion and invalidate any in-flight Apply when switching repository.
+  useEffect(() => {
+    applyTokenRef.current += 1;
     setActiveRequest(null);
     setSuggestion(null);
     setAiError(null);
@@ -116,8 +131,9 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   }, [cwd]);
 
   // When git status was truncated at STATUS_LIMIT and no staged files appeared in the prefix, the UI cannot tell
-  // whether staged changes exist beyond the cutoff. Query the daemon's authoritative index check instead of letting
-  // Auto fall back to explicit "all" and override the server's staged-first rule.
+  // whether staged changes exist beyond the cutoff. Query the daemon's authoritative index check, never trust cached
+  // probe data while refetching or after a refetch error, and always send both requested & displayed scopes so the
+  // daemon rejects any index drift with STALE_STATE before collecting outbound evidence.
   const needsTruncatedProbe =
     (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
 
@@ -134,23 +150,23 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     { staleTime: 5_000 },
   );
 
+  const probeFresh = !needsTruncatedProbe || (truncatedProbe.data !== undefined && !truncatedProbe.isError && !truncatedProbe.isFetching);
   const probeScope: EffectiveUiScope | null = useMemo(() => {
-    if (!needsTruncatedProbe || !truncatedProbe.data) return null;
+    if (!needsTruncatedProbe || !probeFresh || !truncatedProbe.data) return null;
     return truncatedProbe.data.resolvedScope === "amend" ? "staged" : truncatedProbe.data.resolvedScope;
-  }, [needsTruncatedProbe, truncatedProbe.data]);
+  }, [needsTruncatedProbe, probeFresh, truncatedProbe.data]);
 
-  const checkingScope = host.online && ready && needsTruncatedProbe && !truncatedProbe.data && !truncatedProbe.isError;
-  const probeFailed = needsTruncatedProbe && !truncatedProbe.data && truncatedProbe.isError;
+  const checkingScope = host.online && ready && needsTruncatedProbe && truncatedProbe.isFetching;
+  const probeFailed = needsTruncatedProbe && !truncatedProbe.isFetching && (truncatedProbe.isError || !truncatedProbe.data);
 
   const resolvedUiScope = useMemo(
     () => probeScope ?? resolveUiScope(activeScope, status),
     [probeScope, activeScope, status],
   );
   const targetCount = useMemo(
-    () => (needsTruncatedProbe && truncatedProbe.data ? truncatedProbe.data.totalFiles : scopeFileCount(resolvedUiScope, status)),
-    [needsTruncatedProbe, truncatedProbe.data, resolvedUiScope, status],
+    () => (needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.totalFiles : scopeFileCount(resolvedUiScope, status)),
+    [needsTruncatedProbe, probeFresh, truncatedProbe.data, resolvedUiScope, status],
   );
-  const submitScope: AiCommitScope = probeFailed ? activeScope : resolvedUiScope;
   const currentSignature = useMemo(() => statusChangeSignature(status), [status]);
   const currentSignatureRef = useRef(currentSignature);
   currentSignatureRef.current = currentSignature;
@@ -195,10 +211,11 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       cwd,
       requestId: newRequestId(),
       workspaceId,
-      // Send the exact effective scope displayed on the pill so clearing the index after clicking "Staged"
-      // never silently expands an "auto" request to the entire working tree. When truncated-status probing
-      // failed, fall back to activeScope ("auto"/"staged") so the daemon still probes the index authoritatively.
-      scope: submitScope,
+      // Send both the requested scope (`auto`/`staged`/`all`/`unstaged`) and the displayed effective scope (when fresh)
+      // so the daemon enforces Auto's staged-first rule and rejects any index drift with STALE_STATE before collecting
+      // outbound diffs or calling a model.
+      scope: activeScope,
+      ...(probeFailed ? {} : { expectedResolvedScope: resolvedUiScope }),
       amend: false,
       providerId: ai.providerId || undefined,
       modelId: ai.modelId || undefined,
@@ -210,7 +227,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       draftMessage: draft.trim() ? draft : undefined,
       includeUntrackedContent: ai.includeUntrackedContent,
     });
-  }, [canGenerate, cwd, workspaceId, submitScope, ai, locale, draft]);
+  }, [canGenerate, cwd, workspaceId, activeScope, probeFailed, resolvedUiScope, ai, locale, draft]);
 
   const cancelGenerate = useCallback(() => {
     setActiveRequest(null);
@@ -235,6 +252,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
           setLiveModel(shortModelLabel(event.provider ?? "", event.model ?? ""));
         }
       } else {
+        applyTokenRef.current += 1;
         setSuggestion({ ...event, statusSignature: currentSignature, receivedAt: Date.now() });
         setActiveRequest(null);
         setAiError(null);
@@ -243,10 +261,16 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     [currentSignature],
   );
 
-  const handleError = useCallback((error: Error) => {
-    setAiError(error);
-    setActiveRequest(null);
-  }, []);
+  const handleError = useCallback(
+    (error: Error) => {
+      setAiError(error);
+      setActiveRequest(null);
+      if (gitErrorFrom(error).code === "STALE_STATE") {
+        void invalidateRepo(cwd);
+      }
+    },
+    [cwd, invalidateRepo],
+  );
 
   const handleClosed = useCallback(() => {
     setActiveRequest(null);
@@ -256,6 +280,13 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     const target = activeSuggestionRef.current;
     const targetCwd = currentCwdRef.current;
     if (!target || checkingApply) return;
+    const token = ++applyTokenRef.current;
+    const isStillValid = () =>
+      mountedRef.current &&
+      applyTokenRef.current === token &&
+      activeSuggestionRef.current === target &&
+      currentCwdRef.current === targetCwd;
+
     setCheckingApply(true);
     let stale = target.statusSignature !== currentSignatureRef.current;
     let verifyFailed = false;
@@ -265,7 +296,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
           verifyFailed = true;
         } else {
           const latest = await liveContext.refetch({ throwOnError: true });
-          if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+          if (!isStillValid()) return;
           if (latest.isError || latest.error !== null || !latest.data) {
             verifyFailed = true;
           } else if (latest.data.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
@@ -274,12 +305,12 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         }
       }
     } catch {
-      if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+      if (!isStillValid()) return;
       verifyFailed = true;
     } finally {
-      setCheckingApply(false);
+      if (mountedRef.current) setCheckingApply(false);
     }
-    if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+    if (!isStillValid()) return;
     if (verifyFailed || stale) {
       const ok = await dialogs.confirm({
         title: verifyFailed ? t("commit.ai.staleUnknown.title") : t("commit.ai.staleApply.title"),
@@ -287,12 +318,13 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         confirmLabel: verifyFailed ? t("commit.ai.staleUnknown.confirm") : t("commit.ai.staleApply.confirm"),
         testID: "ag-ai-stale-confirm",
       });
-      if (!ok) return;
-      if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+      if (!ok || !isStillValid()) return;
     }
-    // Read the live draft ref after every async validation/dialog await so text typed while checks were in flight
-    // is never silently overwritten.
-    const currentDraft = latestDraftRef.current.trim();
+    // Read the live shared draft store and revision after every async validation/dialog await so text typed while
+    // checks were in flight or after navigating away and returning is never silently overwritten.
+    const draftRevBeforeReplace = getDraftRevision(host.id, targetCwd);
+    const liveDraft = getDraft(host.id, targetCwd) ?? latestDraftRef.current;
+    const currentDraft = liveDraft.trim();
     const currentTemplate = latestTemplateRef.current.trim();
     const isUntouched =
       currentDraft === "" ||
@@ -305,17 +337,17 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         confirmLabel: t("commit.ai.replace.confirm"),
         testID: "ag-ai-replace-confirm",
       });
-      if (!ok) return;
-      if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+      if (!ok || !isStillValid()) return;
     }
+    if (getDraftRevision(host.id, targetCwd) !== draftRevBeforeReplace) return;
     lastApplied.current = target.message;
-    onApplyMessage(target.message);
+    onApplyMessage(target.message, draftRevBeforeReplace);
     setSuggestion(null);
   };
 
-  const effectiveStagedCount = needsTruncatedProbe && truncatedProbe.data ? truncatedProbe.data.stagedCount : stagedCount;
+  const effectiveStagedCount = needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.stagedCount : stagedCount;
   const effectiveAutoCount =
-    needsTruncatedProbe && truncatedProbe.data ? truncatedProbe.data.totalFiles : stagedCount > 0 ? stagedCount : allCount;
+    needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.totalFiles : stagedCount > 0 ? stagedCount : allCount;
 
   const scopeMenuItems = (): MenuItem[] => [
     {
@@ -363,7 +395,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
 
   const scopePillText = checkingScope
     ? t("commit.ai.scopePill.checking")
-    : needsTruncatedProbe && !truncatedProbe.data
+    : probeFailed || (needsTruncatedProbe && !probeFresh)
       ? activeScope === "staged"
         ? t("commit.ai.scopePill.stagedUnknown")
         : t("commit.ai.scopePill.auto")
@@ -509,7 +541,10 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
               icon="X"
               label={t("common.dismiss")}
               size={th.icon - 4}
-              onPress={() => setSuggestion(null)}
+              onPress={() => {
+                applyTokenRef.current += 1;
+                setSuggestion(null);
+              }}
               testID="ag-ai-dismiss"
             />
           </View>

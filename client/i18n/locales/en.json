@@ -456,10 +456,10 @@
     },
     "ai": {
       "title": "AI Commit Message",
-      "info": "Generate commit messages using a Paseo provider and model on this host (including custom providers and custom model IDs). Sensitive files are skipped and secrets are redacted before sending diffs.",
+      "info": "Generate commit messages using an isolated Paseo provider on this host (Claude or custom providers extending Claude, with custom model IDs). Sensitive files are skipped and secrets are redacted before sending diffs.",
       "unavailable": {
         "label": "Paseo AI providers are unavailable here",
-        "hint": "Open GitFlux in a connected Paseo host with at least one enabled provider to list models and generate messages."
+        "hint": "Open GitFlux in a connected Paseo host with at least one enabled isolated provider (Claude or a custom provider extending Claude) to list models and generate messages."
       },
       "refresh": {
         "label": "Refresh Paseo providers",
@@ -472,11 +472,13 @@
       },
       "providerId": {
         "label": "Paseo provider",
-        "hint": "Pick a built-in or custom provider configured in Paseo, or leave on Auto to use the first ready provider.",
+        "hint": "Pick an eligible Paseo provider (Claude or a custom provider extending Claude), or leave on Auto to use the first eligible ready provider.",
         "auto": "Auto (first ready)",
         "customBadge": "{{name}} (Custom)",
+        "unsupportedBadge": "{{name}} (Unsupported)",
+        "ineligibleHint": "On Paseo 0.18.1, commit generation requires a provider with verified tool-denial and hook isolation (Claude or a custom provider extending Claude).",
         "customInput": "Provider ID (optional override)",
-        "placeholder": "e.g. codex, claude, openrouter"
+        "placeholder": "e.g. claude, openrouter"
       },
       "modelSource": {
         "label": "Model selection",
@@ -488,7 +490,7 @@
         "label": "Model",
         "hint": "Leave blank to use the provider's default model. Slash-separated custom IDs (e.g. anthropic/claude-3.5-haiku) are supported.",
         "default": "Provider default",
-        "placeholder": "e.g. gpt-5-mini or anthropic/claude-3.5-haiku",
+        "placeholder": "e.g. claude-3.5-haiku or anthropic/claude-3.5-haiku",
         "saveLabel": "Save custom model ID",
         "saved": "Custom model ID saved",
         "save": "Save"

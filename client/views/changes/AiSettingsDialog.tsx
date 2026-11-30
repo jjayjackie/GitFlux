@@ -89,6 +89,8 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
   };
 
   const promptTooLong = draft.customPrompt.length > AI_PROMPT_MAX;
+  const selectedIneligible = selectedProvider !== null && !selectedProvider.commitEligible;
+  const hasIneligibleProviders = providers.some((provider) => !provider.commitEligible);
 
   return (
     <FormDialog
@@ -97,7 +99,7 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
       title={t("commit.ai.dialog.title")}
       icon="Sparkles"
       submitLabel={t("commit.ai.dialog.save")}
-      canSubmit={ready && initialized && !promptTooLong}
+      canSubmit={ready && initialized && !promptTooLong && !selectedIneligible}
       onSubmit={async () => {
         const ok = await saveAll(
           {
@@ -147,17 +149,28 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
             onPress={() => selectProvider("")}
             testID="ag-ai-dialog-provider-auto"
           />
-          {providers.map((provider) => (
-            <Chip
-              key={provider.id}
-              label={provider.source === "custom" ? t("settings.ai.providerId.customBadge", { name: provider.label }) : provider.label}
-              selected={draft.providerId === provider.id}
-              disabled={!provider.enabled}
-              onPress={() => selectProvider(provider.id)}
-              testID={`ag-ai-dialog-provider-${provider.id}`}
-            />
-          ))}
+          {providers.map((provider) => {
+            const baseLabel = provider.source === "custom" ? t("settings.ai.providerId.customBadge", { name: provider.label }) : provider.label;
+            return (
+              <Chip
+                key={provider.id}
+                label={provider.commitEligible ? baseLabel : t("settings.ai.providerId.unsupportedBadge", { name: provider.label })}
+                selected={draft.providerId === provider.id}
+                disabled={!provider.enabled || !provider.commitEligible}
+                onPress={() => selectProvider(provider.id)}
+                testID={`ag-ai-dialog-provider-${provider.id}`}
+              />
+            );
+          })}
         </View>
+        {selectedIneligible && selectedProvider.ineligibleReason && (
+          <Banner tone="warning" text={selectedProvider.ineligibleReason} testID="ag-ai-dialog-provider-ineligible" />
+        )}
+        {hasIneligibleProviders && (
+          <T size={th.small} tone="muted" testID="ag-ai-dialog-eligibility-note">
+            {t("settings.ai.providerId.ineligibleHint")}
+          </T>
+        )}
         <TextField
           label={t("settings.ai.providerId.customInput")}
           value={draft.providerId}
