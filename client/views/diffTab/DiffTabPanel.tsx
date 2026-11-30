@@ -2,23 +2,19 @@
 // conflicts, and blame alongside Paseo's Explorer sidebar (or as a dedicated main workspace tab), so narrow sidebars
 // stay focused on files and commit lists. Persists the last target in the tab's state so reloading Paseo restores it.
 
-import type { PluginTab, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useTabState } from "@getpaseo/plugin/client";
-import { useEffect, useMemo } from "react";
+import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useEffect, useMemo, useRef } from "react";
 import { View } from "react-native";
-import { z } from "zod";
-import { diffSourceSchema, fileSchema } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
 import { LayoutModeContext } from "../../layout/pane.ts";
 import { allowedInInput, findShortcut } from "../../shortcuts.ts";
 import { useWorkspaceViewer } from "../../state/diffTab.ts";
-import { openMainWorkspacePanel, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
-import type { ViewerTarget } from "../../state/diffTabStore.ts";
+import { openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
 import { HostProvider, useReconnectRefresh } from "../../state/host.ts";
 import { usePrefs } from "../../state/prefs.ts";
 import { ScopeProvider, useDetail, useScope } from "../../state/selection.ts";
 import { deliver } from "../../state/selectionStore.ts";
-import { ViewProvider } from "../../state/view.ts";
+import { useView, ViewProvider } from "../../state/view.ts";
 import { Button } from "../../ui/Button.tsx";
 import { DialogHost } from "../../ui/Dialog.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
@@ -35,18 +31,6 @@ import { ConflictView } from "../detail/conflict/ConflictView.tsx";
 import { FileDiffView, splitPath } from "../detail/diff/FileDiffView.tsx";
 import { shortRev } from "../detail/index.tsx";
 
-const viewerTargetSchema: z.ZodType<ViewerTarget> = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("file"), cwd: z.string(), source: diffSourceSchema, file: fileSchema }),
-  z.object({ kind: z.literal("conflict"), cwd: z.string(), path: z.string() }),
-  z.object({ kind: z.literal("blame"), cwd: z.string(), path: z.string(), rev: z.string().optional() }),
-]);
-
-const diffTabPersistedSchema = z
-  .object({
-    target: viewerTargetSchema.nullable().catch(null),
-  })
-  .catch({ target: null });
-
 export function DiffTabPanel({ theme, layout, host, workspaceId, tab }: PluginWorkspacePanelProps) {
   const value = useMemo(() => ({ theme, layout, host: { id: host.id, label: host.label } }), [theme, layout, host.id, host.label]);
   return (
@@ -57,7 +41,7 @@ export function DiffTabPanel({ theme, layout, host, workspaceId, tab }: PluginWo
             <LayoutModeContext.Provider value="wide">
               <DialogHost>
                 <FileOpener>
-                  <DiffTabBody tab={tab} />
+                  <DiffTabBody />
                 </FileOpener>
               </DialogHost>
             </LayoutModeContext.Provider>
@@ -91,24 +75,28 @@ function useDiffTabShortcuts() {
   );
 }
 
-function DiffTabBody({ tab }: { tab: PluginTab }) {
+function DiffTabBody() {
   const th = useTheme();
   const { t } = useT();
   const { hostId, workspaceId } = useScope();
   const { setPref } = usePrefs();
   const [, setDetail] = useDetail();
+  const { view, setView } = useView();
   const live = useWorkspaceViewer();
-  const [saved, writeSaved] = useTabState(tab, diffTabPersistedSchema, { target: null });
+  const lastSavedSeq = useRef(0);
   useReconnectRefresh();
   useDiffTabShortcuts();
 
   useEffect(() => {
-    if (live.seq > 0 && live.target !== null) {
-      writeSaved({ target: live.target });
+    if (live.seq > 0 && live.seq !== lastSavedSeq.current && live.target !== null) {
+      lastSavedSeq.current = live.seq;
+      if (!sameViewerTarget(view.viewerTarget, live.target)) {
+        setView({ viewerTarget: live.target });
+      }
     }
-  }, [live.seq, live.target, writeSaved]);
+  }, [live.seq, live.target, view.viewerTarget, setView]);
 
-  const target = live.seq > 0 ? live.target : saved.target;
+  const target = live.seq > 0 ? live.target : view.viewerTarget;
   const hasSiblings = live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
 
   const switchToPanelMode = () => {

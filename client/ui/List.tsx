@@ -134,8 +134,8 @@ export function List<Item>({
         )
       }
       ListEmptyComponent={nothing}
-      initialNumToRender={30}
-      maxToRenderPerBatch={30}
+      initialNumToRender={45}
+      maxToRenderPerBatch={45}
       windowSize={11}
       keyboardShouldPersistTaps="handled"
       accessibilityLabel={accessibilityLabel}
