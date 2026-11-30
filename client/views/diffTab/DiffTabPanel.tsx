@@ -3,8 +3,10 @@
 // stay focused on files and commit lists. Persists the last target in the tab's state so reloading Paseo restores it.
 
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useWorkspace } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useRef } from "react";
 import { View } from "react-native";
+import { repoStatusRpc } from "../../../shared/rpc/repo.ts";
 import { useT } from "../../i18n/messages.ts";
 import { LayoutModeContext } from "../../layout/pane.ts";
 import { allowedInInput, findShortcut } from "../../shortcuts.ts";
@@ -12,6 +14,7 @@ import { DiffTabSurfaceContext, useWorkspaceViewer } from "../../state/diffTab.t
 import { clearWorkspaceViewer, getWorkspaceViewer, hydrateWorkspaceViewer, openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
 import { HostProvider, useReconnectRefresh } from "../../state/host.ts";
 import { usePrefs } from "../../state/prefs.ts";
+import { useGitQuery } from "../../state/rpc.ts";
 import { ScopeProvider, useScope, useSelectedRepository } from "../../state/selection.ts";
 import { deliver, getSelection, setDetail as storeDetail, setRepository as storeRepository } from "../../state/selectionStore.ts";
 import { useView, ViewProvider } from "../../state/view.ts";
@@ -25,10 +28,10 @@ import { PanelRoot } from "../../ui/floating/PanelRoot.tsx";
 import { IconButton } from "../../ui/IconButton.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { registerShortcuts } from "../../web.ts";
+import { readStoredRepo, registerShortcuts, writeStoredRepo } from "../../web.ts";
 import { BlameView } from "../detail/blame/BlameView.tsx";
 import { ConflictView } from "../detail/conflict/ConflictView.tsx";
-import { FileDiffView, splitPath } from "../detail/diff/FileDiffView.tsx";
+import { FileDiffView, findListed, isWorking, splitPath } from "../detail/diff/FileDiffView.tsx";
 import { shortRev } from "../detail/index.tsx";
 
 export function DiffTabPanel({ theme, layout, host, workspaceId, tab }: PluginWorkspacePanelProps) {
@@ -83,6 +86,7 @@ function DiffTabBody() {
   const { hostId, workspaceId } = useScope();
   const { setPref } = usePrefs();
   const [selectedRepo] = useSelectedRepository();
+  const workspaceDir = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const { view, setView } = useView();
   const live = useWorkspaceViewer();
   const lastSavedSeq = useRef(0);
@@ -97,11 +101,13 @@ function DiffTabBody() {
   useReconnectRefresh();
   useDiffTabShortcuts();
 
-  // Validate any persisted or reload-hydrated target against the workspace's resolved repository; if the user
-  // switched repos while this tab was unmounted and reloaded (even if this tab mounted before discovery finished),
-  // discard the stale target instead of reviving the old repository's diff.
-  const staleSaved = view.viewerTarget !== null && selectedRepo !== null && view.viewerTarget.cwd !== selectedRepo;
-  const staleHydrated = live.hydrated && live.target !== null && selectedRepo !== null && live.target.cwd !== selectedRepo;
+  // Validate any persisted or reload-hydrated target against the workspace's active repository (falling back to the
+  // cross-reload repository record written by Panel when this Diff tab opens standalone after a reload).
+  const activeRepo = selectedRepo ?? readStoredRepo(hostId, workspaceId);
+  const staleSaved =
+    view.viewerTarget !== null && (workspaceDir === null || (activeRepo !== null && view.viewerTarget.cwd !== activeRepo));
+  const staleHydrated =
+    live.hydrated && live.target !== null && (workspaceDir === null || (activeRepo !== null && live.target.cwd !== activeRepo));
   const savedTarget = staleSaved ? null : view.viewerTarget;
 
   useEffect(() => {
@@ -132,11 +138,22 @@ function DiffTabBody() {
   const target = staleHydrated ? null : live.seq > 0 ? live.target : savedTarget;
   const hasSiblings = live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
 
+  // Share FileDiffView's cached repoStatus query so the header badge & rename label reflect live status (e.g. M → D).
+  const workingFile = target?.kind === "file" && isWorking(target.source) ? target : null;
+  const liveStatus = useGitQuery(repoStatusRpc, workingFile ? { cwd: workingFile.cwd } : null, { enabled: workingFile !== null });
+  const displayFile =
+    workingFile !== null
+      ? (liveStatus.data !== undefined ? findListed(liveStatus.data, workingFile.source, workingFile.file) : undefined) ?? workingFile.file
+      : target?.kind === "file"
+        ? target.file
+        : null;
+
   const switchToPanelMode = async () => {
     if (switchingRef.current) return;
     switchingRef.current = true;
     const seqBefore = live.seq;
     const targetBefore = target;
+    const fileBefore = displayFile;
     try {
       const ok = await setPref("diffPlacement", "panel");
       if (!ok || !mountedRef.current) return;
@@ -146,7 +163,8 @@ function DiffTabBody() {
       if (targetBefore !== null && currentRepo !== null && currentRepo !== targetBefore.cwd) return;
       if (targetBefore) {
         storeRepository(hostId, workspaceId, targetBefore.cwd);
-        if (targetBefore.kind === "file") storeDetail(hostId, workspaceId, { kind: "file", source: targetBefore.source, file: targetBefore.file });
+        writeStoredRepo(hostId, workspaceId, targetBefore.cwd);
+        if (targetBefore.kind === "file") storeDetail(hostId, workspaceId, { kind: "file", source: targetBefore.source, file: fileBefore ?? targetBefore.file });
         else if (targetBefore.kind === "conflict") storeDetail(hostId, workspaceId, { kind: "conflict", path: targetBefore.path });
         else storeDetail(hostId, workspaceId, targetBefore.rev === undefined ? { kind: "blame", path: targetBefore.path } : { kind: "blame", path: targetBefore.path, rev: targetBefore.rev });
       }
@@ -185,11 +203,13 @@ function DiffTabBody() {
 
   const filePath = target.kind === "file" ? target.file.path : target.path;
   const { name, folder } = splitPath(filePath);
-  const where = target.kind === "file" && target.file.from !== undefined ? `${target.file.from} → ${target.file.path}` : folder;
+  const shownFile = displayFile ?? (target.kind === "file" ? target.file : null);
+  const where = shownFile !== null && shownFile.from !== undefined ? `${shownFile.from} → ${shownFile.path}` : folder;
   const tag = (() => {
     if (target.kind === "conflict") return t("detail.header.conflict");
     if (target.kind === "blame") return target.rev !== undefined ? `${t("detail.header.blame")} · ${shortRev(target.rev)}` : t("detail.header.blame");
-    const { source, file } = target;
+    const { source } = target;
+    const file = shownFile ?? target.file;
     switch (source.kind) {
       case "commit":
         return shortRev(source.hash);

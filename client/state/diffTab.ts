@@ -9,6 +9,7 @@ import type { ViewerState, ViewerTarget } from "./diffTabStore.ts";
 import { usePrefs } from "./prefs.ts";
 import { useDetail, useScope } from "./selection.ts";
 import { setDetail as storeDetail, setRepository as storeRepository } from "./selectionStore.ts";
+import { writeStoredRepo } from "../web.ts";
 
 /** True inside the dedicated main-window `gitflux-diff` panel, so inspector navigation focuses the main GitFlux panel. */
 export const DiffTabSurfaceContext = createContext(false);
@@ -51,6 +52,7 @@ export function useOpenViewer(): ViewerOpener {
         openWorkspaceViewer(hostId, workspaceId, { kind: "file", cwd, source, file }, siblings);
       } else if (inDiffTab) {
         storeRepository(hostId, workspaceId, cwd);
+        writeStoredRepo(hostId, workspaceId, cwd);
         storeDetail(hostId, workspaceId, { kind: "file", source, file });
         openMainWorkspacePanel(workspaceId);
       } else {
@@ -66,6 +68,7 @@ export function useOpenViewer(): ViewerOpener {
         openWorkspaceViewer(hostId, workspaceId, { kind: "conflict", cwd, path }, siblings);
       } else if (inDiffTab) {
         storeRepository(hostId, workspaceId, cwd);
+        writeStoredRepo(hostId, workspaceId, cwd);
         storeDetail(hostId, workspaceId, { kind: "conflict", path });
         openMainWorkspacePanel(workspaceId);
       } else {
@@ -82,6 +85,7 @@ export function useOpenViewer(): ViewerOpener {
         openWorkspaceViewer(hostId, workspaceId, rev === undefined ? { kind: "blame", cwd, path } : { kind: "blame", cwd, path, rev });
       } else if (inDiffTab) {
         storeRepository(hostId, workspaceId, cwd);
+        writeStoredRepo(hostId, workspaceId, cwd);
         storeDetail(hostId, workspaceId, next);
         openMainWorkspacePanel(workspaceId);
       } else {
@@ -94,6 +98,7 @@ export function useOpenViewer(): ViewerOpener {
   const openCommit = useCallback(
     (cwd: string, hash: string) => {
       storeRepository(hostId, workspaceId, cwd);
+      writeStoredRepo(hostId, workspaceId, cwd);
       storeDetail(hostId, workspaceId, { kind: "commit", hash });
       if (inDiffTab) openMainWorkspacePanel(workspaceId);
     },
@@ -103,6 +108,7 @@ export function useOpenViewer(): ViewerOpener {
   const openFileHistory = useCallback(
     (cwd: string, path: string) => {
       storeRepository(hostId, workspaceId, cwd);
+      writeStoredRepo(hostId, workspaceId, cwd);
       storeDetail(hostId, workspaceId, { kind: "fileHistory", path });
       if (inDiffTab) openMainWorkspacePanel(workspaceId);
     },

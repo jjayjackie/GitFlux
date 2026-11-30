@@ -55,9 +55,15 @@ interface WebElement {
 interface WebDocument {
   elementsFromPoint?(x: number, y: number): WebElement[];
 }
+interface WebStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
 interface WebGlobals {
   navigator?: { userAgent?: string; platform?: string };
   document?: WebDocument;
+  localStorage?: WebStorage;
   getSelection?(): { removeAllRanges?(): void } | null;
   addEventListener?: WebElement["addEventListener"];
   removeEventListener?: WebElement["removeEventListener"];
@@ -269,4 +275,29 @@ export function focusElement(element: unknown): void {
 /** Styles React Native's types do not know, which only mean something in a browser: the pointer and text selection. */
 export function webStyle(style: { cursor?: string; userSelect?: "none" | "text" | "auto" }): ViewStyle | null {
   return isWeb ? (style as unknown as ViewStyle) : null;
+}
+
+const REPO_STORAGE_PREFIX = "gitflux:activeRepo:";
+
+/** Reads the last active repository root for a host + workspace across reloads (web/desktop only; null on native). */
+export function readStoredRepo(hostId: string, workspaceId: string): string | null {
+  if (!isWeb) return null;
+  try {
+    const value = web().localStorage?.getItem(`${REPO_STORAGE_PREFIX}${hostId}:${workspaceId}`);
+    return value && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persists or clears the active repository root for a host + workspace so a standalone Diff tab can validate reload state. */
+export function writeStoredRepo(hostId: string, workspaceId: string, root: string | null): void {
+  if (!isWeb) return;
+  const key = `${REPO_STORAGE_PREFIX}${hostId}:${workspaceId}`;
+  try {
+    if (root === null) web().localStorage?.removeItem(key);
+    else web().localStorage?.setItem(key, root);
+  } catch {
+    // Full or unavailable storage only skips cross-reload repo validation.
+  }
 }

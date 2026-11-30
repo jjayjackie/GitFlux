@@ -39,7 +39,7 @@ import { DetailView } from "../views/detail/index.tsx";
 import { GraphView } from "../views/graph/index.tsx";
 import { NavView } from "../views/nav/index.tsx";
 import { ToolbarView } from "../views/toolbar/index.tsx";
-import { registerShortcuts } from "../web.ts";
+import { registerShortcuts, writeStoredRepo } from "../web.ts";
 import { Shell } from "./Shell.tsx";
 import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
 
@@ -96,7 +96,10 @@ function Workspace({ workspaceId }: { workspaceId: string }) {
   });
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
   useEffect(() => {
-    if (directory === null) evictWorkspaceViewer(hostId, workspaceId);
+    if (directory === null) {
+      evictWorkspaceViewer(hostId, workspaceId);
+      writeStoredRepo(hostId, workspaceId, null);
+    }
   }, [directory, hostId, workspaceId]);
   if (directory === null) return <EmptyState icon="FolderGit2" title={t("panel.workspaceUnavailable")} testID="ag-workspace-unavailable" />;
   return <Repositories key={directory} directory={directory} />;
@@ -117,26 +120,32 @@ function Repositories({ directory }: { directory: string }) {
   const discovery = useGitQuery(repoDiscoverRpc, { cwd: directory, includeParent: true }, { refetchInterval: DISCOVERY_REFRESH_MS, keepPrevious: true });
 
   const data = discovery.data;
-  const list = data ? (view.includeParent && data.parent ? [...data.repositories, data.parent] : data.repositories) : [];
+  const allDiscovered = data ? (data.parent ? [...data.repositories, data.parent] : data.repositories) : [];
+  const list = data ? (view.includeParent && data.parent ? allDiscovered : data.repositories) : [];
   const wanted = chosen ?? view.repository;
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
   const selectedRoot = selected?.root ?? null;
+  const chosenStillExists = chosen !== null && allDiscovered.some((repository) => repository.root === chosen);
 
   // Reconcile the shared selection store with discovery: publish the resolved initial repository so a sibling
-  // Diff tab can validate reloaded targets, and clear stale detail/viewer state if a previously chosen root vanished.
+  // Diff tab can validate reloaded targets, and clear stale detail/viewer state only when a previously chosen root
+  // actually disappeared from full discovery (including `data.parent`, so two panels with different `includeParent`
+  // settings never clear each other in a loop).
   useEffect(() => {
     if (!data) return;
     if (chosen === null) {
       if (selectedRoot !== null) {
         syncInitialRepository(hostId, workspaceId, selectedRoot);
+        writeStoredRepo(hostId, workspaceId, selectedRoot);
         invalidateHydratedViewer(hostId, workspaceId, selectedRoot);
       }
-    } else if (selectedRoot !== chosen) {
+    } else if (selectedRoot !== chosen && !chosenStillExists) {
       storeRepository(hostId, workspaceId, selectedRoot);
+      writeStoredRepo(hostId, workspaceId, selectedRoot);
       clearWorkspaceViewer(hostId, workspaceId);
       if (view.repository !== selectedRoot) setView({ repository: selectedRoot });
     }
-  }, [data, selectedRoot, chosen, hostId, workspaceId, view.repository, setView]);
+  }, [data, selectedRoot, chosen, chosenStillExists, hostId, workspaceId, view.repository, setView]);
 
   // When switching from inline "panel" mode to "workspace" mode while a file/conflict/blame is open in `detail`,
   // promote it to the main-window Diff tab and clear the inline pane.
@@ -212,6 +221,7 @@ function Repositories({ directory }: { directory: string }) {
   const cwd = selected.root;
   const select = (root: string) => {
     if (root !== cwd) clearWorkspaceViewer(hostId, workspaceId);
+    writeStoredRepo(hostId, workspaceId, root);
     choose(root);
     setView({ repository: root });
   };

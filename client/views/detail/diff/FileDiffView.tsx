@@ -72,7 +72,7 @@ const MODES = ["diff", "hunks"] as const;
 export const isWorking = (source: DiffSource) => source.kind === "changes" || source.kind === "staged";
 
 /** The current status entry for a working/staged file, so restored tabs never send a stale status (e.g. M after delete). */
-function findListed(status: Status, source: DiffSource, file: FileChange): FileChange | undefined {
+export function findListed(status: Status, source: DiffSource, file: FileChange): FileChange | undefined {
   const lists = source.kind === "staged" ? [status.staged] : [status.changes, status.conflicts];
   for (const list of lists) {
     const match = list.find((entry) => entry.path === file.path);
@@ -162,6 +162,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
 
   const body = (() => {
     if (gone || stale) return <NoLongerChanged cwd={cwd} source={source} file={activeFile} status={status.data} embedded={embedded} />;
+    if (waitingStatus) return <Loading />;
     if (hunks) return <HunkView cwd={cwd} file={activeFile} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
     if (query.error) return <ErrorNotice error={query.error} onRetry={() => void query.refetch()} testID="ag-diff-error" />;
     if (!data || !width) return <Loading />;
