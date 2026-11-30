@@ -389,7 +389,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
 }
 
 const UNQUOTED_YAML_ENV_SECRET = new RegExp(
-  `(^[+\\- \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})`,
+  `(^[+\\- \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})(?=[ \\t]*(?:#|$))`,
   "gim",
 );
 
