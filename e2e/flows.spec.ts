@@ -242,6 +242,93 @@ test("explorer sidebar opens diffs and commit files in the main workspace window
   expect(problems).toEqual([]);
 });
 
+test("promotional media screenshots", async ({ page }) => {
+  const problems = watchProblems(page);
+  const go = async (width: number, height: number, params: Record<string, string>) => {
+    await page.setViewportSize({ width, height });
+    await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, chrome: "0", ...params }).toString()}`);
+    await page.waitForLoadState("networkidle");
+  };
+
+  // 1. Hero commit inspector shot (1440x874 dark): Navigator | Changes / Graph | Commit inspector with colourful icons.
+  await go(1440, 874, { lang: "en", theme: "dark", host: "promo-commit" });
+  await expect(page.getByTestId("ag-graph-list")).toBeVisible();
+  const commits = page.locator(
+    '[data-testid^="ag-graph-row-"]:not([data-testid$="-more"]):not([data-testid*="-refs"]):not([data-testid="ag-graph-row-incoming"]):not([data-testid="ag-graph-row-outgoing"])',
+  );
+  await expect(commits.first()).toBeVisible();
+  await commits.first().click();
+  await expect(page.getByTestId("ag-commit-detail")).toBeVisible();
+  await expect(page.getByTestId("ag-commit-files")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-commit.png") });
+
+  // 2. AI commit suggestion over the balanced three-column layout (1440x874 dark).
+  await go(1440, 874, { lang: "en", theme: "dark", aiFixture: "1", host: "promo-ai" });
+  await expect(page.getByTestId("ag-ai-bar")).toBeVisible();
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion-model")).toContainText("claude-3.5-haiku");
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-ai-commit.png") });
+
+  // 3. AI commit settings dialog (1440x874 dark).
+  await go(1440, 874, { lang: "en", theme: "dark", aiFixture: "1", host: "promo-ai-settings" });
+  await expect(page.getByTestId("ag-ai-settings")).toBeVisible();
+  await page.getByTestId("ag-ai-settings").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
+  await page.getByTestId("ag-ai-dialog-provider-openrouter").click();
+  await page.getByTestId("ag-ai-dialog-model-source-custom").click();
+  await page.getByTestId("ag-ai-dialog-model-input").fill("anthropic/claude-3.5-haiku");
+  await page.getByTestId("ag-ai-dialog-prompt").fill("Always reference TICKET-42 in the body.");
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-ai-settings.png") });
+
+  // 4. Main-window Split diff beside the Explorer sidebar (1440x874 dark).
+  await go(1440, 874, { lang: "en", theme: "dark", location: "explorer", width: "380", host: "promo-diff" });
+  const sidebar = page.getByTestId("preview-panel");
+  const mainWindow = page.getByTestId("preview-workspace-panel");
+  await expect(sidebar.getByTestId("ag-changes-staged-file-src/app.js")).toBeVisible();
+  await sidebar.getByTestId("ag-changes-staged-file-src/app.js").click();
+  await expect(mainWindow.getByTestId("ag-diff-panel")).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-diff-body")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-diff.png") });
+
+  // 5. Main-window merge conflict editor beside the Explorer sidebar (1440x874 dark).
+  await go(1440, 874, { cwd: fixture.conflict, lang: "en", theme: "dark", location: "explorer", width: "400", host: "promo-conflict" });
+  await expect(sidebar.getByTestId("ag-operation-banner")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-changes-conflicts-file-greeting.txt")).toBeVisible();
+  await sidebar.getByTestId("ag-changes-conflicts-file-greeting.txt").click();
+  await expect(mainWindow.getByTestId("ag-diff-panel")).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-conflict-ours-label")).toBeVisible();
+  await expect(mainWindow.getByTestId("ag-conflict-theirs-label")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-conflict.png") });
+
+  // 6. Simplified Chinese light theme balanced 3-column layout (1440x874 light).
+  await go(1440, 874, { lang: "zh-CN", theme: "light", host: "promo-zh-light" });
+  await expect(page.getByTestId("ag-graph-list")).toBeVisible();
+  await expect(page.getByTestId("ag-nav-stash-0")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-zh-CN-light.png") });
+
+  // 7. Safety settings top section (1024x560 dark).
+  await go(1024, 560, { lang: "en", theme: "dark", screen: "settings", host: "promo-safety" });
+  await expect(page.getByTestId("preview-settings")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-safety.png") });
+
+  // 8. Phone-width light-theme Changes tab with rich file/folder icons (390x576 light).
+  await go(390, 576, { lang: "en", theme: "light", host: "promo-narrow" });
+  await expect(page.getByTestId("ag-changes-staged-file-src/app.js")).toBeVisible();
+  await expect(page.getByTestId("ag-changes-unstaged-file-README.md")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: join(SCREENSHOTS, "promo-narrow.png") });
+
+  expect(problems).toEqual([]);
+});
+
 test("the host going offline shows a banner and coming back clears it", async ({ page }) => {
   const problems = watchProblems(page);
   await open(page);
