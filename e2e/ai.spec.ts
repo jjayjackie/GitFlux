@@ -107,7 +107,53 @@ test("ai: follows zh-CN UI locale when generating commit messages", async ({ pag
   expect(problems).toEqual([]);
 });
 
-test("contributions: registers workspace row badge and uses three-node branch glyphs", async ({ page }) => {
+test("ai: Alt+G from narrow Graph tab switches to Changes and triggers generation", async ({ page }) => {
+  const problems = watchProblems(page);
+  await page.setViewportSize({ width: 480, height: 844 });
+  await page.goto(
+    `/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", aiFixture: "1", host: "e2e-ai-narrow-cmd" }).toString()}`,
+  );
+  await expect(page.getByTestId("ag-shell")).toBeVisible();
+  await expect(page.getByTestId("ag-narrow-tabs")).toBeVisible();
+
+  await page.getByTestId("ag-narrow-tabs-graph").click();
+  await expect(page.getByTestId("ag-narrow-graph")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-bar")).toHaveCount(0);
+
+  await page.keyboard.press("Alt+g");
+  await expect(page.getByTestId("ag-narrow-changes")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-bar")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  expect(problems).toEqual([]);
+});
+
+test("ai: checks content fingerprint before applying and confirms when diff changed", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-stale");
+
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion-stale")).toHaveCount(0);
+
+  // Simulate an external in-place edit to the same file changing the server content fingerprint.
+  await page.route("**/rpc/e2e-ai-stale/git.ai.commit-context", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+    if (body.ok && body.value) {
+      body.value.fingerprint = "mutated-fingerprint-after-generation";
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
+  await page.getByTestId("ag-ai-apply").click();
+  await expect(page.getByTestId("ag-ai-suggestion-stale")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-stale-confirm")).toBeVisible();
+  await page.getByTestId("ag-ai-stale-confirm-confirm").click();
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue(/feat\(app\): update staged changes/);
+  expect(problems).toEqual([]);
+});
+
+test("contributions and icon geometry: workspace badge, unified branch codicons, and unclipped ref pills", async ({ page }) => {
   const problems = watchProblems(page);
   await openAi(page, "e2e-ai-contrib");
 
@@ -119,5 +165,45 @@ test("contributions: registers workspace row badge and uses three-node branch gl
   });
   expect(registered?.workspaceRowBadges).toContain("gitflux-status");
   expect(registered?.commands).toContain("generate-commit-message");
+
+  const assertGeometry = async () => {
+    const report = await page.evaluate(() => {
+      const lucideBranchCount = document.querySelectorAll("svg.lucide-git-branch").length;
+      const checkContained = (container: Element, minSize: number) => {
+        const svg = container.querySelector("svg");
+        if (!svg) return { ok: false, reason: "missing svg" };
+        const vb = svg.getAttribute("viewBox");
+        const c = container.getBoundingClientRect();
+        const s = svg.getBoundingClientRect();
+        const contained = s.left >= c.left - 1 && s.top >= c.top - 1 && s.right <= c.right + 1 && s.bottom <= c.bottom + 1;
+        return {
+          ok: vb === "0 0 16 16" && s.width >= minSize && s.height >= minSize && contained,
+          vb,
+          width: s.width,
+          height: s.height,
+          contained,
+        };
+      };
+      const branchBtn = document.querySelector('[data-testid="ag-toolbar-branch-button"]');
+      const branchCheck = branchBtn ? checkContained(branchBtn, 12) : { ok: false, reason: "missing branch button" };
+      const pills = [...document.querySelectorAll('[data-testid="ag-graph-list"] [data-testid$="-refs"] [role="button"]')];
+      const pillChecks = pills.map((pill) => checkContained(pill, 9));
+      return { lucideBranchCount, branchCheck, pillCount: pills.length, pillChecks };
+    });
+    expect(report.lucideBranchCount).toBe(0);
+    expect(report.branchCheck.ok).toBe(true);
+    expect(report.pillCount).toBeGreaterThan(0);
+    for (const pill of report.pillChecks) expect(pill.ok).toBe(true);
+  };
+
+  await expect(page.locator('[data-testid="ag-graph-list"] [data-testid$="-refs"] [role="button"]').first()).toBeVisible();
+  await assertGeometry();
+
+  // Verify the same icon and ref-pill geometry at narrow width.
+  await page.setViewportSize({ width: 480, height: 844 });
+  await expect(page.getByTestId("ag-narrow-tabs")).toBeVisible();
+  await page.getByTestId("ag-narrow-tabs-graph").click();
+  await expect(page.locator('[data-testid="ag-graph-list"] [data-testid$="-refs"] [role="button"]').first()).toBeVisible();
+  await assertGeometry();
   expect(problems).toEqual([]);
 });
