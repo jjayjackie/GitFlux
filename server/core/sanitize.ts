@@ -81,6 +81,7 @@ const TS_TYPE_UNION =
   /^(?:string|number|boolean|null|undefined|unknown|never|any|void)(?:[ \t]*\|[ \t]*(?:string|number|boolean|null|undefined|unknown|never|any|void))*$/i;
 
 type QuoteDelimiter = '"""' | "'''" | '"' | "'" | "`";
+export type RedactMode = "config" | "code";
 
 function indentInfo(body: string): { width: number; ws: string } {
   let width = 0;
@@ -229,11 +230,12 @@ function hasIndentedPlainContinuation(
 }
 
 /**
- * Forward-only scan of quoted / triple-quoted credential assignments in a single line (or the tail remaining after
- * a closing multiline quote), including optional YAML tags/anchors. Redacts closed quoted values immediately when
- * recognized and reports `enteredQuote` if an unclosed quoted credential begins on this slice.
+ * Forward-only scan of credential assignments in a single line (or the tail remaining after a closing multiline quote),
+ * including optional YAML tags/anchors. Handles BOTH quoted/triple-quoted values (redacting closed values immediately
+ * and reporting `enteredQuote` when unclosed) AND unquoted flow-mapping credential values (e.g. YAML flow mappings
+ * `{ client_secret: "a\n b", api_key: unquoted_secret, public: keep }`).
  */
-function scanQuotedAssignments(input: string): { text: string; enteredQuote: QuoteDelimiter | null } {
+function scanLineAssignments(input: string, mode: RedactMode): { text: string; enteredQuote: QuoteDelimiter | null } {
   SECRET_ASSIGNMENT_RE.lastIndex = 0;
   let working = input;
   let aMatch = SECRET_ASSIGNMENT_RE.exec(working);
@@ -241,23 +243,47 @@ function scanQuotedAssignments(input: string): { text: string; enteredQuote: Quo
     const afterOp = aMatch.index + aMatch[0].length;
     const { pos: qStart } = skipYamlNodeProperties(working, afterOp, false);
     const quote = readQuoteAt(working, qStart);
-    if (!quote) {
-      SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
+    if (quote) {
+      const valStart = qStart + quote.length;
+      const closeIdx = findClosingQuoteIndex(working, valStart, quote);
+      if (closeIdx === -1) {
+        return { text: `${working.slice(0, valStart)}${MASK}`, enteredQuote: quote };
+      }
+      const inner = working.slice(valStart, closeIdx);
+      if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+        working = `${working.slice(0, valStart)}${MASK}${quote}${working.slice(closeIdx + quote.length)}`;
+        SECRET_ASSIGNMENT_RE.lastIndex = valStart + MASK.length + quote.length;
+      } else {
+        SECRET_ASSIGNMENT_RE.lastIndex = closeIdx + quote.length;
+      }
       aMatch = SECRET_ASSIGNMENT_RE.exec(working);
       continue;
     }
-    const valStart = qStart + quote.length;
-    const closeIdx = findClosingQuoteIndex(working, valStart, quote);
-    if (closeIdx === -1) {
-      return { text: `${working.slice(0, valStart)}${MASK}`, enteredQuote: quote };
+
+    // Unquoted scalar after `key:` / `key=` (e.g. YAML flow mapping entry on a closing line).
+    if (mode === "config" && qStart < working.length) {
+      const first = working[qStart]!;
+      if (first !== "{" && first !== "[" && first !== "}" && first !== "]" && first !== "," && first !== ";" && first !== ")" && first !== "#") {
+        let endIdx = qStart;
+        while (endIdx < working.length) {
+          const ch = working[endIdx]!;
+          if (ch === "," || ch === "}" || ch === "]" || ch === "\r" || ch === "\n") break;
+          if (ch === "#" && endIdx > qStart && (working[endIdx - 1] === " " || working[endIdx - 1] === "\t")) break;
+          endIdx++;
+        }
+        let valEnd = endIdx;
+        while (valEnd > qStart && (working[valEnd - 1] === " " || working[valEnd - 1] === "\t")) valEnd--;
+        const trimmed = working.slice(qStart, valEnd).trim();
+        if (trimmed.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
+          working = `${working.slice(0, qStart)}${MASK}${working.slice(valEnd)}`;
+          SECRET_ASSIGNMENT_RE.lastIndex = qStart + MASK.length;
+          aMatch = SECRET_ASSIGNMENT_RE.exec(working);
+          continue;
+        }
+      }
     }
-    const inner = working.slice(valStart, closeIdx);
-    if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
-      working = `${working.slice(0, valStart)}${MASK}${quote}${working.slice(closeIdx + quote.length)}`;
-      SECRET_ASSIGNMENT_RE.lastIndex = valStart + MASK.length + quote.length;
-    } else {
-      SECRET_ASSIGNMENT_RE.lastIndex = closeIdx + quote.length;
-    }
+
+    SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
     aMatch = SECRET_ASSIGNMENT_RE.exec(working);
   }
   return { text: working, enteredQuote: null };
@@ -266,12 +292,14 @@ function scanQuotedAssignments(input: string): { text: string; enteredQuote: Quo
 /**
  * Linear-time 1-to-1 line-preserving multiline secret redactor covering:
  * - YAML block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2`, optional tags/anchors/comments),
- * - YAML plain-scalar continuations across blank lines (YAML 1.2.2 folding rules) and multi-word single-line YAML scalars,
- * - Single-line and multiline quoted/triple-quoted credential values (including after YAML tags/anchors and on closing lines),
+ * - YAML plain-scalar continuations across blank lines (YAML 1.2.2 folding rules) and single-line YAML scalars
+ *   (including spaces and punctuation such as parentheses, semicolons, and commas in config/YAML mode),
+ * - Single-line and multiline quoted/triple-quoted credential values (including after YAML tags/anchors and
+ *   both quoted & unquoted follow-on credentials on closing lines),
  * - Unterminated values truncated at EOF/clip boundaries.
  * Always returns an array of the exact same length as `rawLines`.
  */
-function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): string[] {
+function redactMultilineLines(rawLines: readonly string[], isDiff: boolean, mode: RedactMode): string[] {
   const outLines: string[] = [];
 
   type MultilineState =
@@ -327,7 +355,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
       const closeIdx = findClosingQuoteIndex(body, 0, state.quote);
       if (closeIdx !== -1) {
         const tail = body.slice(closeIdx + state.quote.length);
-        const scannedTail = scanQuotedAssignments(tail);
+        const scannedTail = scanLineAssignments(tail, mode);
         outLines.push(`${marker}${ws}${MASK}${state.quote}${scannedTail.text}${cr}`);
         state = scannedTail.enteredQuote
           ? { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker }
@@ -357,7 +385,8 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
         state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
         continue;
       }
-      if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest) && !/[{}[\]();]/.test(rest)) {
+      const isCodePunctuation = mode === "code" && (/[{}[\]();]/.test(rest) || rest.trim().endsWith(","));
+      if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest) && !isCodePunctuation) {
         const trimmed = rest.trim();
         if (!SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
           if (nextIsIndented) {
@@ -365,9 +394,9 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
             state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
             continue;
           }
-          // Mask complete single-line YAML plain scalars (including multi-word passphrases with spaces)
-          // while skipping JS/TS object literal properties ending with `,`.
-          if (!trimmed.endsWith(",") && trimmed.length >= 4) {
+          // In YAML/config mode mask the complete single-line scalar (including spaces, parentheses, semicolons,
+          // and commas); JS/TS object/statement punctuation exceptions apply only in `mode === "code"`.
+          if (trimmed.length >= 4) {
             outLines.push(`${marker}${body.slice(0, valStart)}${MASK}${cr}`);
             continue;
           }
@@ -375,7 +404,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
       }
     }
 
-    const scanned = scanQuotedAssignments(body);
+    const scanned = scanLineAssignments(body, mode);
     if (scanned.enteredQuote) {
       outLines.push(`${marker}${scanned.text}${cr}`);
       state = { kind: "quoted", quote: scanned.enteredQuote, sourceMarker: marker };
@@ -424,8 +453,9 @@ function redactSingleLine(line: string): string {
  * Scans a single file from line 1 (PEM private keys, YAML block/plain scalars, multiline & single-line quotes,
  * tokens, URLs) and returns an array with the exact same line count as `lines`.
  */
-export function redactFileLines(lines: readonly string[]): string[] {
+export function redactFileLines(lines: readonly string[], options?: { mode?: RedactMode }): string[] {
   if (lines.length === 0) return [];
+  const mode: RedactMode = options?.mode ?? "config";
   const pemSafe: string[] = [];
   let inPem = false;
   for (const line of lines) {
@@ -439,19 +469,20 @@ export function redactFileLines(lines: readonly string[]): string[] {
       pemSafe.push(line);
     }
   }
-  return redactMultilineLines(pemSafe, false).map(redactSingleLine);
+  return redactMultilineLines(pemSafe, false, mode).map(redactSingleLine);
 }
 
 /**
  * Stricter outbound redaction for file contents and diffs sent to an AI provider: covers everything in `redact()`
  * plus PEM private key blocks, JWTs, cloud/payment tokens, and JSON/YAML/TOML/env credential assignments.
  */
-export function redactContent(text: string): string {
+export function redactContent(text: string, options?: { mode?: RedactMode }): string {
   if (text === "") return text;
+  const mode: RedactMode = options?.mode ?? "config";
   let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
   out = out.replace(PEM_UNTERMINATED, `[REDACTED PRIVATE KEY ${MASK}]`);
   const isDiff = /^(?:diff --git |@@ |--- [^\n]+\n\+\+\+ )/m.test(out);
-  return redactMultilineLines(out.split("\n"), isDiff).map(redactSingleLine).join("\n");
+  return redactMultilineLines(out.split("\n"), isDiff, mode).map(redactSingleLine).join("\n");
 }
 
 /** A remote's URL as it may be shown: without a password or token, in its user part or its query. */

@@ -311,7 +311,9 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
             scopeOnly: false,
           });
           if (!isStillValid()) return;
-          if (latest.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
+          if (!latest.fingerprint || !target.fingerprint) {
+            verifyFailed = true;
+          } else if (latest.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
             stale = true;
             setVerifiedStale(true);
           }

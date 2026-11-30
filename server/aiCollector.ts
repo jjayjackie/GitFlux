@@ -26,7 +26,7 @@ import type { AiCommitScope } from "../shared/settings.ts";
 import type { PromptFileEntry } from "./aiPrompt.ts";
 import { GitError, isGitError } from "./core/errors.ts";
 import type { GitTools } from "./core/exec.ts";
-import { redactContent, redactFileLines } from "./core/sanitize.ts";
+import { redactContent, redactFileLines, type RedactMode } from "./core/sanitize.ts";
 import { resolveInside } from "./core/validate.ts";
 import { parseStatusRecords, readPorcelain } from "./repo.ts";
 
@@ -168,15 +168,21 @@ function parseNumstatZ(output: string): Map<string, { additions?: number; deleti
   return stats;
 }
 
-/** Streams one file's literal-path unified diff up to `charCap`, stopping git early if the file is huge. */
+const CODE_SOURCE_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|go|rs|java|kt|kts|swift|c|cc|cpp|cxx|h|hpp|cs|rb|php|scala|dart|zig|lua|sh|bash|zsh|ps1|sql|graphql|gql|css|scss|less|html|vue|svelte)$/i;
+
+function redactModeForPath(repoPath: string): RedactMode {
+  return CODE_SOURCE_EXT_RE.test(repoPath) ? "code" : "config";
+}
+
 /** Clips already-redacted text cleanly to `cap` (preferring a newline boundary) and re-redacts any split edge. */
-function clipRedactedText(rawText: string, cap: number): { text: string; clipped: boolean } {
-  const safe = redactContent(rawText);
+function clipRedactedText(rawText: string, cap: number, mode: RedactMode = "config"): { text: string; clipped: boolean } {
+  const safe = redactContent(rawText, { mode });
   if (safe.length <= cap) return { text: safe, clipped: false };
   const slice = safe.slice(0, cap);
   const lastNewline = slice.lastIndexOf("\n");
   const bounded = lastNewline > Math.floor(cap / 2) ? slice.slice(0, lastNewline) : slice;
-  return { text: redactContent(bounded), clipped: true };
+  return { text: redactContent(bounded, { mode }), clipped: true };
 }
 
 type DiffSideSpec = { kind: "empty" } | { kind: "revision"; rev: string } | { kind: "worktree" };
@@ -210,6 +216,7 @@ async function scanDiffSide(
     return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: false };
   }
   if (side.kind === "worktree") {
+    const mode = redactModeForPath(repoPath);
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
     if (opened.kind === "missing") {
       return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: false };
@@ -218,7 +225,7 @@ async function scanDiffSide(
       const target = await readlink(opened.abs).catch(() => null);
       if (target === null) return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
       const rawLines = [target];
-      return { rawLines, redactedLines: redactFileLines(rawLines), verifiedLineCount: 1, failed: false };
+      return { rawLines, redactedLines: redactFileLines(rawLines, { mode }), verifiedLineCount: 1, failed: false };
     }
     if (opened.kind !== "file") {
       return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
@@ -236,7 +243,7 @@ async function scanDiffSide(
       }
       const text = buf.subarray(0, offset).toString("utf8");
       const rawLines = text === "" ? [] : text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
-      const redactedLines = redactFileLines(rawLines);
+      const redactedLines = redactFileLines(rawLines, { mode });
       const verifiedLineCount = complete ? rawLines.length : Math.max(0, rawLines.length - 1);
       return { rawLines, redactedLines, verifiedLineCount, failed: false };
     } catch {
@@ -246,6 +253,7 @@ async function scanDiffSide(
     }
   }
 
+  const mode = redactModeForPath(repoPath);
   const rawLines: string[] = [];
   let totalBytes = 0;
   try {
@@ -271,7 +279,7 @@ async function scanDiffSide(
       return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
     }
   }
-  const redactedLines = redactFileLines(rawLines);
+  const redactedLines = redactFileLines(rawLines, { mode });
   return { rawLines, redactedLines, verifiedLineCount: rawLines.length, failed: false };
 }
 
@@ -416,6 +424,10 @@ async function streamFilePatch(
   ];
   const readBudget = charCap + 2_048;
   const lines: string[] = [];
+  // Daemon-local digest of EVERY streamed line (including `index` and any line tripping `readBudget`) so edits
+  // inside omitted or long-line truncated hunks still produce a distinct local fingerprint.
+  const rawPatchHash = createHash("sha1");
+  let sawAnyLine = false;
   let chars = 0;
   let clipped = false;
   try {
@@ -427,6 +439,9 @@ async function streamFilePatch(
       signal,
       onRecord: (rawLine) => {
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        sawAnyLine = true;
+        rawPatchHash.update(line);
+        rawPatchHash.update("\n");
         if (line.startsWith("index ") && lines.length <= 2) return true;
         const nextChars = chars + line.length + 1;
         if (nextChars > readBudget) {
@@ -446,11 +461,10 @@ async function streamFilePatch(
       throw error;
     }
   }
-  if (lines.length === 0) return { text: "", truncated: clipped, rawDigest: "" };
-  // Daemon-local digest of the bounded raw streamed patch (never sent to the model) so same-length edits
-  // inside omitted hunks still invalidate stale suggestions on Apply.
-  const rawDigest = createHash("sha1").update(lines.join("\n")).digest("hex");
+  const rawDigest = sawAnyLine ? rawPatchHash.digest("hex") : "";
+  if (lines.length === 0) return { text: "", truncated: clipped, rawDigest };
 
+  const mode = redactModeForPath(entry.path);
   let safeText: string;
   let omittedHunk = false;
   const isCombinedOrConflict = entry.status === "U" || lines.some((line) => COMBINED_DIFF_LINE.test(line));
@@ -468,13 +482,13 @@ async function streamFilePatch(
     omittedHunk = rebuilt.omittedHunk;
     safeText = rebuilt.lines.join("\n").trimEnd();
   } else if (lines.every((line) => SAFE_METADATA_DIFF_LINE.test(line))) {
-    safeText = lines.map((line) => redactContent(line)).join("\n").trimEnd();
+    safeText = lines.map((line) => redactContent(line, { mode })).join("\n").trimEnd();
   } else {
     omittedHunk = true;
     safeText = `diff --git a/${entry.from ?? entry.path} b/${entry.path}\n... [hunk omitted: combined or unverified diff format]`;
   }
   if (!safeText) return { text: "", truncated: clipped || omittedHunk, rawDigest };
-  const result = clipRedactedText(safeText, charCap);
+  const result = clipRedactedText(safeText, charCap, mode);
   return { text: result.text, truncated: clipped || omittedHunk || result.clipped, rawDigest };
 }
 
@@ -782,10 +796,13 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   fingerprintHash.update(`${resolvedScope}\0${status.head ?? ""}\0${status.branch ?? ""}\0${options.includeUntrackedContent ? "1" : "0"}\0`);
   fingerprintHash.update(rawHashOut.stdout);
 
-  // Hash bounded file contents (and exact symlink targets) for working-tree files where `git diff --raw` prints
-  // 0000... so same-size edits with preserved mtime and symlink target changes always produce a fresh fingerprint.
-  const FINGERPRINT_SAMPLE_BYTES = Math.max(BINARY_SNIFF_BYTES, AI_FILE_MAX_CHARS * 2);
-  const FINGERPRINT_TAIL_BYTES = 4_096;
+  // Stream-hash complete working-tree file contents (and exact symlink targets) through the verified O_NOFOLLOW
+  // descriptor where `git diff --raw` prints 0000..., so same-length edits anywhere in a file (even in the middle
+  // of lines longer than the patch read budget) invalidate stale suggestions. Files over 32 MiB mark the fingerprint
+  // incomplete (`""`) so Apply prompts for explicit confirmation instead of silently trusting a partial sample.
+  const FINGERPRINT_FULL_HASH_MAX_BYTES = 32 * 1024 * 1024;
+  const FINGERPRINT_CHUNK_BYTES = 64 * 1024;
+  let fingerprintIncomplete = false;
   const contentFingerprint = async (repoPath: string): Promise<string> => {
     remainingMs();
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
@@ -798,22 +815,24 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     if (opened.kind !== "file") return "other";
     const { fd, stat: info } = opened;
     try {
+      if (info.size > FINGERPRINT_FULL_HASH_MAX_BYTES) {
+        fingerprintIncomplete = true;
+        return "oversized";
+      }
       const hash = createHash("sha1");
       hash.update(`${info.size}:`);
-      const headLen = Math.min(info.size, FINGERPRINT_SAMPLE_BYTES);
-      if (headLen > 0) {
-        const buf = Buffer.alloc(headLen);
-        const { bytesRead } = await fd.read(buf, 0, headLen, 0);
+      const buf = Buffer.allocUnsafe(Math.min(Math.max(info.size, 1), FINGERPRINT_CHUNK_BYTES));
+      let offset = 0;
+      while (offset < info.size) {
+        const toRead = Math.min(buf.length, info.size - offset);
+        const { bytesRead } = await fd.read(buf, 0, toRead, offset);
+        if (bytesRead <= 0) break;
         hash.update(buf.subarray(0, bytesRead));
-      }
-      if (info.size > FINGERPRINT_SAMPLE_BYTES) {
-        const tailLen = Math.min(FINGERPRINT_TAIL_BYTES, info.size - FINGERPRINT_SAMPLE_BYTES);
-        const tailBuf = Buffer.alloc(tailLen);
-        const { bytesRead } = await fd.read(tailBuf, 0, tailLen, info.size - tailLen);
-        hash.update(tailBuf.subarray(0, bytesRead));
+        offset += bytesRead;
       }
       return `F:${info.size}:${hash.digest("hex")}`;
     } catch {
+      fingerprintIncomplete = true;
       return "unreadable";
     } finally {
       await fd.close().catch(() => {});
@@ -922,7 +941,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
           continue;
         }
         const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
-        const bounded = clipRedactedText(preview.content, cap);
+        const bounded = clipRedactedText(preview.content, cap, redactModeForPath(entry.path));
         const clipped = bounded.clipped ? `${bounded.text}\n... [truncated]` : bounded.text;
         if (bounded.clipped) truncated = true;
         const formatted = [
@@ -975,7 +994,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     branch: status.branch,
     head: status.head,
     resolvedScope,
-    fingerprint: fingerprintHash.digest("hex"),
+    fingerprint: fingerprintIncomplete ? "" : fingerprintHash.digest("hex"),
     hasChanges: allEntries.length > 0,
     totalFiles: allEntries.length,
     stagedCount: status.staged.length > 0 ? status.staged.length : stagedCount,

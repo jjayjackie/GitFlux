@@ -226,6 +226,17 @@ test("ai: confirms before applying when context validation fails despite cached 
   await expect(page.getByTestId("ag-ai-stale-confirm")).toHaveCount(0);
   await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
 
+  // Also confirm when the daemon returns an empty/incomplete fingerprint (e.g. >32 MiB worktree file).
+  await page.unroute("**/rpc/e2e-ai-apply-error/git.ai.commit-context");
+  await page.route("**/rpc/e2e-ai-apply-error/git.ai.commit-context", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+    if (body.ok && body.value) {
+      body.value.fingerprint = "";
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
   await page.getByTestId("ag-ai-apply").click();
   await expect(page.getByTestId("ag-ai-stale-confirm")).toBeVisible();
   await page.getByTestId("ag-ai-stale-confirm-confirm").click();

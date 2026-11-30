@@ -347,6 +347,44 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(cpOut.includes('public_closing: "KEEP_CLOSING_PUBLIC"'));
   assert.ok(cpOut.includes("public_after_pass: KEEP_AFTER_PASS"));
   assert.equal(redactContent(cpOut), cpOut, "closing-line and passphrase redaction must be idempotent");
+
+  // YAML passphrases with parentheses, semicolons, and trailing commas + unquoted second credential on closing line
+  // in YAML flow mapping (config mode vs code mode).
+  const yamlPunctAndFlow = [
+    "service:",
+    "  password: my (parenthesized); passphrase,",
+    "  public_after_punct: KEEP_AFTER_PUNCT",
+    "flow: {",
+    '  client_secret: "FLOW_LINE_1_SECRET',
+    '    FLOW_LINE_2_SECRET", api_key: UNQUOTED_FLOW_SECOND_SECRET, public_flow: KEEP_FLOW_PUBLIC',
+    "}",
+  ].join("\n");
+  const punctOut = redactContent(yamlPunctAndFlow, { mode: "config" });
+  for (const leaked of [
+    "parenthesized",
+    "passphrase",
+    "FLOW_LINE_1_SECRET",
+    "FLOW_LINE_2_SECRET",
+    "UNQUOTED_FLOW_SECOND_SECRET",
+  ]) {
+    assert.equal(punctOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${punctOut}`);
+  }
+  assert.ok(punctOut.includes("public_after_punct: KEEP_AFTER_PUNCT"));
+  assert.ok(punctOut.includes("public_flow: KEEP_FLOW_PUBLIC"));
+  assert.equal(redactContent(punctOut, { mode: "config" }), punctOut, "YAML punctuation and flow redaction must be idempotent");
+
+  // Code mode still preserves JS/TS object property references & call expressions while masking quoted secrets.
+  const tsCode = [
+    "const opts = {",
+    "  password: ctx.password,",
+    "  secret: loadSecret();",
+    '  api_key: "TS_QUOTED_SECRET_999",',
+    "};",
+  ].join("\n");
+  const tsOut = redactContent(tsCode, { mode: "code" });
+  assert.ok(tsOut.includes("password: ctx.password,"));
+  assert.ok(tsOut.includes("secret: loadSecret();"));
+  assert.equal(tsOut.includes("TS_QUOTED_SECRET_999"), false);
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

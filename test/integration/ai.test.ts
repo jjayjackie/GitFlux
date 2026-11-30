@@ -2228,3 +2228,93 @@ test("ai Round 7 hardening: combined conflict diff omission, context-line dual-r
     plugin.stop();
   }
 });
+
+test("ai Round 8 hardening: YAML punctuation passphrases (tracked & untracked), unquoted closing-line flow credential, and long-line (>readBudget) worktree Apply staleness", async (t) => {
+  const repo = repository(t);
+  const longLineHalf = "x".repeat(10_000);
+  repo.write("config/tracked-punct.yaml", "service:\n  name: demo\n");
+  repo.write("data/longline.txt", `${longLineHalf}LONG_LINE_BASE_0000${longLineHalf}\n`);
+  repo.commit("seed");
+
+  // 1. P0 #1: Tracked AND opted-in untracked YAML files with unquoted passphrases containing parentheses, semicolons,
+  //    and trailing commas, alongside adjacent public fields.
+  repo.write(
+    "config/tracked-punct.yaml",
+    [
+      "service:",
+      "  name: demo",
+      "  password: my (tracked-paren); passphrase,",
+      "  public_tracked: KEEP_TRACKED_PUBLIC",
+    ].join("\n") + "\n",
+  );
+  // 2. P0 #1 + P0 #2: Untracked YAML with punctuated passphrase + flow mapping whose closing line carries an
+  //    UNQUOTED second `api_key` credential alongside an adjacent public field.
+  repo.write(
+    "config/untracked-flow.yaml",
+    [
+      "service:",
+      "  password: my (untracked-paren); secret,",
+      "  public_untracked: KEEP_UNTRACKED_PUBLIC",
+      "flow: {",
+      '  client_secret: "FLOW_HEAD_SECRET_111',
+      '    FLOW_TAIL_SECRET_222", api_key: UNQUOTED_CLOSING_FLOW_KEY_888, public_flow: KEEP_FLOW_PUBLIC',
+      "}",
+    ].join("\n") + "\n",
+  );
+  // 3. P1: Single line > 20,000 chars (well beyond patch readBudget = AI_FILE_MAX_CHARS + 2048 and head/tail samples).
+  const longLinePath = join(repo.cwd, "data", "longline.txt");
+  repo.write("data/longline.txt", `${longLineHalf}LONG_LINE_VER_AAAA${longLineHalf}\n`);
+  const fixedStat = statSync(longLinePath);
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub1 = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r8-1",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub1.done;
+    const result1 = sub1.events.find((e) => e.type === "result");
+    assert.ok(result1 && result1.type === "result");
+    const generatedFingerprint = result1.fingerprint;
+    assert.ok(generatedFingerprint.length > 0);
+
+    const prompt1 = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "tracked-paren",
+      "passphrase",
+      "untracked-paren",
+      "FLOW_HEAD_SECRET_111",
+      "FLOW_TAIL_SECRET_222",
+      "UNQUOTED_CLOSING_FLOW_KEY_888",
+    ]) {
+      assert.equal(prompt1.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    assert.ok(prompt1.includes("KEEP_TRACKED_PUBLIC"));
+    assert.ok(prompt1.includes("KEEP_UNTRACKED_PUBLIC"));
+    assert.ok(prompt1.includes("KEEP_FLOW_PUBLIC"));
+
+    // Mutate the exact middle (char ~10,000) of the >20,000-char line with identical length AND preserved mtime,
+    // then run the exact `aiCommitContextRpc` check that `AiCommitBar.applySuggestion()` uses on Apply.
+    repo.write("data/longline.txt", `${longLineHalf}LONG_LINE_VER_BBBB${longLineHalf}\n`);
+    utimesSync(longLinePath, fixedStat.atime, fixedStat.mtime);
+    const applyCheck = await plugin.call(aiCommitContextRpc, {
+      cwd: repo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+    assert.notEqual(
+      applyCheck.fingerprint,
+      generatedFingerprint,
+      "same-length mtime-preserved edit in the middle of a >readBudget line must invalidate Apply fingerprint",
+    );
+  } finally {
+    plugin.stop();
+  }
+});
