@@ -212,7 +212,7 @@ function createPreviewFixturePaseo() {
         const ticketMatch = /TICKET-\d+/.exec(prompt);
         const scopeMatch = /scope:\s*([a-z]+)/i.exec(prompt);
         const scope = scopeMatch ? scopeMatch[1].toLowerCase() : "staged";
-        const isZh = /Write the commit message in Simplified Chinese/i.test(prompt);
+        const isZh = /Simplified Chinese/i.test(prompt);
         const subject = isZh
           ? `feat(app): 更新${scope === "staged" ? "暂存" : "工作区"}变更`
           : `feat(app): update ${scope} changes`;
