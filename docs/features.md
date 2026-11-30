@@ -36,15 +36,16 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
   staged only, commit all (staging everything first), amend, add a sign-off, commit and push, commit and sync.
   Amending a commit that is already pushed asks first, since it then needs a force push. Hooks always run. ⌘Enter /
   Ctrl+Enter commits.
-- **AI commit message generation.** An inline AI bar inside the composer generates commit messages through Paseo's
-  `claude` provider or any custom Paseo provider extending `claude` (including slash-separated custom model IDs and
-  thinking effort options), where tool denial, non-managed hook suppression, and single-model execution are verified on
-  Paseo 0.18.1+ (organization-managed Claude policy hooks follow Claude Code's documented precedence). A scope selector
-  lets you explicitly choose **Auto** (staged changes when present, otherwise all changes), **Staged**, **All**, or
-  **Unstaged** changes. You can inject custom prompt instructions (prefixes, ticket tags, tone, team conventions), pick
-  style (`Conventional`, `Concise`, `Detailed`) and language (`Follow UI`, `English`, `简体中文`), cancel in-flight
-  generations, and review suggestions in a non-destructive preview card before applying. Sensitive files (`.env`, keys,
-  credentials) are withheld and diff evidence is redacted and isolated from instructions. Alt+G triggers generation.
+- **AI commit message generation.** An inline AI bar inside the composer generates commit messages through any enabled
+  Paseo provider on the host — built-in (`Claude`, `Codex`, `Copilot`, `Oh My Pi`, `OpenCode`, `Pi`), plugin
+  (`Antigravity`, `Muse Code`, and other ACP/plugin providers), or custom/derived providers (including slash-separated
+  custom model IDs and thinking effort options) — using per-adapter read-only/restricted launch options on Paseo
+  0.18.1+. A scope selector lets you explicitly choose **Auto** (staged changes when present, otherwise all changes),
+  **Staged**, **All**, or **Unstaged** changes. You can inject custom prompt instructions (prefixes, ticket tags, tone,
+  team conventions), pick style (`Conventional`, `Concise`, `Detailed`) and language (`Follow UI`, `English`,
+  `简体中文`), cancel in-flight generations, and review suggestions in a non-destructive preview card before applying.
+  Sensitive files (`.env`, keys, credentials) are withheld and diff evidence is redacted and isolated from instructions.
+  Alt+G triggers generation.
 - **Operations under way.** During a merge, rebase, cherry-pick or revert, a banner says what is happening (step 3 of
   7, the commit being applied) with Continue, Skip and Abort. Continue waits until no file is in conflict; Abort says
   what it discards and takes a snapshot first.

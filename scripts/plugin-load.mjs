@@ -359,6 +359,8 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
   }
   log(`verified real Paseo ProviderRegistry + Claude adapter CLI isolation on Paseo ${options.paseoVersion}`);
 
+  await verifyMultiProviderSchemasAndContracts(prefix, strict, registryMod, claudeOptionsMod, noopLogger);
+
   // 2. Live recording-endpoint verification with real `@anthropic-ai/claude-code` CLI (on strict Paseo 0.18.1 job):
   //    starts a local mock Anthropic `/v1/messages` server + real `UserPromptSubmit` hook trap, executes a full turn
   //    through Paseo's real `ProviderRegistry` with nonempty host `options.settings` for both `claude` and derived
@@ -651,6 +653,177 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
     await new Promise((resolveClose) => mockServer.close(() => resolveClose(undefined)));
     await registryMod.shutdownAgentClients(Object.values(liveClients), noopLogger).catch(() => {});
     await registryMod.shutdownAgentClients(Object.values(registryClients), noopLogger).catch(() => {});
+  }
+}
+
+/**
+ * Verifies GitFlux's per-adapter commit-generation options, modes, and `toolPolicy` gating against the real installed
+ * Paseo server Zod `.strict()` schemas and `ProviderRegistry.applyToolPolicy` contracts across all built-in, derived,
+ * ACP, and plugin provider families.
+ */
+async function verifyMultiProviderSchemasAndContracts(prefix, strict, registryMod, claudeOptionsMod, noopLogger) {
+  const codexOptionsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/codex/options.js");
+  const opencodeOptionsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/opencode/options.js");
+  const acpOptionsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/acp-options.js");
+  const ompConfigPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/omp/provider-config.js");
+  if (!codexOptionsPath || !opencodeOptionsPath || !acpOptionsPath || !ompConfigPath) {
+    const missing = `codex=${Boolean(codexOptionsPath)} opencode=${Boolean(opencodeOptionsPath)} acp=${Boolean(acpOptionsPath)} omp=${Boolean(ompConfigPath)}`;
+    if (strict) throw new Error(`Could not locate real Paseo multi-provider option modules (${missing})`);
+    log(`skipping real multi-provider schema check on Paseo ${options.paseoVersion} (${missing})`);
+    return;
+  }
+
+  const [providerOptionsMod, codexOptionsMod, opencodeOptionsMod, acpOptionsMod, ompConfigMod] = await Promise.all([
+    import(pathToFileURL(join(root, "server", "aiProviderOptions.ts")).href),
+    import(pathToFileURL(codexOptionsPath).href),
+    import(pathToFileURL(opencodeOptionsPath).href),
+    import(pathToFileURL(acpOptionsPath).href),
+    import(pathToFileURL(ompConfigPath).href),
+  ]);
+
+  const { buildProviderCommitLaunch, resolveAdapterFamily } = providerOptionsMod;
+
+  const providerOverrides = {
+    "claude-limited": { extends: "claude", label: "Claude Limited" },
+    "codex-limited": {
+      extends: "codex",
+      label: "Codex Limited",
+      options: {
+        sandbox_mode: "workspace-write",
+        approval_policy: "on-request",
+        features: { network_proxy: { enabled: true }, multi_agent_v2: true },
+      },
+    },
+    "opencode-custom": { extends: "opencode", label: "OpenCode Custom" },
+    "antigravity-acp": { extends: "acp", label: "Antigravity ACP", command: [process.execPath, "-e", ""] },
+  };
+  const configMap = { providerOverrides, providers: {} };
+  const registry = registryMod.buildProviderRegistry(noopLogger, { providerOverrides });
+  const clients = registryMod.createClientsFromRegistry(registry, noopLogger);
+
+  try {
+    const checkProvider = (providerId, modelId, modes, validateSchema) => {
+      const adapter = resolveAdapterFamily(providerId, configMap);
+      const launch = buildProviderCommitLaunch({ adapter, modelId, modes });
+      const entry = registry[providerId];
+      if (entry) {
+        // Must NEVER throw ToolPolicyUnsupportedError on any provider!
+        const withPolicy = entry.applyToolPolicy({ provider: providerId, cwd: scratch }, launch.toolPolicy);
+        assert.equal(withPolicy.provider, providerId);
+        const merged = clients[providerId].effectiveOptions(launch.options);
+        if (validateSchema) validateSchema(merged, launch, adapter);
+      } else if (validateSchema) {
+        validateSchema(launch.options, launch, adapter);
+      }
+    };
+
+    checkProvider("claude", "claude-sonnet-4-6", [{ id: "plan" }, { id: "default" }], (merged, launch) => {
+      claudeOptionsMod.ClaudeProviderOptionsSchema.parse(merged);
+      assert.equal(launch.modeId, "plan");
+      assert.deepEqual(launch.toolPolicy, { preapproved: [] });
+      assert.equal(launch.inlineSystemPrompt, false);
+    });
+    checkProvider("claude-limited", "claude-sonnet-4-6", [{ id: "plan" }, { id: "default" }], (merged, launch) => {
+      claudeOptionsMod.ClaudeProviderOptionsSchema.parse(merged);
+      assert.deepEqual(launch.toolPolicy, { preapproved: [] });
+    });
+    checkProvider("codex", "gpt-5-mini", [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }], (merged, launch) => {
+      const parsed = codexOptionsMod.CodexProviderOptionsSchema.parse(merged);
+      assert.equal(parsed.plan_mode, true);
+      assert.equal(parsed.approval_policy, "never");
+      assert.equal(parsed.sandbox_mode, "read-only");
+      assert.equal(parsed.web_search, "disabled");
+      assert.equal(parsed.features?.multi_agent_v2, false);
+      assert.equal(launch.modeId, "auto");
+      assert.deepEqual(launch.toolPolicy, { preapproved: [] });
+      assert.equal(launch.inlineSystemPrompt, false);
+    });
+    checkProvider("codex-limited", "gpt-6.2-astra", [{ id: "auto" }, { id: "full-access" }], (merged, launch) => {
+      const parsed = codexOptionsMod.CodexProviderOptionsSchema.parse(merged);
+      assert.equal(parsed.sandbox_mode, "read-only");
+      assert.equal(parsed.approval_policy, "never");
+      assert.equal(parsed.features?.multi_agent_v2, false);
+      assert.deepEqual(parsed.features?.network_proxy, { enabled: true }, "must preserve host network_proxy on codex-limited");
+      assert.equal(launch.modeId, "auto");
+      assert.deepEqual(launch.toolPolicy, { preapproved: [] });
+    });
+    checkProvider("opencode", "openai/gpt-5-mini", [{ id: "build" }, { id: "plan" }], (merged, launch) => {
+      const parsed = opencodeOptionsMod.OpenCodeProviderOptionsSchema.parse(merged);
+      assert.equal(parsed.auto_accept, false);
+      assert.equal(parsed.permission, "deny");
+      assert.equal(launch.modeId, "plan");
+      assert.deepEqual(launch.toolPolicy, { preapproved: [] });
+      assert.equal(launch.inlineSystemPrompt, false);
+    });
+    checkProvider("opencode-custom", "proxy/model", [{ id: "build" }], (merged, launch) => {
+      opencodeOptionsMod.OpenCodeProviderOptionsSchema.parse(merged);
+      assert.equal(launch.modeId, undefined);
+      assert.deepEqual(launch.toolPolicy, { preapproved: [] });
+    });
+    checkProvider(
+      "copilot",
+      "gpt-4.1",
+      [
+        { id: "https://agentclientprotocol.com/protocol/session-modes#agent" },
+        { id: "https://agentclientprotocol.com/protocol/session-modes#plan" },
+        { id: "allow-all" },
+      ],
+      (merged, launch) => {
+        const parsed = acpOptionsMod.ACPProviderOptionsSchema.parse(merged);
+        assert.equal(parsed.auto_accept, false);
+        assert.equal(parsed.supportsMcpServers, undefined, "must leave supportsMcpServers unset for co-installed MCP plugins");
+        assert.equal(parsed.clientCapabilities?.terminal, false);
+        assert.equal(launch.modeId, "https://agentclientprotocol.com/protocol/session-modes#plan");
+        assert.equal(launch.toolPolicy, undefined);
+        assert.equal(launch.inlineSystemPrompt, true);
+      },
+    );
+    checkProvider("antigravity-acp", "gemini-2.5-pro", [{ id: "full-access" }, { id: "default" }], (merged, launch) => {
+      acpOptionsMod.ACPProviderOptionsSchema.parse(merged);
+      assert.equal(launch.modeId, "default");
+      assert.equal(launch.toolPolicy, undefined);
+      assert.equal(launch.inlineSystemPrompt, true);
+    });
+    checkProvider("omp", "anthropic/claude-sonnet-4", [{ id: "full" }, { id: "write" }, { id: "ask" }], (merged, launch) => {
+      const parsed = ompConfigMod.OmpProviderOptionsSchema.parse(merged);
+      assert.equal(parsed.fast_mode, false);
+      assert.equal(parsed.smolModel, "anthropic/claude-sonnet-4");
+      assert.equal(parsed.slowModel, "anthropic/claude-sonnet-4");
+      assert.equal(parsed.planModel, "anthropic/claude-sonnet-4");
+      const modeRes = ompConfigMod.resolveOmpLaunchMode(launch.modeId, parsed);
+      assert.equal(modeRes.modeId, "ask");
+      assert.ok(modeRes.extraArgs.includes("always-ask"));
+      assert.equal(launch.toolPolicy, undefined);
+      assert.equal(launch.inlineSystemPrompt, false);
+    });
+    checkProvider("pi", "anthropic/claude-3.5-haiku", [], (_merged, launch) => {
+      assert.equal(launch.options, undefined);
+      assert.equal(launch.modeId, undefined);
+      assert.equal(launch.toolPolicy, undefined);
+      assert.equal(launch.inlineSystemPrompt, false);
+    });
+    checkProvider("muse", "muse-sonnet", [{ id: "onRequest" }, { id: "denyUnmatched" }, { id: "allowAll" }], (opts, launch) => {
+      assert.deepEqual(opts, { sandbox: { enabled: true }, trustWorkspace: false });
+      assert.equal(launch.modeId, "denyUnmatched");
+      assert.equal(launch.toolPolicy, undefined);
+      assert.equal(launch.inlineSystemPrompt, false);
+    });
+    checkProvider("antigravity", "gemini-2.5-pro", [{ id: "full-access" }, { id: "default" }], (opts, launch) => {
+      assert.equal(opts, undefined);
+      assert.equal(launch.modeId, "default");
+      assert.equal(launch.toolPolicy, undefined);
+      assert.equal(launch.inlineSystemPrompt, true);
+    });
+    checkProvider("antigravity-limited", "gemini-2.5-pro", [{ id: "full-access" }, { id: "default" }], (opts, launch, adapter) => {
+      assert.equal(adapter, "plugin-acp");
+      assert.equal(opts, undefined);
+      assert.equal(launch.modeId, "default");
+      assert.equal(launch.toolPolicy, undefined);
+      assert.equal(launch.inlineSystemPrompt, true);
+    });
+    log(`verified real Paseo multi-provider schemas & toolPolicy contracts on Paseo ${options.paseoVersion}`);
+  } finally {
+    await registryMod.shutdownAgentClients(Object.values(clients), noopLogger).catch(() => {});
   }
 }
 

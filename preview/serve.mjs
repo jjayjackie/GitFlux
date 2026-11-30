@@ -148,6 +148,34 @@ function createPreviewFixturePaseo() {
       ],
     },
     {
+      provider: "antigravity",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "Antigravity",
+      models: [
+        {
+          provider: "antigravity",
+          id: "gemini-2.5-pro",
+          label: "Gemini 2.5 Pro",
+          isDefault: true,
+          isSelectable: true,
+          defaultThinkingOptionId: "medium",
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium", isDefault: true },
+            { id: "high", label: "High" },
+          ],
+        },
+        {
+          provider: "antigravity",
+          id: "gemini-2.5-flash",
+          label: "Gemini 2.5 Flash",
+          isSelectable: true,
+        },
+      ],
+    },
+    {
       provider: "codex",
       status: "ready",
       enabled: true,
@@ -181,6 +209,76 @@ function createPreviewFixturePaseo() {
       ],
     },
     {
+      provider: "codex-limited",
+      status: "ready",
+      enabled: true,
+      source: "custom",
+      label: "Codex Limited",
+      models: [
+        {
+          provider: "codex-limited",
+          id: "gpt-6.2-astra",
+          label: "GPT-6.2 Astra",
+          isDefault: true,
+          isSelectable: true,
+          defaultThinkingOptionId: "xhigh",
+          thinkingOptions: [
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra High", isDefault: true },
+          ],
+        },
+      ],
+    },
+    {
+      provider: "copilot",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "Copilot",
+      models: [
+        {
+          provider: "copilot",
+          id: "gpt-4.1",
+          label: "GPT-4.1",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "muse",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "Muse Code",
+      models: [
+        {
+          provider: "muse",
+          id: "muse-sonnet",
+          label: "Muse Sonnet",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "omp",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "Oh My Pi",
+      models: [
+        {
+          provider: "omp",
+          id: "anthropic/claude-sonnet-4",
+          label: "Claude Sonnet 4",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
       provider: "opencode",
       status: "ready",
       enabled: true,
@@ -191,6 +289,22 @@ function createPreviewFixturePaseo() {
           provider: "opencode",
           id: "openai/gpt-5-mini",
           label: "GPT-5 Mini",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "pi",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "Pi",
+      models: [
+        {
+          provider: "pi",
+          id: "anthropic/claude-3.5-haiku",
+          label: "Claude 3.5 Haiku",
           isDefault: true,
           isSelectable: true,
         },
@@ -307,15 +421,53 @@ function createPreviewFixturePaseo() {
         };
       },
       async listModes(provider) {
+        const modesByProvider = {
+          claude: [
+            { id: "plan", label: "Plan Mode" },
+            { id: "default", label: "Always Ask" },
+          ],
+          openrouter: [
+            { id: "plan", label: "Plan Mode" },
+            { id: "default", label: "Always Ask" },
+          ],
+          codex: [
+            { id: "auto", label: "Default Permissions" },
+            { id: "auto-review", label: "Auto-review" },
+            { id: "full-access", label: "Full Access" },
+          ],
+          "codex-limited": [
+            { id: "auto", label: "Default Permissions" },
+            { id: "auto-review", label: "Auto-review" },
+            { id: "full-access", label: "Full Access" },
+          ],
+          opencode: [
+            { id: "build", label: "Build" },
+            { id: "plan", label: "Plan" },
+          ],
+          copilot: [
+            { id: "https://agentclientprotocol.com/protocol/session-modes#agent", label: "Agent" },
+            { id: "https://agentclientprotocol.com/protocol/session-modes#plan", label: "Plan" },
+            { id: "allow-all", label: "Allow All" },
+          ],
+          antigravity: [
+            { id: "full-access", label: "Full access" },
+            { id: "default", label: "Default" },
+          ],
+          muse: [
+            { id: "onRequest", label: "Ask" },
+            { id: "denyUnmatched", label: "Strict" },
+            { id: "allowAll", label: "Allow All" },
+          ],
+          omp: [
+            { id: "full", label: "Full Access" },
+            { id: "write", label: "Write Approval" },
+            { id: "ask", label: "Always Ask" },
+          ],
+          pi: [],
+        };
         return {
           provider,
-          modes:
-            provider === "claude" || provider === "openrouter"
-              ? [
-                  { id: "plan", label: "Plan Mode" },
-                  { id: "default", label: "Always Ask" },
-                ]
-              : [{ id: "auto", label: "Default Permissions" }],
+          modes: modesByProvider[provider] ?? [{ id: "default", label: "Default" }],
           error: null,
           fetchedAt: new Date().toISOString(),
           requestId: "preview",
@@ -326,7 +478,12 @@ function createPreviewFixturePaseo() {
       async get() {
         return {
           requestId: "preview",
-          config: { providerOverrides: { openrouter: { extends: "claude" } } },
+          config: {
+            providerOverrides: {
+              openrouter: { extends: "claude" },
+              "codex-limited": { extends: "codex" },
+            },
+          },
         };
       },
     },

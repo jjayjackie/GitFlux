@@ -44,8 +44,9 @@ const AUTHORIZATION = /\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:(basic|bearer
 const BEARER = /\b(bearer)[ \t]+[A-Za-z0-9._~+/=-]{8,}/gi;
 
 // key=value pairs of query strings, config dumps and command lines. Only `=`: "token: refresh" is prose.
+// Exclude JS template interpolations (`${...}`) so code like `token=${tok}` is preserved intact.
 const KEY_VALUE =
-  /\b((?:access_|auth_|private_|refresh_|id_|api_)?token|password|passwd|secret|client_secret|api_?key|access_key|secret_access_key|aws_secret_access_key|credentials?)=([^\s&;,"'<>]+)/gi;
+  /\b((?:access_|auth_|private_|refresh_|id_|api_)?token|password|passwd|secret|client_secret|api_?key|access_key|secret_access_key|aws_secret_access_key|credentials?)=(?!\$\{)([^\s&;,"'<>]+)/gi;
 
 // Additional patterns for outbound file/diff content sent to external AI providers (`redactContent`).
 const PEM_EDGE = "-".repeat(5);

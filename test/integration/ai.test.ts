@@ -161,6 +161,118 @@ function createFakePaseo(options: {
       ],
     },
     {
+      provider: "codex-limited",
+      status: "ready",
+      enabled: true,
+      source: "custom" as const,
+      label: "Codex Limited",
+      models: [
+        {
+          provider: "codex-limited",
+          id: "gpt-6.2-astra",
+          label: "GPT-6.2 Astra",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "antigravity",
+      status: "ready",
+      enabled: true,
+      source: "builtin" as const,
+      label: "Antigravity",
+      models: [
+        {
+          provider: "antigravity",
+          id: "gemini-2.5-pro",
+          label: "Gemini 2.5 Pro",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "antigravity-limited",
+      status: "ready",
+      enabled: true,
+      source: "custom" as const,
+      label: "Antigravity Limited",
+      models: [
+        {
+          provider: "antigravity-limited",
+          id: "gemini-2.5-flash",
+          label: "Gemini 2.5 Flash",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "copilot",
+      status: "ready",
+      enabled: true,
+      source: "builtin" as const,
+      label: "Copilot",
+      models: [
+        {
+          provider: "copilot",
+          id: "gpt-4.1",
+          label: "GPT-4.1",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "muse",
+      status: "ready",
+      enabled: true,
+      source: "builtin" as const,
+      label: "Muse Code",
+      models: [
+        {
+          provider: "muse",
+          id: "muse-sonnet",
+          label: "Muse Sonnet",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "omp",
+      status: "ready",
+      enabled: true,
+      source: "builtin" as const,
+      label: "Oh My Pi",
+      models: [
+        {
+          provider: "omp",
+          id: "anthropic/claude-sonnet-4",
+          label: "Claude Sonnet 4",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "pi",
+      status: "ready",
+      enabled: true,
+      source: "builtin" as const,
+      label: "Pi",
+      models: [
+        {
+          provider: "pi",
+          id: "anthropic/claude-3.5-haiku",
+          label: "Claude 3.5 Haiku",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
       provider: "unrestricted",
       status: "ready",
       enabled: true,
@@ -282,8 +394,83 @@ function createFakePaseo(options: {
             requestId: "r4",
           };
         }
-        if (provider === "codex") {
-          return { provider, modes: [{ id: "auto", label: "Default Permissions" }], error: null, fetchedAt: new Date().toISOString(), requestId: "r4" };
+        if (provider === "codex" || provider === "codex-limited") {
+          return {
+            provider,
+            modes: [
+              { id: "auto", label: "Default Permissions" },
+              { id: "full-access", label: "Full Access" },
+            ],
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: "r4",
+          };
+        }
+        if (provider === "opencode" || provider === "opencode-custom") {
+          return {
+            provider,
+            modes: [
+              { id: "build", label: "Build" },
+              { id: "plan", label: "Plan" },
+            ],
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: "r4",
+          };
+        }
+        if (provider === "copilot") {
+          return {
+            provider,
+            modes: [
+              { id: "https://agentclientprotocol.com/protocol/session-modes#agent", label: "Agent" },
+              { id: "https://agentclientprotocol.com/protocol/session-modes#plan", label: "Plan" },
+              { id: "allow-all", label: "Allow All" },
+            ],
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: "r4",
+          };
+        }
+        if (provider === "antigravity" || provider === "antigravity-limited") {
+          return {
+            provider,
+            modes: [
+              { id: "full-access", label: "Full access" },
+              { id: "default", label: "Default" },
+            ],
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: "r4",
+          };
+        }
+        if (provider === "muse") {
+          return {
+            provider,
+            modes: [
+              { id: "onRequest", label: "Ask" },
+              { id: "denyUnmatched", label: "Strict" },
+              { id: "allowAll", label: "Allow All" },
+            ],
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: "r4",
+          };
+        }
+        if (provider === "omp") {
+          return {
+            provider,
+            modes: [
+              { id: "full", label: "Full Access" },
+              { id: "write", label: "Write Approval" },
+              { id: "ask", label: "Always Ask" },
+            ],
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: "r4",
+          };
+        }
+        if (provider === "pi") {
+          return { provider, modes: [], error: null, fetchedAt: new Date().toISOString(), requestId: "r4" };
         }
         if (provider === "unrestricted") {
           return {
@@ -309,7 +496,9 @@ function createFakePaseo(options: {
           config: {
             providerOverrides: {
               openrouter: { extends: "claude" },
+              "codex-limited": { extends: "codex" },
               "opencode-custom": { extends: "opencode" },
+              "antigravity-limited": { extends: "acp" },
               ...(options.providerOverrides ?? {}),
             },
           },
@@ -434,18 +623,27 @@ test("ai.catalog degrades cleanly without Paseo and reports commit eligibility f
   try {
     const catalog = await plugin.call(aiCatalogRpc, {});
     assert.equal(catalog.available, true);
-    // Eligible ready providers sort ahead of ineligible ones.
-    assert.deepEqual(catalog.providers.slice(0, 2).map((p) => p.id), ["claude", "openrouter"]);
     const byId = new Map(catalog.providers.map((p) => [p.id, p]));
-    assert.equal(byId.get("claude")?.commitEligible, true);
-    assert.equal(byId.get("claude")?.ineligibleReason, null);
     assert.equal(byId.get("openrouter")?.source, "custom");
-    assert.equal(byId.get("openrouter")?.commitEligible, true);
     assert.equal(byId.get("openrouter")?.models[0]?.id, "anthropic/claude-3.5-haiku");
 
-    for (const unsupported of ["codex", "opencode", "opencode-custom", "unrestricted"]) {
-      assert.equal(byId.get(unsupported)?.commitEligible, false, `${unsupported} must be marked ineligible`);
-      assert.ok((byId.get(unsupported)?.ineligibleReason ?? "").length > 0, `${unsupported} must include reason`);
+    for (const id of [
+      "claude",
+      "openrouter",
+      "codex",
+      "codex-limited",
+      "opencode",
+      "opencode-custom",
+      "antigravity",
+      "antigravity-limited",
+      "copilot",
+      "muse",
+      "omp",
+      "pi",
+      "unrestricted",
+    ]) {
+      assert.equal(byId.get(id)?.commitEligible, true, `${id} must be eligible for commit generation`);
+      assert.equal(byId.get(id)?.ineligibleReason, null, `${id} must have no ineligible reason`);
     }
 
     const live = await plugin.call(aiModelsRpc, { providerId: "openrouter" });
@@ -642,7 +840,7 @@ test("ai.generate-commit reuses one verified private sandbox workspace, isolates
   }
 });
 
-test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejects scope drift, enforces privacy & fail-closed settings", async (t) => {
+test("ai.generate-commit supports all Paseo providers with per-adapter options, rejects scope drift, enforces privacy & fail-closed settings", async (t) => {
   const repo = repository(t);
   const sandboxParent = tempSandboxParent(t);
   repo.write("a.txt", "v1\n");
@@ -653,24 +851,171 @@ test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejec
   const fake = createFakePaseo();
   const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: sandboxParent });
   try {
-    // 1. OpenCode and custom providers extending OpenCode are refused (native auto-titling can leak diffs to small_model).
-    for (const [providerId, modelId] of [
-      ["opencode", "openai/gpt-5-mini"],
-      ["opencode-custom", "proxy/model"],
-      ["codex", "gpt-5-mini"],
-      ["unrestricted", "wild-model"],
-    ] as const) {
+    // 1. Every Paseo provider family (built-in, plugin, derived, ACP, generic) launches with its exact adapter contract.
+    const providerCases: ReadonlyArray<{
+      providerId: string;
+      modelId: string;
+      expectedModeId: string | undefined;
+      expectToolPolicy: boolean;
+      expectInlineSystemPrompt: boolean;
+      expectedOptions: Record<string, unknown> | undefined;
+    }> = [
+      {
+        providerId: "codex",
+        modelId: "gpt-5-mini",
+        expectedModeId: "auto",
+        expectToolPolicy: true,
+        expectInlineSystemPrompt: false,
+        expectedOptions: {
+          plan_mode: true,
+          approval_policy: "never",
+          sandbox_mode: "read-only",
+          web_search: "disabled",
+          features: { multi_agent_v2: false },
+        },
+      },
+      {
+        providerId: "codex-limited",
+        modelId: "gpt-6.2-astra",
+        expectedModeId: "auto",
+        expectToolPolicy: true,
+        expectInlineSystemPrompt: false,
+        expectedOptions: {
+          plan_mode: true,
+          approval_policy: "never",
+          sandbox_mode: "read-only",
+          web_search: "disabled",
+          features: { multi_agent_v2: false },
+        },
+      },
+      {
+        providerId: "opencode",
+        modelId: "openai/gpt-5-mini",
+        expectedModeId: "plan",
+        expectToolPolicy: true,
+        expectInlineSystemPrompt: false,
+        expectedOptions: { auto_accept: false, permission: "deny" },
+      },
+      {
+        providerId: "opencode-custom",
+        modelId: "proxy/model",
+        expectedModeId: "plan",
+        expectToolPolicy: true,
+        expectInlineSystemPrompt: false,
+        expectedOptions: { auto_accept: false, permission: "deny" },
+      },
+      {
+        providerId: "antigravity",
+        modelId: "gemini-2.5-pro",
+        expectedModeId: "default",
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: true,
+        expectedOptions: undefined,
+      },
+      {
+        providerId: "antigravity-limited",
+        modelId: "gemini-2.5-flash",
+        expectedModeId: "default",
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: true,
+        expectedOptions: {
+          auto_accept: false,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        },
+      },
+      {
+        providerId: "copilot",
+        modelId: "gpt-4.1",
+        expectedModeId: "https://agentclientprotocol.com/protocol/session-modes#plan",
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: true,
+        expectedOptions: {
+          auto_accept: false,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        },
+      },
+      {
+        providerId: "muse",
+        modelId: "muse-sonnet",
+        expectedModeId: "denyUnmatched",
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: false,
+        expectedOptions: { sandbox: { enabled: true }, trustWorkspace: false },
+      },
+      {
+        providerId: "omp",
+        modelId: "anthropic/claude-sonnet-4",
+        expectedModeId: "ask",
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: false,
+        expectedOptions: {
+          fast_mode: false,
+          smolModel: "anthropic/claude-sonnet-4",
+          slowModel: "anthropic/claude-sonnet-4",
+          planModel: "anthropic/claude-sonnet-4",
+        },
+      },
+      {
+        providerId: "pi",
+        modelId: "anthropic/claude-3.5-haiku",
+        expectedModeId: undefined,
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: false,
+        expectedOptions: undefined,
+      },
+      {
+        providerId: "unrestricted",
+        modelId: "wild-model",
+        expectedModeId: "plan",
+        expectToolPolicy: false,
+        expectInlineSystemPrompt: true,
+        expectedOptions: undefined,
+      },
+    ];
+
+    for (const tc of providerCases) {
       const sub = plugin.subscribe(aiGenerateCommitSub, {
         cwd: repo.cwd,
-        requestId: `req-refused-${providerId}`,
+        requestId: `req-provider-${tc.providerId}`,
         scope: "all",
         amend: false,
-        providerId,
-        modelId,
+        providerId: tc.providerId,
+        modelId: tc.modelId,
       });
-      assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE", `${providerId} must be refused`);
+      await sub.done;
+      const res = sub.events.find((e) => e.type === "result");
+      assert.ok(res && res.type === "result", `${tc.providerId} must succeed`);
+      assert.equal(res.provider, tc.providerId);
+      assert.equal(res.model, tc.modelId);
+
+      const call = fake.calls.at(-1)!;
+      const cfg = call.options.config as {
+        provider?: string;
+        modeId?: string;
+        toolPolicy?: unknown;
+        systemPrompt?: string;
+        options?: Record<string, unknown>;
+      };
+      const promptText = String(call.options.prompt ?? "");
+      assert.equal(cfg.provider, `${tc.providerId}/${tc.modelId}`);
+      assert.equal(cfg.modeId, tc.expectedModeId, `${tc.providerId} modeId mismatch`);
+      if (tc.expectToolPolicy) {
+        assert.deepEqual(cfg.toolPolicy, { preapproved: [] }, `${tc.providerId} must pass empty toolPolicy`);
+      } else {
+        assert.equal(cfg.toolPolicy, undefined, `${tc.providerId} must omit toolPolicy`);
+      }
+      if (tc.expectInlineSystemPrompt) {
+        assert.equal(cfg.systemPrompt, undefined, `${tc.providerId} must omit config.systemPrompt when inlined`);
+        assert.ok(promptText.startsWith("<system_instructions>\n"), `${tc.providerId} must inline <system_instructions>`);
+      } else {
+        assert.ok((cfg.systemPrompt ?? "").includes("GitFlux"), `${tc.providerId} must pass config.systemPrompt`);
+        assert.equal(promptText.includes("<system_instructions>"), false, `${tc.providerId} must not duplicate system prompt`);
+      }
+      assert.deepEqual(cfg.options, tc.expectedOptions, `${tc.providerId} options mismatch`);
     }
-    assert.equal(fake.calls.length, 0, "no model endpoint may receive evidence for refused adapters");
+
+    const callsAfterMatrix = fake.calls.length;
+    assert.equal(callsAfterMatrix, providerCases.length);
 
     // 2. expectedResolvedScope mismatch rejects with STALE_STATE BEFORE invoking any model!
     // Currently nothing is staged -> auto resolves to "all", so expecting "staged" must reject.
@@ -682,7 +1027,7 @@ test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejec
       amend: false,
     });
     assert.equal((await failure(subExpectStaged.done)).code, "STALE_STATE");
-    assert.equal(fake.calls.length, 0);
+    assert.equal(fake.calls.length, callsAfterMatrix);
 
     // Stage a.txt -> auto now resolves to "staged", so stale UI expecting "all" must reject before collecting/sending.
     repo.git("add", "a.txt");
@@ -694,10 +1039,10 @@ test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejec
       amend: false,
     });
     assert.equal((await failure(subExpectAll.done)).code, "STALE_STATE");
-    assert.equal(fake.calls.length, 0);
+    assert.equal(fake.calls.length, callsAfterMatrix);
     repo.git("reset");
 
-    // 3. Host saved includeUntrackedContent=false overrides client requesting true (auto selects verified Claude).
+    // 3. Host saved includeUntrackedContent=false overrides client requesting true (auto selects Claude first).
     plugin.settings.get("ai")!.set({ includeUntrackedContent: false });
     const subPrivate = plugin.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -707,10 +1052,10 @@ test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejec
       includeUntrackedContent: true,
     });
     await subPrivate.done;
-    assert.equal(fake.calls.length, 1);
-    const autoCfg = fake.calls[0]?.options.config as { provider?: string };
+    assert.equal(fake.calls.length, callsAfterMatrix + 1);
+    const autoCfg = fake.calls.at(-1)?.options.config as { provider?: string };
     assert.equal(autoCfg.provider, "claude/claude-3.5-haiku");
-    const privatePrompt = String(fake.calls[0]?.options.prompt ?? "");
+    const privatePrompt = String(fake.calls.at(-1)?.options.prompt ?? "");
     assert.ok(!privatePrompt.includes("PRIVATE_UNTRACKED_PAYLOAD"), "host includeUntrackedContent=false must override client input");
 
     // 4. Invalid host settings document fails closed for both context and generation.
@@ -728,7 +1073,7 @@ test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejec
       modelId: "claude-3.5-haiku",
     });
     assert.equal((await failure(subInvalid.done)).code, "AI_UNAVAILABLE");
-    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls.length, callsAfterMatrix + 1);
 
     // 5. Pre-aborted subscription never admits a job or spawns an agent.
     plugin.settings.get("ai")!.set({});
@@ -746,7 +1091,7 @@ test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejec
       { preAborted: true },
     );
     await subPreAborted.done;
-    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls.length, callsAfterMatrix + 1);
   } finally {
     plugin.stop();
   }
@@ -1477,8 +1822,8 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     assert.equal(claudeEntry?.ineligibleCode, "unsupported_host_override");
     assert.equal(openrouterEntry?.commitEligible, false);
     assert.equal(openrouterEntry?.ineligibleCode, "unsupported_host_override");
-    assert.equal(codexEntry?.ineligibleCode, "codex_no_tool_denial");
-    assert.equal(opencodeEntry?.ineligibleCode, "opencode_auto_title");
+    assert.equal(codexEntry?.commitEligible, true);
+    assert.equal(opencodeEntry?.commitEligible, true);
 
     const sub = pHostOverride.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -1960,26 +2305,49 @@ test("ai Round 6 hardening: per-side diff redaction for existing multiline edits
     pRedact.stop();
   }
 
-  // 3. P1 #2: `{ config: {} }` missing both `providers` and `providerOverrides` fails closed with zero agent creations.
+  // 3. Fresh Paseo host `{ config: {} }` (no custom provider overrides yet) works out of the box for all providers,
+  //    while a corrupt `{ config: { providers: "corrupt" } }` fails closed with `unverified_host_config`.
   const fakeEmptyCfg = createFakePaseo({ configGetResponse: { requestId: "r-empty", config: {} } });
   const pEmptyCfg = startPlugin({ paseo: fakeEmptyCfg.paseo, aiSandboxParentDir: tempSandboxParent(t) });
   try {
     const cat = await pEmptyCfg.call(aiCatalogRpc, { cwd: repo.cwd });
-    const claudeEntry = cat.providers.find((p) => p.id === "claude");
-    assert.equal(claudeEntry?.commitEligible, false);
-    assert.equal(claudeEntry?.ineligibleCode, "unverified_host_config");
+    assert.equal(cat.providers.find((p) => p.id === "claude")?.commitEligible, true);
+    assert.equal(cat.providers.find((p) => p.id === "codex")?.commitEligible, true);
+    assert.equal(cat.providers.find((p) => p.id === "antigravity")?.commitEligible, true);
     const sub = pEmptyCfg.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
       requestId: "req-r6-empty-cfg",
+      scope: "all",
+      amend: false,
+      providerId: "codex",
+      modelId: "gpt-5-mini",
+    });
+    await sub.done;
+    assert.equal(sub.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeEmptyCfg.calls.length, 1);
+  } finally {
+    pEmptyCfg.stop();
+  }
+
+  const fakeCorruptCfg = createFakePaseo({ configGetResponse: { requestId: "r-corrupt", config: { providers: "corrupt" } } });
+  const pCorruptCfg = startPlugin({ paseo: fakeCorruptCfg.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const cat = await pCorruptCfg.call(aiCatalogRpc, { cwd: repo.cwd });
+    const claudeEntry = cat.providers.find((p) => p.id === "claude");
+    assert.equal(claudeEntry?.commitEligible, false);
+    assert.equal(claudeEntry?.ineligibleCode, "unverified_host_config");
+    const sub = pCorruptCfg.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r6-corrupt-cfg",
       scope: "all",
       amend: false,
       providerId: "claude",
       modelId: "claude-3.5-haiku",
     });
     assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE");
-    assert.equal(fakeEmptyCfg.calls.length, 0);
+    assert.equal(fakeCorruptCfg.calls.length, 0);
   } finally {
-    pEmptyCfg.stop();
+    pCorruptCfg.stop();
   }
 
   // 4. P1 #3: Consecutive provisioning timeouts are bounded (max 3 unresolved creates in flight), then recover cleanly

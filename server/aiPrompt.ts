@@ -14,9 +14,7 @@ export const AI_COMMIT_OUTPUT_SCHEMA: Record<string, unknown> = {
   properties: {
     subject: {
       type: "string",
-      minLength: 1,
-      maxLength: AI_SUBJECT_MAX,
-      description: "Single-line Git commit subject summarizing the intent and primary change.",
+      description: "Single-line Git commit subject summarizing the intent and primary change (1 to 120 characters).",
     },
     body: {
       type: "string",
@@ -71,6 +69,8 @@ export interface CommitPromptInput {
   diffEvidence: string;
   truncated: boolean;
   sensitiveSkipped: number;
+  /** Embeds `<system_instructions>` at the top of `userPrompt` for providers whose protocol omits `config.systemPrompt`. */
+  inlineSystemPrompt?: boolean;
 }
 
 export interface BuiltCommitPrompt {
@@ -139,6 +139,10 @@ export function buildCommitPrompt(input: CommitPromptInput): BuiltCommitPrompt {
   const resolvedLanguage = resolveCommitLanguage(input.language, input.uiLocale);
   const customPrompt = sanitizeCustomPrompt(input.customPrompt);
   const parts: string[] = [];
+
+  if (input.inlineSystemPrompt) {
+    parts.push("<system_instructions>", BASE_COMMIT_SYSTEM_PROMPT, "</system_instructions>", "");
+  }
 
   parts.push(
     "<generation_requirements>",

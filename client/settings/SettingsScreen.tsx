@@ -242,7 +242,7 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
   const providerOptions = useMemo(() => {
     const list: Array<{ value: string; label: string }> = [{ value: "", label: t("settings.ai.providerId.auto") }];
     for (const provider of providers) {
-      if (!provider.commitEligible && provider.id !== values.providerId) continue;
+      if ((!provider.enabled || !provider.commitEligible) && provider.id !== values.providerId) continue;
       list.push({
         value: provider.id,
         label: !provider.commitEligible

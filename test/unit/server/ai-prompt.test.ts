@@ -24,6 +24,7 @@ import {
   resolveCommitLanguage,
   sanitizeCustomPrompt,
 } from "../../../server/aiPrompt.ts";
+import { buildProviderCommitLaunch, resolveAdapterFamily } from "../../../server/aiProviderOptions.ts";
 import { GitError } from "../../../server/core/errors.ts";
 import { redactContent, redactFileLines } from "../../../server/core/sanitize.ts";
 
@@ -1038,7 +1039,7 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   // 6. Linear O(N) scanning of nested angle-bracket placeholders (`{password:<password:<...<x>}`).
   const r18Code = [
     'const jsonSingleEsc = \'{"password":"R18_SQ_PRE\\\\"R18_SQ_POST_SECRET","public":"KEEP_R18_SQ_ESC"}\';',
-    'const jsonSingleBsClose = \'{"password":"R18_SQ_BS\\\\\\\\","public":"KEEP_R18_SQ_BS"}\';',
+    'const jsonSingleBsClose = \'{"password":"R18_SQ_BS_SECRET\\\\\\\\","public":"KEEP_R18_SQ_BS"}\';',
     'const jsonContSingle = \'{"password":"R18_CONT_S1_\\',
     'R18_CONT_S2_SECRET","public":"KEEP_R18_CONT_S"}\';',
     'const jsonContDouble = "{\\"password\\":\\"R18_CONT_D1_\\',
@@ -1075,7 +1076,7 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   for (const leaked of [
     "R18_SQ_PRE",
     "R18_SQ_POST_SECRET",
-    "R18_SQ_BS",
+    "R18_SQ_BS_SECRET",
     "R18_CONT_S1_",
     "R18_CONT_S2_SECRET",
     "R18_CONT_D1_",
@@ -1488,4 +1489,141 @@ test("resolveCommitScope resolves auto staged-first and amend", () => {
   assert.equal(resolveCommitScope("all", false, { stagedCount: 2, unstagedCount: 3, untrackedCount: 1 }), "all");
   assert.equal(resolveCommitScope("unstaged", false, { stagedCount: 2, unstagedCount: 3, untrackedCount: 1 }), "unstaged");
   assert.equal(resolveCommitScope("staged", true, { stagedCount: 0, unstagedCount: 1, untrackedCount: 0 }), "amend");
+});
+
+test("AI_COMMIT_OUTPUT_SCHEMA conforms to OpenAI/Codex strict JSON Schema and inlineSystemPrompt stays bounded", () => {
+  const schema = AI_COMMIT_OUTPUT_SCHEMA as {
+    type?: string;
+    additionalProperties?: boolean;
+    required?: string[];
+    properties?: Record<string, Record<string, unknown>>;
+  };
+  assert.equal(schema.type, "object");
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ["subject", "body"]);
+  assert.equal(schema.properties?.subject?.type, "string");
+  assert.equal(schema.properties?.body?.type, "string");
+  assert.equal("minLength" in (schema.properties?.subject ?? {}), false, "omit minLength for OpenAI/Codex strict schema compatibility");
+  assert.equal("maxLength" in (schema.properties?.subject ?? {}), false, "omit maxLength for OpenAI/Codex strict schema compatibility");
+
+  const inlined = buildCommitPrompt({
+    branch: "main",
+    resolvedScope: "staged",
+    amend: false,
+    style: "conventional",
+    language: "en",
+    recentCommits: [],
+    files: [{ path: "src/app.ts", status: "M", additions: 2, deletions: 1 }],
+    diffEvidence: "x".repeat(AI_USER_PROMPT_MAX_CHARS + 5_000),
+    truncated: false,
+    sensitiveSkipped: 0,
+    inlineSystemPrompt: true,
+  });
+  assert.ok(inlined.userPrompt.startsWith(`<system_instructions>\n${BASE_COMMIT_SYSTEM_PROMPT}\n</system_instructions>`));
+  assert.ok(inlined.userPrompt.endsWith("</diff_evidence>"), "inlineSystemPrompt must account for budget before truncating diff");
+  assert.ok(inlined.userPrompt.length <= AI_USER_PROMPT_MAX_CHARS);
+});
+
+test("resolveAdapterFamily and buildProviderCommitLaunch cover all Paseo provider families safely", () => {
+  const configMap = {
+    providerOverrides: {
+      "claude-limited": { extends: "claude" },
+      "codex-limited": { extends: "codex" },
+      "opencode-custom": { extends: "opencode" },
+      "my-acp": { extends: "acp" },
+      "deep-codex": { extends: "codex-limited" },
+      "cyclic-a": { extends: "cyclic-b" },
+      "cyclic-b": { extends: "cyclic-a" },
+    },
+    providers: {
+      "antigravity-derived": { extends: "antigravity" },
+    },
+  };
+
+  assert.equal(resolveAdapterFamily("claude", configMap), "claude");
+  assert.equal(resolveAdapterFamily("claude-limited", configMap), "claude");
+  assert.equal(resolveAdapterFamily("codex", configMap), "codex");
+  assert.equal(resolveAdapterFamily("codex-limited", configMap), "codex");
+  assert.equal(resolveAdapterFamily("deep-codex", configMap), "codex");
+  assert.equal(resolveAdapterFamily("opencode", configMap), "opencode");
+  assert.equal(resolveAdapterFamily("opencode-custom", configMap), "opencode");
+  assert.equal(resolveAdapterFamily("copilot", configMap), "copilot");
+  assert.equal(resolveAdapterFamily("my-acp", configMap), "acp");
+  assert.equal(resolveAdapterFamily("cursor", configMap), "acp");
+  assert.equal(resolveAdapterFamily("omp", configMap), "omp");
+  assert.equal(resolveAdapterFamily("pi", configMap), "pi");
+  assert.equal(resolveAdapterFamily("muse", configMap), "muse");
+  assert.equal(resolveAdapterFamily("antigravity", configMap), "plugin-acp");
+  assert.equal(resolveAdapterFamily("antigravity-limited", configMap), "plugin-acp");
+  assert.equal(resolveAdapterFamily("antigravity-derived", configMap), "plugin-acp");
+  assert.equal(resolveAdapterFamily("goose", configMap), "plugin-acp");
+  assert.equal(resolveAdapterFamily("cyclic-a", configMap), "generic");
+  assert.equal(resolveAdapterFamily("custom-unknown", configMap), "generic");
+
+  // Only claude, codex, opencode may carry `toolPolicy` (supportsExactMcpPreapproval === true in Paseo).
+  for (const adapter of ["claude", "codex", "opencode"] as const) {
+    const launch = buildProviderCommitLaunch({ adapter, modelId: "m1", modes: [{ id: "plan" }, { id: "auto" }] });
+    assert.deepEqual(launch.toolPolicy, { preapproved: [] }, `${adapter} must set empty toolPolicy`);
+    assert.equal(launch.inlineSystemPrompt, false);
+  }
+  for (const adapter of ["copilot", "acp", "omp", "pi", "muse", "plugin-acp", "generic"] as const) {
+    const launch = buildProviderCommitLaunch({
+      adapter,
+      modelId: "m1",
+      modes: [{ id: "full-access" }, { id: "allow-all" }, { id: "default" }, { id: "ask" }, { id: "denyUnmatched" }],
+    });
+    assert.equal(launch.toolPolicy, undefined, `${adapter} must omit toolPolicy to avoid ToolPolicyUnsupportedError`);
+    assert.notEqual(launch.modeId, "full-access");
+    assert.notEqual(launch.modeId, "allow-all");
+  }
+
+  // Specific adapter contracts.
+  const codexLaunch = buildProviderCommitLaunch({ adapter: "codex", modelId: "gpt-6.2-astra", modes: [{ id: "auto" }, { id: "full-access" }] });
+  assert.equal(codexLaunch.modeId, "auto");
+  assert.deepEqual(codexLaunch.options, {
+    plan_mode: true,
+    approval_policy: "never",
+    sandbox_mode: "read-only",
+    web_search: "disabled",
+    features: { multi_agent_v2: false },
+  });
+
+  const opencodeLaunch = buildProviderCommitLaunch({ adapter: "opencode", modelId: "openai/gpt-5-mini", modes: [{ id: "build" }, { id: "plan" }] });
+  assert.equal(opencodeLaunch.modeId, "plan");
+  assert.deepEqual(opencodeLaunch.options, { auto_accept: false, permission: "deny" });
+
+  const copilotLaunch = buildProviderCommitLaunch({
+    adapter: "copilot",
+    modelId: "gpt-4.1",
+    modes: [
+      { id: "https://agentclientprotocol.com/protocol/session-modes#agent" },
+      { id: "https://agentclientprotocol.com/protocol/session-modes#plan" },
+      { id: "allow-all" },
+    ],
+  });
+  assert.equal(copilotLaunch.modeId, "https://agentclientprotocol.com/protocol/session-modes#plan");
+  assert.equal(copilotLaunch.inlineSystemPrompt, true);
+  assert.equal("supportsMcpServers" in (copilotLaunch.options ?? {}), false);
+
+  const ompLaunch = buildProviderCommitLaunch({ adapter: "omp", modelId: "anthropic/claude-sonnet-4", modes: [{ id: "full" }, { id: "ask" }] });
+  assert.equal(ompLaunch.modeId, "ask");
+  assert.deepEqual(ompLaunch.options, {
+    fast_mode: false,
+    smolModel: "anthropic/claude-sonnet-4",
+    slowModel: "anthropic/claude-sonnet-4",
+    planModel: "anthropic/claude-sonnet-4",
+  });
+
+  const piLaunch = buildProviderCommitLaunch({ adapter: "pi", modelId: "m1", modes: [] });
+  assert.equal(piLaunch.modeId, undefined);
+  assert.equal(piLaunch.options, undefined);
+
+  const museLaunch = buildProviderCommitLaunch({ adapter: "muse", modelId: "muse-sonnet", modes: [{ id: "allowAll" }, { id: "denyUnmatched" }] });
+  assert.equal(museLaunch.modeId, "denyUnmatched");
+  assert.deepEqual(museLaunch.options, { sandbox: { enabled: true }, trustWorkspace: false });
+
+  const agyLaunch = buildProviderCommitLaunch({ adapter: "plugin-acp", modelId: "gemini-2.5-pro", modes: [{ id: "full-access" }, { id: "default" }] });
+  assert.equal(agyLaunch.modeId, "default");
+  assert.equal(agyLaunch.options, undefined);
+  assert.equal(agyLaunch.inlineSystemPrompt, true);
 });

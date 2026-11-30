@@ -444,31 +444,70 @@ test("ai: invalidates pending Apply when switching repositories and returning be
   expect(problems).toEqual([]);
 });
 
-test("ai: shows provider eligibility and disables unsupported providers in settings dialog", async ({ page }) => {
+test("ai: enables all Paseo providers in settings dialog and generates commits with Codex, Antigravity, and incompatible-config fallback", async ({
+  page,
+}) => {
   const problems = watchProblems(page);
   await openAi(page, "e2e-ai-eligibility");
 
   await page.getByTestId("ag-ai-settings").click();
   await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
-  await expect(page.getByTestId("ag-ai-dialog-provider-claude")).not.toHaveAttribute("aria-disabled", "true");
-  await expect(page.getByTestId("ag-ai-dialog-provider-openrouter")).not.toHaveAttribute("aria-disabled", "true");
-  await expect(page.getByTestId("ag-ai-dialog-provider-codex")).toHaveAttribute("aria-disabled", "true");
-  await expect(page.getByTestId("ag-ai-dialog-provider-opencode")).toHaveAttribute("aria-disabled", "true");
+  for (const id of ["claude", "openrouter", "codex", "codex-limited", "antigravity", "copilot", "muse", "omp", "opencode", "pi"]) {
+    await expect(page.getByTestId(`ag-ai-dialog-provider-${id}`)).not.toHaveAttribute("aria-disabled", "true");
+  }
+  await expect(page.getByTestId("ag-ai-dialog-eligibility-note")).toHaveCount(0);
+
+  // Select Codex Limited (derived from codex) and generate a commit message.
+  await page.getByTestId("ag-ai-dialog-provider-codex-limited").click();
+  await page.getByTestId("ag-ai-settings-dialog-submit").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toHaveCount(0);
+
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion-body")).toContainText("codex-limited/gpt-6.2-astra");
+
+  // Switch to Antigravity and generate a commit message.
+  await page.getByTestId("ag-ai-settings").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
+  await page.getByTestId("ag-ai-dialog-provider-antigravity").click();
+  await page.getByTestId("ag-ai-settings-dialog-submit").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toHaveCount(0);
+
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion-body")).toContainText("antigravity/gemini-2.5-pro");
+
+  // If the daemon flags one provider with an incompatible host override, the dialog still warns and blocks saving it.
+  await page.route("**/rpc/e2e-ai-eligibility/git.ai.catalog", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as {
+      ok: boolean;
+      value?: { providers?: Array<Record<string, unknown>> };
+    };
+    if (body.ok && Array.isArray(body.value?.providers)) {
+      for (const provider of body.value.providers) {
+        if (provider.id === "claude") {
+          provider.commitEligible = false;
+          provider.ineligibleCode = "unsupported_host_override";
+          provider.ineligibleReason = "Simulated incompatible host option";
+        }
+      }
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
+  await page.reload();
+  await expect(page.getByTestId("ag-ai-bar")).toBeVisible();
+  await page.getByTestId("ag-ai-settings").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-dialog-provider-claude")).toHaveAttribute("aria-disabled", "true");
   await expect(page.getByTestId("ag-ai-dialog-eligibility-note")).toBeVisible();
-
-  // Typing an ineligible provider ID (including trailing whitespace) shows its warning banner and blocks saving.
-  await page.getByTestId("ag-ai-dialog-provider-input").fill("codex ");
+  await page.getByTestId("ag-ai-dialog-provider-input").fill("claude ");
   await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toBeVisible();
   await page.getByTestId("ag-ai-settings-dialog-submit").click();
   await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
 
-  await page.getByTestId("ag-ai-dialog-provider-input").fill("opencode");
-  await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toBeVisible();
-  await page.getByTestId("ag-ai-settings-dialog-submit").click();
-  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
-
-  // Switching back to an eligible provider clears the warning and allows saving.
-  await page.getByTestId("ag-ai-dialog-provider-claude").click();
+  await page.getByTestId("ag-ai-dialog-provider-codex").click();
   await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toHaveCount(0);
   await page.getByTestId("ag-ai-settings-dialog-submit").click();
   await expect(page.getByTestId("ag-ai-settings-dialog")).toHaveCount(0);

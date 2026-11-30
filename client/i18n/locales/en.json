@@ -456,10 +456,10 @@
     },
     "ai": {
       "title": "AI Commit Message",
-      "info": "Generate commit messages using an isolated Paseo provider on this host (Claude or custom providers extending Claude, with custom model IDs). Sensitive files are skipped and secrets are redacted before sending diffs.",
+      "info": "Generate commit messages using any enabled Paseo provider on this host (built-in, plugin, or custom providers with catalog or custom model IDs). Sensitive files are skipped and secrets are redacted before sending diffs.",
       "unavailable": {
         "label": "Paseo AI providers are unavailable here",
-        "hint": "Open GitFlux in a connected Paseo host with at least one enabled isolated provider (Claude or a custom provider extending Claude) to list models and generate messages."
+        "hint": "Open GitFlux in a connected Paseo host with at least one enabled AI provider to list models and generate messages."
       },
       "refresh": {
         "label": "Refresh Paseo providers",
@@ -472,20 +472,17 @@
       },
       "providerId": {
         "label": "Paseo provider",
-        "hint": "Pick an eligible Paseo provider (Claude or a custom provider extending Claude), or leave on Auto to use the first eligible ready provider.",
+        "hint": "Pick any enabled Paseo provider (built-in, plugin, or custom), or leave on Auto to use the first ready provider.",
         "auto": "Auto (first ready)",
         "customBadge": "{{name}} (Custom)",
-        "unsupportedBadge": "{{name}} (Unsupported)",
-        "ineligibleHint": "On Paseo 0.18.1, commit generation requires a provider with verified tool-denial and hook isolation (Claude or a custom provider extending Claude).",
+        "unsupportedBadge": "{{name}} (Incompatible config)",
+        "ineligibleHint": "One or more providers on this host have host-level options that GitFlux cannot verify or safely merge for commit generation.",
         "ineligibleReason": {
-          "opencode_auto_title": "{{name}} on Paseo 0.18.1 runs native session auto-titling that can send diffs to a secondary model (small_model); select Claude or a custom provider extending Claude.",
-          "codex_no_tool_denial": "{{name}} on Paseo 0.18.1 does not expose schema-enforced tool-denial controls; select Claude or a custom provider extending Claude.",
           "unsupported_host_override": "{{name}} configures host options that GitFlux cannot safely override for isolated commit generation.",
-          "unverified_host_config": "Unable to verify Paseo daemon configuration for {{name}}; commit generation is blocked until host options can be inspected.",
-          "unsupported_provider": "{{name}} does not expose verified tool-denial and hook-isolation controls on Paseo 0.18.1; select Claude or a custom provider extending Claude."
+          "unverified_host_config": "Unable to verify Paseo daemon configuration for {{name}}; commit generation is blocked until host options can be inspected."
         },
         "customInput": "Provider ID (optional override)",
-        "placeholder": "e.g. claude, openrouter"
+        "placeholder": "e.g. claude, codex, antigravity, openrouter"
       },
       "modelSource": {
         "label": "Model selection",

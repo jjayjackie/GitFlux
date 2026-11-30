@@ -25,7 +25,13 @@ import {
   type AiProviderIneligibleCode,
 } from "../shared/rpc/ai.ts";
 import { aiCommitSettingsSchema, type AiCommitSettings } from "../shared/settings.ts";
-import { buildClaudeCommitProviderOptions } from "./aiClaudeOptions.ts";
+import {
+  buildProviderCommitLaunch,
+  resolveAdapterFamily,
+  type AiAdapterFamily,
+  type ProviderConfigSpecLike,
+  type ProviderCommitLaunch,
+} from "./aiProviderOptions.ts";
 import { collectAiCommitContext } from "./aiCollector.ts";
 import { AI_COMMIT_OUTPUT_SCHEMA, buildCommitPrompt, parseAiCommitOutput } from "./aiPrompt.ts";
 import { GitError } from "./core/errors.ts";
@@ -154,13 +160,7 @@ function normalizeModel(model: RawModel): AiModelEntry {
   };
 }
 
-interface ProviderConfigSpec {
-  label?: string;
-  enabled?: boolean;
-  extends?: string;
-  options?: unknown;
-  params?: unknown;
-}
+type ProviderConfigSpec = ProviderConfigSpecLike;
 
 const OVERRIDDEN_CLAUDE_EXTRA_ARGS = new Set([
   "tools",
@@ -169,7 +169,7 @@ const OVERRIDDEN_CLAUDE_EXTRA_ARGS = new Set([
   "name",
   "settings",
 ]);
-const ALLOWED_CLAUDE_HOST_SETTINGS_KEYS = new Set(["sandbox", "permissions"]);
+const ALLOWED_CLAUDE_HOST_SETTINGS_KEYS = new Set(["sandbox", "permissions", "env"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -250,58 +250,38 @@ async function readProviderConfigMap(paseo: ServerPaseoApi | undefined): Promise
     const res = await configApi.get();
     if (!isPlainObject(res) || !isPlainObject(res.config)) return unverified;
     const raw = res.config;
-    const hasOverrides = isPlainObject(raw.providerOverrides);
-    const hasProviders = isPlainObject(raw.providers);
-    // Require at least one recognized provider map (`providers` per Paseo 0.18.1 wire schema or `providerOverrides`)
-    // so an empty/unexpected `{ config: {} }` response never silently marks built-in Claude verified.
-    if (!hasOverrides && !hasProviders) return unverified;
-    if (raw.providerOverrides !== undefined && !hasOverrides) return unverified;
-    if (raw.providers !== undefined && !hasProviders) return unverified;
+    if (raw.providerOverrides !== undefined && !isPlainObject(raw.providerOverrides)) return unverified;
+    if (raw.providers !== undefined && !isPlainObject(raw.providers)) return unverified;
     return {
       verified: true,
-      providerOverrides: hasOverrides ? (raw.providerOverrides as Record<string, ProviderConfigSpec>) : {},
-      providers: hasProviders ? (raw.providers as Record<string, ProviderConfigSpec>) : {},
+      providerOverrides: isPlainObject(raw.providerOverrides)
+        ? (raw.providerOverrides as Record<string, ProviderConfigSpec>)
+        : {},
+      providers: isPlainObject(raw.providers) ? (raw.providers as Record<string, ProviderConfigSpec>) : {},
     };
   } catch {
     return unverified;
   }
 }
 
-/** Resolves the underlying Paseo adapter family for built-in or derived custom providers (`extends`). */
-function resolveAdapterFromMap(providerId: string, configMap: ProviderConfigMap): string {
-  let current = providerId.trim();
-  const isKnown = (id: string) => {
-    const lower = id.toLowerCase();
-    return lower === "codex" || lower === "claude" || lower === "opencode";
-  };
-  if (isKnown(current)) return current.toLowerCase();
-  for (let depth = 0; depth < 4; depth++) {
-    const rawSpec: unknown = configMap.providerOverrides[current] ?? configMap.providers[current];
-    const extended = isPlainObject(rawSpec) ? rawSpec.extends : undefined;
-    if (typeof extended !== "string" || extended.trim() === "") break;
-    current = extended.trim();
-    if (isKnown(current)) return current.toLowerCase();
-  }
-  return current.toLowerCase();
-}
-
 /**
- * Evaluates whether an adapter has verified tool-denial, hook-isolation, and zero secondary-provider leakage on
- * Paseo 0.18.1. Only Claude (and custom providers extending Claude) currently satisfies all three guarantees.
+ * Evaluates whether a Paseo provider's host configuration is valid for commit message generation.
+ * All Paseo provider families (built-in, plugin, and custom/derived) are supported unless daemon config
+ * verification fails or the host configures malformed/incompatible provider options.
  */
 function evaluateAdapterEligibility(
   providerId: string,
-  adapter: string,
+  adapter: AiAdapterFamily,
   configMap?: ProviderConfigMap,
 ): { commitEligible: boolean; ineligibleCode: AiProviderIneligibleCode | null; ineligibleReason: string | null } {
+  if (!configMap || !configMap.verified) {
+    return {
+      commitEligible: false,
+      ineligibleCode: "unverified_host_config",
+      ineligibleReason: `Unable to verify Paseo daemon provider configuration for '${providerId}'; refusing to launch commit generation with unverified host options.`,
+    };
+  }
   if (adapter === "claude") {
-    if (!configMap || !configMap.verified) {
-      return {
-        commitEligible: false,
-        ineligibleCode: "unverified_host_config",
-        ineligibleReason: `Unable to verify Paseo daemon provider configuration for '${providerId}'; refusing to launch commit generation with unverified host options.`,
-      };
-    }
     const blockedOverrides = findUnsupportedClaudeHostOverrides(providerId, configMap);
     if (blockedOverrides.length > 0) {
       return {
@@ -312,34 +292,22 @@ function evaluateAdapterEligibility(
     }
     return { commitEligible: true, ineligibleCode: null, ineligibleReason: null };
   }
-  if (adapter === "opencode") {
+  const effective = resolveEffectiveProviderOptions(providerId, configMap);
+  if (effective.found && !isPlainObject(effective.value)) {
     return {
       commitEligible: false,
-      ineligibleCode: "opencode_auto_title",
-      ineligibleReason:
-        "OpenCode on Paseo 0.18.1 runs native session auto-titling that can send diffs to a secondary model (small_model); select Claude or a custom provider extending Claude.",
+      ineligibleCode: "unsupported_host_override",
+      ineligibleReason: `Provider '${providerId}' configures malformed host options that GitFlux cannot merge for commit generation.`,
     };
   }
-  if (adapter === "codex") {
-    return {
-      commitEligible: false,
-      ineligibleCode: "codex_no_tool_denial",
-      ineligibleReason:
-        "Codex on Paseo 0.18.1 does not expose schema-enforced tool-denial controls; select Claude or a custom provider extending Claude.",
-    };
-  }
-  return {
-    commitEligible: false,
-    ineligibleCode: "unsupported_provider",
-    ineligibleReason: `Provider '${providerId}' (adapter '${adapter}') does not expose verified tool-denial and hook-isolation controls on Paseo 0.18.1; select Claude or a custom provider extending Claude.`,
-  };
+  return { commitEligible: true, ineligibleCode: null, ineligibleReason: null };
 }
 
 function normalizeProvider(entry: RawProviderEntry, configMap: ProviderConfigMap): AiProviderEntry {
   const models = (entry.models ?? [])
     .filter((model) => model.isSelectable !== false && typeof model.id === "string" && model.id.trim() !== "")
     .map(normalizeModel);
-  const eligibility = evaluateAdapterEligibility(entry.provider, resolveAdapterFromMap(entry.provider, configMap), configMap);
+  const eligibility = evaluateAdapterEligibility(entry.provider, resolveAdapterFamily(entry.provider, configMap), configMap);
   return {
     id: entry.provider,
     label: entry.label?.trim() || entry.provider,
@@ -393,7 +361,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
       const avail = await providers.listAvailable();
       for (const item of avail?.providers ?? []) {
         if (typeof item?.provider !== "string" || !item.provider.trim() || byId.has(item.provider)) continue;
-        const eligibility = evaluateAdapterEligibility(item.provider, resolveAdapterFromMap(item.provider, configMap), configMap);
+        const eligibility = evaluateAdapterEligibility(item.provider, resolveAdapterFamily(item.provider, configMap), configMap);
         byId.set(item.provider, {
           id: item.provider,
           label: item.provider,
@@ -416,7 +384,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
   for (const [id, rawSpec] of Object.entries(configMap.providers)) {
     if (!id.trim() || byId.has(id)) continue;
     const spec = isPlainObject(rawSpec) ? (rawSpec as ProviderConfigSpec) : null;
-    const eligibility = evaluateAdapterEligibility(id, resolveAdapterFromMap(id, configMap), configMap);
+    const eligibility = evaluateAdapterEligibility(id, resolveAdapterFamily(id, configMap), configMap);
     byId.set(id, {
       id,
       label: typeof spec?.label === "string" && spec.label.trim() ? spec.label.trim() : id,
@@ -537,7 +505,7 @@ async function resolveModelSelection(
       }
       const eligibility = evaluateAdapterEligibility(
         explicitProvider,
-        resolveAdapterFromMap(explicitProvider, configMap),
+        resolveAdapterFamily(explicitProvider, configMap),
         configMap,
       );
       providerEntry = {
@@ -563,17 +531,23 @@ async function resolveModelSelection(
       );
     }
   } else {
-    // Auto-select ONLY among enabled providers whose underlying adapter satisfies verified isolation guarantees.
-    const verified = entries.filter((entry) => entry.enabled && entry.commitEligible);
+    // Auto-select among enabled eligible providers with deterministic preference (Claude -> Codex -> Antigravity -> others).
+    const autoTier = (id: string): number => {
+      const lower = id.toLowerCase();
+      if (lower === "claude") return 0;
+      if (lower === "codex") return 1;
+      if (lower === "antigravity") return 2;
+      return 3;
+    };
+    const verified = entries
+      .filter((entry) => entry.enabled && entry.commitEligible)
+      .sort((a, b) => autoTier(a.id) - autoTier(b.id));
     providerEntry =
       verified.find((entry) => entry.status === "ready" && entry.models.length > 0) ??
       verified.find((entry) => entry.models.length > 0) ??
       verified.find((entry) => entry.status === "ready");
     if (!providerEntry) {
-      throw new GitError(
-        "AI_UNAVAILABLE",
-        "No enabled Paseo provider with verified tool-free and hook-isolated commit support (Claude or a custom provider extending Claude) is ready on this host",
-      );
+      throw new GitError("AI_UNAVAILABLE", "No enabled Paseo AI provider is ready on this host");
     }
     providerId = providerEntry.id;
   }
@@ -640,43 +614,49 @@ async function listProviderModes(paseo: PaseoApi, providerId: string, cwd: strin
 }
 
 /**
- * Constructs a verified tool-denied, hook-isolated agent configuration for the selected Paseo provider.
- * Refuses adapters whose tool/hook/secondary-model isolation cannot be established on Paseo 0.18.1
- * (including Codex read-only mode, OpenCode native auto-titling, and unknown adapters).
+ * Resolves the selected provider's Paseo adapter family, verifies host config eligibility, and builds the
+ * per-adapter launch configuration (options, modeId, toolPolicy, and system-prompt delivery strategy).
  */
-async function buildRestrictedAgentConfig(
+async function resolveProviderLaunch(
   paseo: PaseoApi,
   cwd: string,
   resolved: ResolvedModel,
-  systemPrompt: string,
-): Promise<PaseoAgentConfig> {
+): Promise<{ adapter: AiAdapterFamily; launch: ProviderCommitLaunch }> {
   const [configMap, modes] = await Promise.all([
     readProviderConfigMap(paseo),
     listProviderModes(paseo, resolved.providerId, cwd),
   ]);
-  const adapter = resolveAdapterFromMap(resolved.providerId, configMap);
+  const adapter = resolveAdapterFamily(resolved.providerId, configMap);
   const eligibility = evaluateAdapterEligibility(resolved.providerId, adapter, configMap);
   if (!eligibility.commitEligible) {
     throw new GitError(
       "AI_UNAVAILABLE",
-      eligibility.ineligibleReason ?? `Provider '${resolved.providerId}' is not eligible for isolated commit generation`,
+      eligibility.ineligibleReason ?? `Provider '${resolved.providerId}' is not eligible for commit generation`,
     );
   }
-
-  const base: PaseoAgentConfig = {
-    provider: `${resolved.providerId}/${resolved.modelId}`,
-    systemPrompt,
-    ...(resolved.thinkingOptionId ? { thinkingOptionId: resolved.thinkingOptionId } : {}),
-    toolPolicy: { preapproved: [] },
-    mcpServers: {},
-  };
-
-  const planMode = modes.find((mode) => mode.id === "plan");
-  const defaultMode = modes.find((mode) => mode.id === "default");
   return {
-    ...base,
-    ...(planMode ? { modeId: planMode.id } : defaultMode ? { modeId: defaultMode.id } : {}),
-    options: buildClaudeCommitProviderOptions(resolved.modelId),
+    adapter,
+    launch: buildProviderCommitLaunch({
+      adapter,
+      modelId: resolved.modelId,
+      modes,
+    }),
+  };
+}
+
+function buildAgentConfigForLaunch(
+  resolved: ResolvedModel,
+  launch: ProviderCommitLaunch,
+  systemPrompt: string,
+): PaseoAgentConfig {
+  return {
+    provider: `${resolved.providerId}/${resolved.modelId}`,
+    ...(launch.inlineSystemPrompt ? {} : { systemPrompt }),
+    ...(resolved.thinkingOptionId ? { thinkingOptionId: resolved.thinkingOptionId } : {}),
+    ...(launch.modeId ? { modeId: launch.modeId } : {}),
+    ...(launch.toolPolicy ? { toolPolicy: launch.toolPolicy } : {}),
+    ...(launch.options ? { options: launch.options } : {}),
+    mcpServers: {},
   };
 }
 
@@ -1184,6 +1164,13 @@ async function executeGeneration(
 
     remainingMs();
 
+    const { launch } = await raceAbort(
+      resolveProviderLaunch(paseo, ctx.cwd, resolvedModel),
+      runController.signal,
+      makeAbortError,
+    );
+    remainingMs();
+
     const prompt = buildCommitPrompt({
       branch: collected.branch,
       resolvedScope: collected.resolvedScope,
@@ -1199,13 +1186,10 @@ async function executeGeneration(
       diffEvidence: collected.diffEvidence,
       truncated: collected.truncated,
       sensitiveSkipped: collected.sensitiveSkipped,
+      inlineSystemPrompt: launch.inlineSystemPrompt,
     });
 
-    const agentConfig = await raceAbort(
-      buildRestrictedAgentConfig(paseo, ctx.cwd, resolvedModel, prompt.systemPrompt),
-      runController.signal,
-      makeAbortError,
-    );
+    const agentConfig = buildAgentConfigForLaunch(resolvedModel, launch, prompt.systemPrompt);
     remainingMs();
 
     const sandboxOpts = {

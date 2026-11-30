@@ -90,21 +90,11 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
   };
 
   const promptTooLong = draft.customPrompt.length > AI_PROMPT_MAX;
-  const knownBuiltinIneligibleCode =
-    normalizedProviderId.toLowerCase() === "opencode"
-      ? "opencode_auto_title"
-      : normalizedProviderId.toLowerCase() === "codex"
-        ? "codex_no_tool_denial"
-        : null;
-  const selectedIneligible =
-    (selectedProvider !== null && !selectedProvider.commitEligible) ||
-    (selectedProvider === null && knownBuiltinIneligibleCode !== null);
+  const selectedIneligible = selectedProvider !== null && !selectedProvider.commitEligible;
   const selectedIneligibleText = selectedIneligible
-    ? selectedProvider?.ineligibleCode
+    ? selectedProvider.ineligibleCode
       ? tx(`settings.ai.providerId.ineligibleReason.${selectedProvider.ineligibleCode}`, { name: selectedProvider.label })
-      : knownBuiltinIneligibleCode
-        ? tx(`settings.ai.providerId.ineligibleReason.${knownBuiltinIneligibleCode}`, { name: normalizedProviderId })
-        : (selectedProvider?.ineligibleReason ?? t("settings.ai.providerId.ineligibleHint"))
+      : (selectedProvider.ineligibleReason ?? t("settings.ai.providerId.ineligibleHint"))
     : null;
   const hasIneligibleProviders = providers.some((provider) => !provider.commitEligible);
 

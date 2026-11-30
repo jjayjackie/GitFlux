@@ -449,10 +449,10 @@
     },
     "ai": {
       "title": "AI 提交信息",
-      "info": "使用此主机上具备隔离能力的 Paseo 模型提供商（Claude 或继承自 Claude 的自定义提供商，支持自定义模型 ID）生成提交信息。发送差异前会自动跳过敏感文件并脱敏密钥。",
+      "info": "使用此主机上任意已启用的 Paseo 模型提供商（内置、插件或自定义提供商，支持目录模型与自定义模型 ID）生成提交信息。发送差异前会自动跳过敏感文件并脱敏密钥。",
       "unavailable": {
         "label": "当前环境无法访问 Paseo AI 提供商",
-        "hint": "请在已连接且启用了至少一个受支持隔离提供商（Claude 或继承自 Claude 的自定义提供商）的 Paseo 主机中使用 GitFlux。"
+        "hint": "请在已连接且启用了至少一个 AI 提供商的 Paseo 主机中使用 GitFlux。"
       },
       "refresh": {
         "label": "刷新 Paseo 提供商列表",
@@ -465,20 +465,17 @@
       },
       "providerId": {
         "label": "Paseo 模型提供商",
-        "hint": "选择受支持的 Paseo 提供商（Claude 或继承自 Claude 的自定义提供商），或留空自动使用首个就绪提供商。",
+        "hint": "选择此主机上任意已启用的 Paseo 提供商（内置、插件或自定义），或留空自动使用首个就绪提供商。",
         "auto": "自动（首个就绪）",
         "customBadge": "{{name}}（自定义）",
-        "unsupportedBadge": "{{name}}（暂不支持）",
-        "ineligibleHint": "在 Paseo 0.18.1 上，提交信息生成仅支持具备已验证工具拒绝与钩子隔离能力的提供商（Claude 或继承自 Claude 的自定义提供商）。",
+        "unsupportedBadge": "{{name}}（配置不兼容）",
+        "ineligibleHint": "此主机上有一个或多个提供商配置了无法验证或无法安全合并的主机级选项。",
         "ineligibleReason": {
-          "opencode_auto_title": "Paseo 0.18.1 上的 {{name}} 会执行原生会话自动命名，可能将差异发送到次级模型（small_model）；请选择 Claude 或继承自 Claude 的自定义提供商。",
-          "codex_no_tool_denial": "Paseo 0.18.1 上的 {{name}} 未提供可由 Schema 强制执行的工具拒绝控制；请选择 Claude 或继承自 Claude 的自定义提供商。",
           "unsupported_host_override": "{{name}} 配置了 GitFlux 无法安全覆盖的主机选项，无法保证隔离生成提交信息。",
-          "unverified_host_config": "无法验证 {{name}} 对应的 Paseo 守护进程配置；在可检查主机选项前已阻止生成提交信息。",
-          "unsupported_provider": "Paseo 0.18.1 上的 {{name}} 未提供已验证的工具拒绝与钩子隔离能力；请选择 Claude 或继承自 Claude 的自定义提供商。"
+          "unverified_host_config": "无法验证 {{name}} 对应的 Paseo 守护进程配置；在可检查主机选项前已阻止生成提交信息。"
         },
         "customInput": "提供商 ID（可选覆盖）",
-        "placeholder": "例如 claude、openrouter"
+        "placeholder": "例如 claude、codex、antigravity、openrouter"
       },
       "modelSource": {
         "label": "模型选择方式",
