@@ -303,6 +303,7 @@
     "fetchAllPrune": "从所有远程获取并清理",
     "stash": "储藏更改…",
     "createBranch": "创建分支…",
+    "openDiffInWorkspace": "在主窗口中打开差异",
     "shortcuts": "键盘快捷键",
     "publishPick": "选择要将分支“{{branch}}”发布到的远程：",
     "publishOffer": "分支“{{branch}}”没有远程分支。是否要发布此分支？",
@@ -392,6 +393,12 @@
     "view": {
       "title": "视图",
       "info": "这些设置属于此主机：对在此主机上使用 GitFlux 的所有人生效。",
+      "diffPlacement": {
+        "label": "差异打开位置",
+        "hint": "在 Paseo 主窗口标签页中打开文件差异、冲突和追溯（让侧栏专注展示文件与提交列表），或切换回在 GitFlux 面板内嵌显示。",
+        "workspace": "主窗口（推荐）",
+        "panel": "面板内嵌（经典）"
+      },
       "diffMode": {
         "label": "差异布局",
         "hint": "并排显示差异，或在单列中显示。",
@@ -979,6 +986,7 @@
       "filesTruncated": "仅列出前 {{count}} 个文件。",
       "noFiles": "此提交未更改任何文件。",
       "selectFile": "选择一个文件以查看其更改。",
+      "openInWorkspaceHint": "选择文件以在主窗口中查看差异。",
       "resizeInfo": "调整提交信息区域的大小",
       "resizeFiles": "调整文件列表的大小",
       "fileHistory": "打开文件历史记录",
@@ -1001,6 +1009,14 @@
   },
   "diff": {
     "title": "差异",
+    "tabTitle": "GitFlux 差异",
+    "tabBack": "返回 GitFlux",
+    "tabEmpty": "在 GitFlux 中选择文件以查看差异。",
+    "tabEmptyHint": "在 GitFlux 面板或侧栏中点击任意更改文件、提交文件、冲突或追溯条目即可在此全宽展示。",
+    "previousFile": "上一个文件",
+    "nextFile": "下一个文件",
+    "filePosition": "{{current}} / {{total}}",
+    "switchToPanelMode": "切换回面板内显示差异（经典模式）",
     "layout": "差异布局",
     "split": "并排",
     "splitHint": "并排显示两个版本",

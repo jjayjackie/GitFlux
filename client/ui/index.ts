@@ -20,6 +20,8 @@ export { EmptyState } from "./EmptyState.tsx";
 export type { EmptyStateProps } from "./EmptyState.tsx";
 export { ErrorNotice, useErrorText, useErrorToast } from "./ErrorNotice.tsx";
 export type { ErrorNoticeProps } from "./ErrorNotice.tsx";
+export { FileIcon, FolderIcon } from "./FileIcon.tsx";
+export type { FileIconProps, FolderIconProps } from "./FileIcon.tsx";
 export { FileOpener, useOpenFile } from "./FileOpener.tsx";
 export { CardArea, useHoverCard } from "./floating/HoverCard.tsx";
 export type { CardAreaProps } from "./floating/HoverCard.tsx";

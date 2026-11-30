@@ -43,6 +43,8 @@ export interface SplitPaneProps {
   minOther?: number;
   /** A pane as big as its content, the other taking the rest; the divider is then a plain line. */
   collapsed?: "first" | "second" | null;
+  /** Hide one pane and the divider completely while keeping the other pane mounted in place. */
+  hidden?: "first" | "second" | null;
   /** The divider's accessibility label and hint ("Resize the navigation"). */
   label: string;
   /** What hovering the divider shows ("Drag to resize, double-click to reset"). */
@@ -73,6 +75,7 @@ export function SplitPane({
   min = 48,
   minOther = 48,
   collapsed = null,
+  hidden = null,
   label,
   hint,
   style,
@@ -80,7 +83,8 @@ export function SplitPane({
 }: SplitPaneProps) {
   const th = useTheme();
   const across = direction === "horizontal";
-  const [room, setRoom] = useState(0);
+  const [box, setBox] = useState({ width: 0, height: 0 });
+  const room = across ? box.width : box.height;
   const [live, setLive] = useState<number | null>(null); // followed while dragging, saved when let go
   const liveRef = useRef<number | null>(null);
   const fallback = defaultSize ?? room * defaultRatio;
@@ -170,7 +174,7 @@ export function SplitPane({
 
   const measure = (event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
-    setRoom(across ? width : height);
+    setBox((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
   };
   const hover = useHint(hint);
   const fixedStyle: ViewStyle = across ? { width: current, flexGrow: 0, flexShrink: 0 } : { height: current, flexGrow: 0, flexShrink: 0 };
@@ -184,8 +188,8 @@ export function SplitPane({
 
   return (
     <View style={[{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: across ? "row" : "column" }, style]} onLayout={measure}>
-      <View style={[{ overflow: "hidden" }, firstStyle]}>{first}</View>
-      {collapsed !== null ? (
+      {hidden !== "first" && <View style={[{ overflow: "hidden" }, hidden === "second" ? flexStyle : firstStyle]}>{first}</View>}
+      {hidden !== null ? null : collapsed !== null ? (
         <View style={across ? { width: DIVIDER, backgroundColor: th.c.border } : { height: DIVIDER, backgroundColor: th.c.border }} />
       ) : (
         <View
@@ -208,7 +212,7 @@ export function SplitPane({
           <View style={[line, across ? { alignSelf: "stretch" } : null]} />
         </View>
       )}
-      <View style={[{ overflow: "hidden" }, secondStyle]}>{second}</View>
+      {hidden !== "second" && <View style={[{ overflow: "hidden" }, hidden === "first" ? flexStyle : secondStyle]}>{second}</View>}
     </View>
   );
 }

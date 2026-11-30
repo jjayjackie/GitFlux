@@ -22,12 +22,12 @@ on any host Paseo reaches, from a desktop to a phone.
 
 <br>
 
-![GitFlux: the navigator, changes and commit graph, with a commit's details and diff](media/commit.png)
+![GitFlux: the navigator, changes with colourful file icons, commit graph, and commit inspector](media/commit.png)
 
 ## Features
 
 GitFlux runs the system `git` on the host that owns the workspace, local or remote, and draws everything around it in
-a three-column panel. It follows VS Code's Source Control wherever VS Code has an answer, and GitLens, Git Graph and Fork
+a balanced multi-pane workspace with dedicated main-window diffs. It follows VS Code's Source Control wherever VS Code has an answer, and GitLens, Git Graph and Fork
 where it does not.
 
 <table>
@@ -60,9 +60,10 @@ where it does not.
   </tr>
   <tr>
     <td valign="top">
-      <h3>🧩 Diffs and conflicts</h3>
-      VS Code's diff algorithm and layout, side by side or inline, with syntax colours for some 40 languages. Resolve
-      conflicts block by block, take a side, or edit the result.
+      <h3>🧩 Main-window diffs, conflicts &amp; rich file icons</h3>
+      Open diffs, merge conflicts and blame full-width in Paseo's main workspace window so the Explorer sidebar stays
+      focused on files and commits (or toggle back to classic inline mode anytime). VS Code's diff algorithm and syntax
+      colours for some 40 languages, paired with extension- and filename-aware icons across every file tree.
     </td>
     <td valign="top">
       <h3>🛡️ Safe by default</h3>
@@ -99,10 +100,12 @@ non-destructive preview card before applying.
 
 ### Diffs
 
-Side by side or inline, changed words marked, unchanged regions folded, whitespace shown or ignored. In **Hunks** mode
-you stage, unstage or discard single hunks or selected lines.
+By default, clicking any changed file or commit file opens a full-width diff in Paseo's main workspace window beside the
+Explorer sidebar — side by side or inline, changed words marked, unchanged regions folded, whitespace shown or ignored,
+with previous/next file stepping and a one-click switch back to classic inline panel mode. In **Hunks** mode you stage,
+unstage or discard single hunks or selected lines.
 
-![A file's diff with syntax colours](media/diff.png)
+![Full-width main-window diff beside the Explorer sidebar with syntax colours and file-type icons](media/diff.png)
 
 ### Conflicts
 

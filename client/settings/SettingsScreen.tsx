@@ -578,6 +578,18 @@ function ViewControls({ settings }: { settings: Loaded<ViewPreferences> }) {
     <SettingsSection title={t("settings.view.title")} info={t("settings.view.info")} testID="ag-settings-view">
       <SettingsCard>
         <SettingsSelect
+          label={t("settings.view.diffPlacement.label")}
+          hint={t("settings.view.diffPlacement.hint")}
+          value={values.diffPlacement}
+          options={[
+            { value: "workspace", label: t("settings.view.diffPlacement.workspace") },
+            { value: "panel", label: t("settings.view.diffPlacement.panel") },
+          ]}
+          disabled={disabled}
+          onValueChange={(placement) => change("diffPlacement", placement)}
+          testID="ag-setting-diffPlacement"
+        />
+        <SettingsSelect
           label={t("settings.view.diffMode.label")}
           hint={t("settings.view.diffMode.hint")}
           value={values.diffMode}

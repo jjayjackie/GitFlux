@@ -15,6 +15,8 @@ import { createContext, createElement, useCallback, useContext, useMemo, useRef 
 import type { ReactNode } from "react";
 import { z } from "zod";
 import { LOG_REFS_MAX } from "../../shared/limits.ts";
+import { diffSourceSchema, fileSchema } from "../../shared/schemas.ts";
+import type { ViewerTarget } from "./diffTabStore.ts";
 
 const KEY_MAX = 1_024; // characters of an id or a node key
 const LIST_MAX = 2_000; // ids kept in a list
@@ -22,6 +24,11 @@ const EXTRA_MAX = 200; // entries in `extra`
 
 const ids = z.array(z.string().max(KEY_MAX)).max(LIST_MAX);
 const size = z.number().nonnegative().nullable();
+const viewerTargetSchema: z.ZodType<ViewerTarget> = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("file"), cwd: z.string(), source: diffSourceSchema, file: fileSchema }),
+  z.object({ kind: z.literal("conflict"), cwd: z.string(), path: z.string() }),
+  z.object({ kind: z.literal("blame"), cwd: z.string(), path: z.string(), rev: z.string().optional() }),
+]);
 
 /** The per-tab state. Sizes are pixels; null means "the default for the width". */
 export const viewStateSchema = z.object({
@@ -30,8 +37,9 @@ export const viewStateSchema = z.object({
       nav: size.catch(null), // the navigation column's width (wide), or the drawer's (medium)
       detail: size.catch(null), // the detail column's width
       changes: size.catch(null), // the Changes pane's height in the centre column
+      changesWidth: size.catch(null), // the Changes column's width when Changes and Graph sit side by side
     })
-    .catch({ nav: null, detail: null, changes: null }),
+    .catch({ nav: null, detail: null, changes: null, changesWidth: null }),
   /** Folded sections and panes: "pane.changes", "pane.graph", "nav.branches", … */
   collapsed: ids.catch([]),
   /** Expanded tree nodes, each key prefixed with its tree's id ("changes.tree:src/app"). */
@@ -59,11 +67,13 @@ export const viewStateSchema = z.object({
     .catch({ scope: null, search: "", field: "message", noMerges: false, only: null }),
   /** Small strings a view keeps (its selected tab, a mode): use `useViewExtra`. Keys "<area>.<name>". */
   extra: z.record(z.string().max(KEY_MAX), z.string().max(KEY_MAX)).catch({}),
+  /** Last diff / conflict / blame target opened in the main-window Diff tab (`gitflux-diff`), restored on reload. */
+  viewerTarget: viewerTargetSchema.nullable().catch(null),
 });
 export type ViewState = z.infer<typeof viewStateSchema>;
 
 export const DEFAULT_VIEW: ViewState = {
-  sizes: { nav: null, detail: null, changes: null },
+  sizes: { nav: null, detail: null, changes: null, changesWidth: null },
   collapsed: [],
   expanded: [],
   narrowTab: "changes",
@@ -72,6 +82,7 @@ export const DEFAULT_VIEW: ViewState = {
   includeParent: false,
   graph: { scope: null, search: "", field: "message", noMerges: false, only: null },
   extra: {},
+  viewerTarget: null,
 };
 
 /** The schema the tab is read with: an unreadable document as a whole becomes the default. */

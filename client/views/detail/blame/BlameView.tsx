@@ -12,10 +12,10 @@ import { historyBlameRpc } from "../../../../shared/rpc/history.ts";
 import type { BlameCommit } from "../../../../shared/rpc/history.ts";
 import { useT } from "../../../i18n/messages.ts";
 import { useLayoutMode } from "../../../layout/pane.ts";
+import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { usePrefs } from "../../../state/prefs.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
-import { useDetail } from "../../../state/selection.ts";
 import * as codicon from "../../../ui/codicons.ts";
 import type { MenuItem } from "../../../ui/floating/context.ts";
 import { CardArea, useHoverCard } from "../../../ui/floating/HoverCard.tsx";
@@ -45,6 +45,7 @@ export function BlameView({ cwd, path, rev }: { cwd: string; path: string; rev?:
   const th = useTheme();
   const { t } = useT();
   const { prefs } = usePrefs();
+  const { openBlame, openCommit } = useOpenViewer();
   const narrow = useLayoutMode() === "narrow";
   const blame = useGitQuery(historyBlameRpc, rev === undefined ? { cwd, path } : { cwd, path, rev }, { staleTime: rev === undefined ? undefined : Infinity });
   const data = blame.data;
@@ -92,10 +93,13 @@ export function BlameView({ cwd, path, rev }: { cwd: string; path: string; rev?:
               height={rowHeight}
               gutter={narrow ? 120 : 240}
               digits={digits}
+              cwd={cwd}
               path={path}
+              openBlame={openBlame}
+              openCommit={openCommit}
             />
           )}
-          extraData={[levels, narrow, rowHeight]}
+          extraData={[levels, narrow, rowHeight, openBlame, openCommit]}
           loading={blame.isPending}
           error={blame.error ?? undefined}
           onRetry={() => void blame.refetch()}
@@ -115,24 +119,26 @@ interface BlameRowProps {
   height: number;
   gutter: number;
   digits: number;
+  cwd: string;
   path: string;
+  openBlame: (cwd: string, path: string, rev?: string) => void;
+  openCommit: (cwd: string, hash: string) => void;
 }
 
-function BlameRow({ row, commit, level, height, gutter, digits, path }: BlameRowProps) {
+function BlameRow({ row, commit, level, height, gutter, digits, cwd, path, openBlame, openCommit }: BlameRowProps) {
   const th = useTheme();
   const { t } = useT();
   const { prefs } = usePrefs();
   const formatTime = useFormatTime();
-  const [, setDetail] = useDetail();
   const copy = useCopy();
   const hash = row.line.hash;
   const uncommitted = isZeroHash(hash);
-  const before = () => setDetail({ kind: "blame", path: commit?.path ?? path, rev: `${hash}^` });
+  const before = () => openBlame(cwd, commit?.path ?? path, `${hash}^`);
   const items = (): MenuItem[] =>
     uncommitted
       ? []
       : [
-          { id: "open", label: t("blame.openCommit"), icon: codicon.gitCommit, onPress: () => setDetail({ kind: "commit", hash }) },
+          { id: "open", label: t("blame.openCommit"), icon: codicon.gitCommit, onPress: () => openCommit(cwd, hash) },
           { id: "before", label: t("blame.before"), icon: codicon.history, onPress: before },
           { id: "copy-hash", label: t("graph.menu.copyHash"), icon: codicon.copy, onPress: () => copy(hash, t("graph.copiedHash")) },
         ];
@@ -154,7 +160,7 @@ function BlameRow({ row, commit, level, height, gutter, digits, path }: BlameRow
         onHoverIn={card.onHoverIn}
         onHoverOut={card.onHoverOut}
         onPressIn={card.onPressIn}
-        onPress={uncommitted ? undefined : () => setDetail({ kind: "commit", hash })}
+        onPress={uncommitted ? undefined : () => openCommit(cwd, hash)}
         accessibilityRole="button"
         accessibilityLabel={label}
         testID={row.first ? `ag-blame-gutter-${row.line.line}` : undefined}

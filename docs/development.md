@@ -47,17 +47,18 @@ RPCs and streaming subscriptions with the real daemon half, so the e2e tests act
 ## Layout
 
 ```text
-index.client.tsx      registers the panel (workspace and Explorer), the settings screen, the Command Center items
+index.client.tsx      registers the main panel (workspace and Explorer), the main-window Diff panel (gitflux-diff),
+                      the workspace row badge, the settings screen and the Command Center items
 index.server.ts       registers the three settings documents and every RPC handler
 shared/               what both halves import: RPC contracts (shared/rpc/*), schemas, error codes, limits, settings
 server/core/          the guarded core: running git, deadlines, locks, validation, the safety policy, snapshots
 server/<domain>.ts    one file per RPC domain (repo, changes, conflict, operation, commit, history, branch, rebase,
                       remote, tag, stash, worktree, submodule, diff, safety, ai); highlight.ts tokenises diffs
-client/ui/            the component kit, on Paseo's theme
-client/state/         queries and mutations per host, selection, the command bus, busy state, preferences, time
-client/layout/        the panel, the three-column shell, its narrow and medium forms
-client/views/         nav (left), toolbar + changes + graph (centre), detail (right), files (the shared file tree),
-                      actions (the command handlers always mounted)
+client/ui/            the component kit, extension/folder file icons (fileIcons.ts), on Paseo's theme
+client/state/         queries and mutations per host, selection & detail back-stack, diff tab store, command bus, prefs
+client/layout/        the panel, the responsive multi-column shell, its narrow and medium forms
+client/views/         nav (left), toolbar + changes + graph (centre), detail (inspector), diffTab (gitflux-diff),
+                      files (the shared file tree), badge (workspace row), actions (command handlers always mounted)
 client/dialogs/       dialogs that more than one view opens
 client/i18n/          the translations, en.json and zh-CN.json
 test/                 unit and integration suites and their helpers

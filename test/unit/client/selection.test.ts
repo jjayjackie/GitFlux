@@ -4,11 +4,15 @@ import {
   clearAll,
   clearHost,
   deliver,
+  DETAIL_HISTORY_MAX,
   dispatch,
+  dropStashDetail,
   getSelection,
   NO_DETAIL,
   PENDING_MS,
   pendingCount,
+  popDetail,
+  pruneViewerDetailsFromHistory,
   registerHandler,
   sameDetail,
   setDetail,
@@ -136,4 +140,86 @@ test("clearHost forgets one host only", () => {
   assert.equal(getSelection("b", "ws").repository, "/b");
   assert.equal(deliver("a", "ws", { type: "fetch" }), false);
   assert.equal(pendingCount(), 0);
+});
+
+test("detail back-stack pushes drill-down views and pops back to the previous commit", () => {
+  const commitA = { kind: "commit" as const, hash: "a".repeat(40) };
+  const history = { kind: "fileHistory" as const, path: "client/layout/Panel.tsx" };
+  const commitB = { kind: "commit" as const, hash: "b".repeat(40) };
+
+  setRepository("a", "ws", "/repo");
+  setDetail("a", "ws", commitA);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, []);
+
+  setDetail("a", "ws", history, { push: true });
+  assert.deepEqual(getSelection("a", "ws").detail, history);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, [commitA]);
+
+  // Pushing the exact same target again is a no-op.
+  setDetail("a", "ws", history, { push: true });
+  assert.deepEqual(getSelection("a", "ws").detailHistory, [commitA]);
+
+  setDetail("a", "ws", commitB, { push: true });
+  assert.deepEqual(getSelection("a", "ws").detail, commitB);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, [commitA, history]);
+
+  assert.equal(popDetail("a", "ws"), true);
+  assert.deepEqual(getSelection("a", "ws").detail, history);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, [commitA]);
+
+  assert.equal(popDetail("a", "ws"), true);
+  assert.deepEqual(getSelection("a", "ws").detail, commitA);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, []);
+
+  assert.equal(popDetail("a", "ws"), true);
+  assert.deepEqual(getSelection("a", "ws").detail, NO_DETAIL);
+  assert.equal(popDetail("a", "ws"), false);
+});
+
+test("replace keeps detailHistory, top-level setDetail resets it, and history is bounded", () => {
+  const commit = { kind: "commit" as const, hash: "c".repeat(40) };
+  setRepository("a", "ws", "/repo");
+  setDetail("a", "ws", commit);
+  setDetail("a", "ws", { kind: "compare", from: "main", to: "dev" }, { push: true });
+  setDetail("a", "ws", { kind: "compare", from: "dev", to: "main" }, { replace: true });
+  assert.deepEqual(getSelection("a", "ws").detailHistory, [commit]);
+
+  // Bounded to DETAIL_HISTORY_MAX entries.
+  for (let i = 0; i < DETAIL_HISTORY_MAX + 10; i++) {
+    setDetail("a", "ws", { kind: "commit", hash: String(i).padStart(40, "0") }, { push: true });
+  }
+  assert.equal(getSelection("a", "ws").detailHistory.length, DETAIL_HISTORY_MAX);
+
+  // Switching repository clears detailHistory too.
+  setRepository("a", "ws", "/other");
+  assert.deepEqual(getSelection("a", "ws").detail, NO_DETAIL);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, []);
+
+  // Top-level setDetail (without push/replace) clears detailHistory.
+  setDetail("a", "ws", commit);
+  setDetail("a", "ws", { kind: "fileHistory", path: "a.ts" }, { push: true });
+  setDetail("a", "ws", { kind: "commit", hash: "d".repeat(40) });
+  assert.deepEqual(getSelection("a", "ws").detailHistory, []);
+});
+
+test("pruneViewerDetailsFromHistory removes inline viewer entries and dropStashDetail removes dropped stashes", () => {
+  const commit = { kind: "commit" as const, hash: "e".repeat(40) };
+  const stash = { kind: "stash" as const, hash: "1".repeat(40) };
+  const file = { kind: "file" as const, source: { kind: "changes" as const }, file: { path: "a.ts", status: "M" as const } };
+  const blame = { kind: "blame" as const, path: "a.ts" };
+  const history = { kind: "fileHistory" as const, path: "a.ts" };
+
+  setRepository("a", "ws", "/repo");
+  setDetail("a", "ws", file);
+  setDetail("a", "ws", commit, { push: true });
+  setDetail("a", "ws", blame, { push: true });
+  setDetail("a", "ws", history, { push: true });
+  pruneViewerDetailsFromHistory("a", "ws");
+  assert.deepEqual(getSelection("a", "ws").detailHistory, [commit]);
+
+  setDetail("a", "ws", commit);
+  setDetail("a", "ws", stash, { push: true });
+  dropStashDetail("a", "ws", stash.hash);
+  assert.deepEqual(getSelection("a", "ws").detail, commit);
+  assert.deepEqual(getSelection("a", "ws").detailHistory, []);
 });

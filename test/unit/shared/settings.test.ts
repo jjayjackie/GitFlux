@@ -28,6 +28,9 @@ test("all settings documents are host-scoped, versioned, and parse {} into a who
   assert.deepEqual([aiSettings.id, aiSettings.scope, aiSettings.version], ["ai", "host", 1]);
   assert.deepEqual(viewSettings.schema.parse({}), DEFAULT_VIEW_PREFERENCES);
   assert.deepEqual(aiSettings.schema.parse({}), DEFAULT_AI_COMMIT_SETTINGS);
+  assert.equal(DEFAULT_VIEW_PREFERENCES.diffPlacement, "workspace");
+  assert.equal(viewSettings.schema.parse({ diffPlacement: "panel" }).diffPlacement, "panel");
+  assert.equal(viewSettings.schema.safeParse({ diffPlacement: "invalid" }).success, false);
   assert.equal(DEFAULT_VIEW_PREFERENCES.diffWhitespace, "ignore-trim");
   assert.equal(DEFAULT_VIEW_PREFERENCES.syntaxHighlight, true);
   assert.equal(DEFAULT_AI_COMMIT_SETTINGS.enabled, true);

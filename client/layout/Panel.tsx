@@ -17,11 +17,22 @@ import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
+import { clearWorkspaceViewer, evictWorkspaceViewer, invalidateHydratedViewer, openWorkspaceViewer } from "../state/diffTabStore.ts";
 import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
 import { keys } from "../state/keys.ts";
+import { usePrefs } from "../state/prefs.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
-import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
-import { deliver } from "../state/selectionStore.ts";
+import {
+  popDetail,
+  pruneViewerDetailsFromHistory,
+  ScopeProvider,
+  useCommand,
+  useDetail,
+  useDetailNavigation,
+  useScope,
+  useSelectedRepository,
+} from "../state/selection.ts";
+import { deliver, setRepository as storeRepository, syncInitialRepository } from "../state/selectionStore.ts";
 import { useView, ViewProvider } from "../state/view.ts";
 import { Banner } from "../ui/Banner.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -37,7 +48,7 @@ import { DetailView } from "../views/detail/index.tsx";
 import { GraphView } from "../views/graph/index.tsx";
 import { NavView } from "../views/nav/index.tsx";
 import { ToolbarView } from "../views/toolbar/index.tsx";
-import { registerShortcuts } from "../web.ts";
+import { registerShortcuts, writeStoredRepo } from "../web.ts";
 import { Shell } from "./Shell.tsx";
 import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
 
@@ -84,14 +95,20 @@ function usePanelShortcuts() {
 function Workspace({ workspaceId }: { workspaceId: string }) {
   const { t } = useT();
   const dialogs = useDialogs();
-  const [, setDetail] = useDetail();
+  const { hostId } = useScope();
   useReconnectRefresh();
   usePanelShortcuts();
   useCommand(["show-shortcuts", "close-detail"], (command) => {
     if (command.type === "show-shortcuts") dialogs.open(ShortcutsDialog, {});
-    else setDetail(NO_DETAIL);
+    else popDetail(hostId, workspaceId);
   });
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
+  useEffect(() => {
+    if (directory === null) {
+      evictWorkspaceViewer(hostId, workspaceId);
+      writeStoredRepo(hostId, workspaceId, null);
+    }
+  }, [directory, hostId, workspaceId]);
   if (directory === null) return <EmptyState icon="FolderGit2" title={t("panel.workspaceUnavailable")} testID="ag-workspace-unavailable" />;
   return <Repositories key={directory} directory={directory} />;
 }
@@ -100,18 +117,65 @@ function Workspace({ workspaceId }: { workspaceId: string }) {
 function Repositories({ directory }: { directory: string }) {
   const { t } = useT();
   const host = useHost();
+  const { hostId, workspaceId } = useScope();
+  const { prefs } = usePrefs();
   const { view, setView } = useView();
   const [chosen, choose] = useSelectedRepository();
-  const [detail, setDetail] = useDetail();
+  const [detail] = useDetail();
+  const { canGoBack, goBack, closeAll } = useDetailNavigation();
   const invalidateRepo = useInvalidateRepo();
   const queryClient = useQueryClient();
   const callDiscover = useRpc(repoDiscoverRpc);
   const discovery = useGitQuery(repoDiscoverRpc, { cwd: directory, includeParent: true }, { refetchInterval: DISCOVERY_REFRESH_MS, keepPrevious: true });
 
   const data = discovery.data;
-  const list = data ? (view.includeParent && data.parent ? [...data.repositories, data.parent] : data.repositories) : [];
+  const allDiscovered = data ? (data.parent ? [...data.repositories, data.parent] : data.repositories) : [];
+  const chosenRepo = chosen !== null ? (allDiscovered.find((repository) => repository.root === chosen) ?? null) : null;
+  const parentRoot = data?.parent?.root ?? null;
+  const includeParent = view.includeParent || (parentRoot !== null && chosenRepo?.root === parentRoot);
+  const list = data ? (includeParent && data.parent ? allDiscovered : data.repositories) : [];
   const wanted = chosen ?? view.repository;
-  const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
+  const selected = chosenRepo ?? list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
+  const selectedRoot = selected?.root ?? null;
+  const chosenStillExists = chosenRepo !== null;
+
+  // Reconcile the shared selection store with discovery: publish the resolved initial repository so a sibling
+  // Diff tab can validate reloaded targets, and clear stale detail/viewer state only when a previously chosen root
+  // actually disappeared from full discovery (including `data.parent`, so two panels with different `includeParent`
+  // settings never clear each other in a loop).
+  useEffect(() => {
+    if (!data) return;
+    if (chosen === null) {
+      if (selectedRoot !== null) {
+        syncInitialRepository(hostId, workspaceId, selectedRoot);
+        writeStoredRepo(hostId, workspaceId, selectedRoot);
+        invalidateHydratedViewer(hostId, workspaceId, selectedRoot);
+      }
+    } else if (selectedRoot !== chosen && !chosenStillExists) {
+      storeRepository(hostId, workspaceId, selectedRoot);
+      writeStoredRepo(hostId, workspaceId, selectedRoot);
+      clearWorkspaceViewer(hostId, workspaceId);
+      if (view.repository !== selectedRoot) setView({ repository: selectedRoot });
+    }
+  }, [data, selectedRoot, chosen, chosenStillExists, hostId, workspaceId, view.repository, setView]);
+
+  // When switching from inline "panel" mode to "workspace" mode while a file/conflict/blame is open in `detail`,
+  // promote it to the main-window Diff tab, prune inline viewer entries from `detailHistory`, and pop back to any
+  // underlying inspector (e.g. Commit / File History) or close the inline pane.
+  useEffect(() => {
+    if (prefs.diffPlacement !== "workspace" || !selectedRoot) return;
+    pruneViewerDetailsFromHistory(hostId, workspaceId);
+    if (detail.kind === "file") {
+      openWorkspaceViewer(hostId, workspaceId, { kind: "file", cwd: selectedRoot, source: detail.source, file: detail.file });
+      popDetail(hostId, workspaceId);
+    } else if (detail.kind === "conflict") {
+      openWorkspaceViewer(hostId, workspaceId, { kind: "conflict", cwd: selectedRoot, path: detail.path });
+      popDetail(hostId, workspaceId);
+    } else if (detail.kind === "blame") {
+      openWorkspaceViewer(hostId, workspaceId, detail.rev === undefined ? { kind: "blame", cwd: selectedRoot, path: detail.path } : { kind: "blame", cwd: selectedRoot, path: detail.path, rev: detail.rev });
+      popDetail(hostId, workspaceId);
+    }
+  }, [prefs.diffPlacement, detail, selectedRoot, hostId, workspaceId]);
 
   useCommand(["refresh"], () => {
     const discoveryKey = keys.repositories(host.id, directory, { includeParent: true });
@@ -123,8 +187,12 @@ function Repositories({ directory }: { directory: string }) {
         await queryClient.cancelQueries({ queryKey: discoveryKey, exact: true });
         refreshedDiscovery = true;
         queryClient.setQueryData(discoveryKey, fresh);
-        const freshList = view.includeParent && fresh.parent ? [...fresh.repositories, fresh.parent] : fresh.repositories;
-        nextSelectedRoot = (freshList.find((repository) => repository.root === wanted) ?? freshList[0])?.root ?? null;
+        const freshAll = fresh.parent ? [...fresh.repositories, fresh.parent] : fresh.repositories;
+        const freshChosen = chosen !== null ? (freshAll.find((repository) => repository.root === chosen) ?? null) : null;
+        const freshParentRoot = fresh.parent?.root ?? null;
+        const freshIncludeParent = view.includeParent || (freshParentRoot !== null && freshChosen?.root === freshParentRoot);
+        const freshList = freshIncludeParent && fresh.parent ? freshAll : fresh.repositories;
+        nextSelectedRoot = (freshChosen ?? freshList.find((repository) => repository.root === wanted) ?? freshList[0])?.root ?? null;
       } catch {
         // fall through to invalidation / refetch
       } finally {
@@ -170,6 +238,8 @@ function Repositories({ directory }: { directory: string }) {
 
   const cwd = selected.root;
   const select = (root: string) => {
+    if (root !== cwd) clearWorkspaceViewer(hostId, workspaceId);
+    writeStoredRepo(hostId, workspaceId, root);
     choose(root);
     setView({ repository: root });
   };
@@ -190,7 +260,10 @@ function Repositories({ directory }: { directory: string }) {
       graph={<GraphView key={cwd} cwd={cwd} />}
       detail={<DetailView key={cwd} cwd={cwd} />}
       detailOpen={detail.kind !== "none"}
-      onCloseDetail={() => setDetail(NO_DETAIL)}
+      canGoBackDetail={canGoBack}
+      onBackDetail={goBack}
+      onCloseDetail={closeAll}
+      diffPlacement={prefs.diffPlacement}
       />
       </RefMenuProvider>
     </>

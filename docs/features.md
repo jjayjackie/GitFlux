@@ -2,10 +2,17 @@
 
 [← README](../README.md) · **English** · [简体中文](features.zh-CN.md)
 
-GitFlux is one panel, offered as a workspace tab and in the Explorer. It has three columns: the navigator on the
-left, the selected repository's changes and commit graph in the middle, and the details of whatever is selected on the
-right. Columns and the two middle panes resize by dragging; the navigator hides with Alt+E. Narrower than a desktop
-sidebar, the panel shows one pane at a time under tabs (Changes, Graph, Branches) and pushes the details over them.
+GitFlux provides two coordinated workspace panels: the main **GitFlux** panel (offered as a workspace tab and in the
+Explorer sidebar) and the dedicated **GitFlux Diff** main-window workspace tab (`gitflux-diff`).
+
+By default (**Main window** diff placement), wide layouts place **Navigation | Changes | Commit Graph** side by side at
+full height without a permanently empty detail column, and open the right Inspector column only when a commit,
+comparison, stash or file history is selected. Selecting a commit (or comparison / stash / file history) lists its
+metadata and changed files without embedding a cramped diff or auto-selecting the first file; clicking any file opens
+its full-width diff, merge conflict, or blame view in Paseo's main workspace window (`GitFlux Diff`) alongside the
+Explorer sidebar (with previous/next file navigation). You can switch back to the classic inline-panel layout anytime
+from Settings → View (**Diff display location**) or the panel's `⋯` toolbar menu. Narrower than a desktop sidebar, the
+panel shows one pane at a time under tabs (Changes, Graph, Branches) and pushes the inspector over them.
 
 Every action is a button with a hint, an entry in a row's context menu (right-click, or a long press on a phone) and,
 for the common ones, a keyboard shortcut (press `?` in the panel for the list). Every list is virtualised: a repository
@@ -25,9 +32,10 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
 
 ## Changes
 
-- **Files.** Conflicts, staged and unstaged files, each a tree of folders (or a flat list), with each file's state and
-  `+added −removed` counts. Stage, unstage and discard a file, a folder or a whole group; open its diff, the file
-  itself, its history or its blame; add it to `.gitignore`. A filter narrows the lists.
+- **Files.** Conflicts, staged and unstaged files, each a tree of folders (or a flat list) with colour-coded
+  file-extension and semantic folder icons, each file's state and `+added −removed` counts. Stage, unstage and discard a
+  file, a folder or a whole group; open its diff, the file itself, its history or its blame; add it to `.gitignore`. A
+  filter narrows the lists.
 - **Discarding** asks first, listing the files (unless that confirmation is turned off in the settings). Untracked
   files go to the Trash; where the Trash cannot take them, the panel asks again before deleting them for good. Tracked
   changes are recorded in a safety snapshot first.
@@ -135,8 +143,9 @@ Per host, in Paseo's settings under GitFlux:
 
 - **Safety**: allow force push, allow hard reset, allow force deletion, allow deleting on remotes (all off by default),
   safety snapshots (on), and the protected branches (`main`, `master`, `develop`, `release/*`).
-- **View**: diff layout, word wrap, folding unchanged regions, whitespace, syntax colours, code font size, graph scope,
-  relative or absolute dates, auto-fetch and its interval, and whether discarding asks first.
+- **View**: diff display location (main Paseo workspace tab or classic inline panel), diff layout, word wrap, folding
+  unchanged regions, whitespace, syntax colours, code font size, graph scope, relative or absolute dates, auto-fetch and
+  its interval, and whether discarding asks first.
 - **AI Commit Message**: enable/disable AI bar, Paseo provider and catalog or custom model ID, thinking effort, default
   scope (`auto`, `staged`, `all`, `unstaged`), commit style, output language, custom prompt injection, and whether to
   include untracked file contents.

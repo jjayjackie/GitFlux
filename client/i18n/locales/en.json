@@ -308,6 +308,7 @@
     "fetchAllPrune": "Fetch From All Remotes and Prune",
     "stash": "Stash Changes…",
     "createBranch": "Create Branch…",
+    "openDiffInWorkspace": "Open Diffs in Main Window",
     "shortcuts": "Keyboard Shortcuts",
     "publishPick": "Pick a remote to publish the branch \"{{branch}}\" to:",
     "publishOffer": "The branch \"{{branch}}\" has no remote branch. Would you like to publish this branch?",
@@ -398,6 +399,12 @@
     "view": {
       "title": "View",
       "info": "These settings belong to this host: they apply to everyone using GitFlux on it.",
+      "diffPlacement": {
+        "label": "Diff display location",
+        "hint": "Open file diffs, merge conflicts and blame in Paseo's main workspace window so the sidebar stays focused on files and commits, or inline inside the GitFlux panel.",
+        "workspace": "Main window (Paseo tab)",
+        "panel": "Inside panel (classic)"
+      },
       "diffMode": {
         "label": "Diff layout",
         "hint": "Show diffs side by side or in one column.",
@@ -1016,6 +1023,7 @@
       "filesTruncated": "Only the first {{count}} files are listed.",
       "noFiles": "This commit changes no files.",
       "selectFile": "Select a file to see its changes.",
+      "openInWorkspaceHint": "Select a file to open its diff in the main window.",
       "resizeInfo": "Resize the commit's message",
       "resizeFiles": "Resize the file list",
       "fileHistory": "Open File History",
@@ -1040,6 +1048,14 @@
   },
   "diff": {
     "title": "Diff",
+    "tabTitle": "GitFlux Diff",
+    "tabBack": "GitFlux",
+    "tabEmpty": "Select a file in GitFlux to inspect its diff.",
+    "tabEmptyHint": "Click any changed file, commit file, conflict or blame entry from the GitFlux panel or Explorer sidebar.",
+    "previousFile": "Previous File",
+    "nextFile": "Next File",
+    "filePosition": "{{current}} / {{total}}",
+    "switchToPanelMode": "Switch to inline panel diff (classic)",
     "layout": "Diff layout",
     "split": "Split",
     "splitHint": "Show the two versions side by side",

@@ -10,8 +10,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useHosts } from "@getpaseo/plugin/client";
+import type { QueryClient } from "@tanstack/react-query";
 import { useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useEffect, useRef } from "react";
+import { createContext, useContext, useEffect } from "react";
 import { invalidateHost } from "./keys.ts";
 
 /** What the host gives every surface: its theme, its layout and which host it belongs to. */
@@ -77,14 +78,26 @@ export function useHostOnline(): boolean {
   return useConnection() === "online";
 }
 
-/** Reads every query of the host again when it comes back after being offline or reconnecting. Mount once per panel. */
+const lastConnectionByClient = new WeakMap<QueryClient, Map<string, Connection>>();
+
+/**
+ * Reads every query of the host again when it comes back after being offline or reconnecting.
+ * Deduplicated per `(queryClient, hostId)` so mounting both the main/Explorer panel and the main-window Diff tab
+ * invalidates the host's queries once per reconnect instead of restarting in-flight refetches twice.
+ */
 export function useReconnectRefresh(): void {
   const { id, connection } = useHost();
   const queryClient = useQueryClient();
-  const previous = useRef(connection);
   useEffect(() => {
-    const was = previous.current;
-    previous.current = connection;
-    if (connection === "online" && was !== "online") void invalidateHost(queryClient, id);
+    let perHost = lastConnectionByClient.get(queryClient);
+    if (!perHost) {
+      perHost = new Map<string, Connection>();
+      lastConnectionByClient.set(queryClient, perHost);
+    }
+    const was = perHost.get(id);
+    perHost.set(id, connection);
+    if (was !== undefined && was !== "online" && connection === "online") {
+      void invalidateHost(queryClient, id);
+    }
   }, [connection, id, queryClient]);
 }

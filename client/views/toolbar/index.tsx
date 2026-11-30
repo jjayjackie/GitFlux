@@ -13,6 +13,7 @@ import type { Repository } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
 import { chordFor } from "../../shortcuts.ts";
 import type { BusyLabel } from "../../state/busy.ts";
+import { usePrefs } from "../../state/prefs.ts";
 import { useDispatch } from "../../state/selection.ts";
 import { Badge } from "../../ui/Badge.tsx";
 import { Button } from "../../ui/Button.tsx";
@@ -44,6 +45,7 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
   const { t, tx } = useT();
   const cwd = repository.root;
   const sync = useSync(cwd);
+  const { prefs, setPref } = usePrefs();
   const dispatch = useDispatch();
   const [width, setWidth] = useState(0);
   const layout = toolbarLayout(width);
@@ -170,6 +172,13 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
     { id: "stash", label: t("toolbar.stash"), icon: "Archive", shortcut: chordFor("stash"), onPress: () => void dispatch({ type: "stash" }), testID: "ag-toolbar-stash" },
     { id: "create-branch", label: t("toolbar.createBranch"), icon: codicon.gitBranch, shortcut: chordFor("create-branch"), onPress: () => void dispatch({ type: "create-branch" }), testID: "ag-toolbar-create-branch" },
     separator("panel"),
+    {
+      id: "diff-placement",
+      label: t("toolbar.openDiffInWorkspace"),
+      checked: prefs.diffPlacement === "workspace",
+      onPress: () => void setPref("diffPlacement", prefs.diffPlacement === "workspace" ? "panel" : "workspace"),
+      testID: "ag-toolbar-diff-placement",
+    },
     { id: "refresh", label: t("common.refresh"), icon: codicon.refresh, shortcut: chordFor("refresh"), onPress: () => void dispatch({ type: "refresh" }), testID: "ag-toolbar-refresh" },
     { id: "shortcuts", label: t("toolbar.shortcuts"), icon: "Keyboard", shortcut: chordFor("show-shortcuts"), onPress: () => void dispatch({ type: "show-shortcuts" }), testID: "ag-toolbar-shortcuts" },
   ];

@@ -18,8 +18,10 @@ import type { DiffSource, FileChange, Status } from "../../../shared/schemas.ts"
 import { useT } from "../../i18n/messages.ts";
 import { usePane } from "../../layout/pane.ts";
 import { useHost } from "../../state/host.ts";
+import { useOpenViewer } from "../../state/diffTab.ts";
+import { buildConflictSiblings, buildFileSiblings } from "../../state/diffTabStore.ts";
 import { useGitQuery } from "../../state/rpc.ts";
-import { useCommand, useDetail, useDispatch } from "../../state/selection.ts";
+import { useCommand, useDispatch } from "../../state/selection.ts";
 import { useCollapsed, useViewExtra } from "../../state/view.ts";
 import { Banner } from "../../ui/Banner.tsx";
 import { Button } from "../../ui/Button.tsx";
@@ -117,8 +119,8 @@ export function ChangesView({ cwd }: ChangesViewProps) {
 
   return (
     <View testID="ag-changes" style={{ flex: 1, minHeight: 0 }}>
-      {pane.collapsible ? (
-        <Heading title={t("shell.changes")} collapsed={pane.collapsed} onToggle={pane.toggle} count={total} testID="ag-pane-changes">
+      {pane.titled ? (
+        <Heading title={t("shell.changes")} collapsed={pane.collapsed} onToggle={pane.toggle} collapsible={pane.collapsible} count={total} testID="ag-pane-changes">
           {headingActions}
         </Heading>
       ) : (
@@ -181,7 +183,7 @@ interface SectionsProps {
 function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const th = useTheme();
   const { t } = useT();
-  const [detail, setDetail] = useDetail();
+  const { diffPlacement, openFileDiff, openConflict, openBlame, openFileHistory, selectedFileIn, selectedConflictIn } = useOpenViewer();
   const openFile = useOpenFile();
   const actions = useChangeActions(cwd);
   const [room, setRoom] = useState(0);
@@ -208,18 +210,26 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
 
   const path = (file: FileChange) => `${cwd}/${file.path}`;
   const selectedIn = (id: SectionId): string | null => {
-    if (id === "conflicts") return detail.kind === "conflict" ? detail.path : null;
-    if (detail.kind !== "file") return null;
-    return detail.source.kind === (id === "staged" ? "staged" : "changes") ? detail.file.path : null;
+    if (id === "conflicts") return selectedConflictIn(cwd);
+    return selectedFileIn(cwd, id === "staged" ? "staged" : "changes");
   };
-  const showDiff = (source: DiffSource, file: FileChange) => setDetail({ kind: "file", source, file });
+  const showDiff = (source: DiffSource, file: FileChange) => {
+    const list = source.kind === "staged" ? staged : changes;
+    openFileDiff(cwd, source, file, diffPlacement === "workspace" ? buildFileSiblings(cwd, source, list, file.path) : undefined);
+  };
+  const showConflict = (file: FileChange) =>
+    openConflict(
+      cwd,
+      file.path,
+      diffPlacement === "workspace" ? buildConflictSiblings(cwd, conflicts, file.path) : undefined,
+    );
   const common = (file: FileChange, history: boolean): MenuItem[] => [
     ...(openFile && file.status !== "D"
       ? [{ id: "open-file", label: t("changes.openFile"), icon: codicon.goToFile, onPress: () => openFile(path(file)), testID: `ag-menu-open-file-${file.path}` }]
       : []),
     separator("history"),
-    { id: "history", label: t("changes.fileHistory"), icon: codicon.history, disabled: !history, onPress: () => setDetail({ kind: "fileHistory", path: file.path }) },
-    { id: "blame", label: t("changes.blame"), icon: codicon.account, disabled: !history, onPress: () => setDetail({ kind: "blame", path: file.path }) },
+    { id: "history", label: t("changes.fileHistory"), icon: codicon.history, disabled: !history, onPress: () => openFileHistory(cwd, file.path, { push: false }) },
+    { id: "blame", label: t("changes.blame"), icon: codicon.account, disabled: !history, onPress: () => openBlame(cwd, file.path, undefined, { push: false }) },
     separator("copy"),
     { id: "copy-path", label: t("changes.copyPath"), icon: codicon.copy, onPress: () => actions.copy(path(file)) },
     { id: "copy-relative", label: t("changes.copyRelativePath"), icon: codicon.copy, onPress: () => actions.copy(file.path) },
@@ -243,7 +253,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           files={conflicts}
           mode={mode}
           selectedPath={selectedIn("conflicts")}
-          onOpen={(file) => setDetail({ kind: "conflict", path: file.path })}
+          onOpen={showConflict}
           fileActions={(file) => (
             <>
               {opener(file)}
@@ -252,7 +262,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           )}
           folderActions={(files, folder) => <ConflictButtons files={files} actions={actions} name={folder} testSuffix={`folder-${folder}`} />}
           fileMenu={(file) => [
-            { id: "open-conflict", label: t("changes.conflicts.open"), onPress: () => setDetail({ kind: "conflict", path: file.path }) },
+            { id: "open-conflict", label: t("changes.conflicts.open"), onPress: () => showConflict(file) },
             { id: "ours", label: t("changes.conflicts.acceptOurs"), ...busy, onPress: () => actions.accept([file], "ours") },
             { id: "theirs", label: t("changes.conflicts.acceptTheirs"), ...busy, onPress: () => actions.accept([file], "theirs") },
             { id: "resolved", label: t("changes.conflicts.markResolved"), icon: codicon.check, ...busy, onPress: () => actions.markResolved([file]) },
