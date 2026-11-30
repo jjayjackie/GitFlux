@@ -622,19 +622,21 @@ export function resolveGitfileTargetPath(
     if (rawTarget.startsWith("/")) return rawTarget;
     return `${worktreeRealAbs.endsWith("/") ? worktreeRealAbs : `${worktreeRealAbs}/`}${rawTarget}`;
   }
-  // 1. Windows UNC or device path (`\\server\share\...`, `//server/share/...`, `\\?\...`, `\\.\...`).
-  if (rawTarget.startsWith("\\\\") || rawTarget.startsWith("//")) return rawTarget;
+  // 1. Windows UNC or device path (`\\server\share`, `//server/share`, `\/server/share`, `/\server\share`, `\\?\...`, `\\.\...`):
+  //    Git for Windows recognizes ANY pair of leading `/` or `\` separators as a UNC/device prefix.
+  const isWinSep = (ch: string | undefined): boolean => ch === "\\" || ch === "/";
+  if (isWinSep(rawTarget[0]) && isWinSep(rawTarget[1])) return rawTarget;
   // 2. Full drive-absolute path (`D:\...` or `D:/...`).
   if (/^[A-Za-z]:[\\/]/.test(rawTarget)) return rawTarget;
   // 3. Drive-rooted / volume-relative path (`\admin` or `/admin`): qualify with the worktree's volume.
-  if (rawTarget.startsWith("\\") || rawTarget.startsWith("/")) {
-    const extUnc = /^\\\\\?\\UNC\\[^\\/]+[\\/][^\\/]+/i.exec(worktreeRealAbs);
+  if (isWinSep(rawTarget[0])) {
+    const extUnc = /^[\\/]{2}\?[\\/]UNC[\\/][^\\/]+[\\/][^\\/]+/i.exec(worktreeRealAbs);
     if (extUnc) return `${extUnc[0]}${rawTarget}`;
-    const extDrive = /^\\\\\?\\[A-Za-z]:/.exec(worktreeRealAbs);
+    const extDrive = /^[\\/]{2}\?[\\/][A-Za-z]:/.exec(worktreeRealAbs);
     if (extDrive) return `${extDrive[0]}${rawTarget}`;
     const drive = /^[A-Za-z]:/.exec(worktreeRealAbs);
     if (drive) return `${drive[0]}${rawTarget}`;
-    const uncRoot = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.exec(worktreeRealAbs);
+    const uncRoot = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(worktreeRealAbs);
     if (uncRoot) return `${uncRoot[0]}${rawTarget}`;
     return rawTarget;
   }

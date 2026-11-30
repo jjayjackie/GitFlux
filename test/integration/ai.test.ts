@@ -3192,3 +3192,87 @@ test("ai Round 17 hardening: quoted interpolation fallbacks, template flow/quote
     }
   }
 });
+
+test("ai Round 18 hardening: escaped JSON quotes, backslash continuations, public YAML blocks in templates, anchors with =, equals-style templates, and typed TS declarations in outbound prompts", async (t) => {
+  const repo = repository(t);
+  repo.write("src/r18-code.ts", "export const init = 1;\n");
+  repo.write("config/r18.yaml", "service: demo\n");
+  repo.commit("seed");
+
+  repo.write(
+    "src/r18-code.ts",
+    [
+      'export const jsonSingleEsc = \'{"password":"R18_OUT_SQ_PRE\\\\"R18_OUT_SQ_POST","public":"KEEP_R18_OUT_SQ"}\';',
+      'export const jsonCont = \'{"password":"R18_OUT_CONT1_\\',
+      'R18_OUT_CONT2","public":"KEEP_R18_OUT_CONT"}\';',
+      "export const tpl = `",
+      "  description: |",
+      "    literal brace { inside template public block",
+      "  password: |",
+      "    part1, R18_OUT_BLOCK_AFTER_COMMA",
+      "  api_key: &db=prod |-",
+      "    region: R18_OUT_ANCHOR_EQ_BLOCK",
+      "  public_r18_tpl: KEEP_R18_OUT_TPL_PUBLIC",
+      "`;",
+      "export const envTpl = `",
+      "  PASSWORD = ${configured ?? 'R18_OUT_ENV_FB'}R18_OUT_ENV_SUFFIX # harmless r18 env comment",
+      "  PUBLIC_HOST = keep.r18.out.example.com",
+      "`;",
+      'export const password: string = "R18_OUT_TYPED_INIT";',
+      'export function connect(secret: string = "R18_OUT_TYPED_PARAM", host: string = "KEEP_R18_OUT_HOST") { return host; }',
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/r18.yaml",
+    [
+      "service: demo",
+      "password: &db=prod |-",
+      "  region: R18_OUT_YAML_ANCHOR_EQ",
+      "public_r18_yaml: KEEP_R18_OUT_YAML_PUBLIC",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r18-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "R18_OUT_SQ_PRE",
+      "R18_OUT_SQ_POST",
+      "R18_OUT_CONT1_",
+      "R18_OUT_CONT2",
+      "R18_OUT_BLOCK_AFTER_COMMA",
+      "R18_OUT_ANCHOR_EQ_BLOCK",
+      "R18_OUT_ENV_FB",
+      "R18_OUT_ENV_SUFFIX",
+      "R18_OUT_TYPED_INIT",
+      "R18_OUT_TYPED_PARAM",
+      "R18_OUT_YAML_ANCHOR_EQ",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of [
+      "KEEP_R18_OUT_SQ",
+      "KEEP_R18_OUT_CONT",
+      "KEEP_R18_OUT_TPL_PUBLIC",
+      "# harmless r18 env comment",
+      "PUBLIC_HOST = keep.r18.out.example.com",
+      "KEEP_R18_OUT_HOST",
+      "KEEP_R18_OUT_YAML_PUBLIC",
+    ]) {
+      assert.ok(prompt.includes(kept), `expected adjacent public field or harmless text ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+});

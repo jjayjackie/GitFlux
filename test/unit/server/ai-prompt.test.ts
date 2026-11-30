@@ -1027,6 +1027,110 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   const compactVerbOut = redactContent(compactVerbatimTpl, { mode: "code" });
   assert.ok(Date.now() - tR17Compact < 1_000, "compact &/!<-prefixed template flow entries must stay strictly O(N)");
   assert.equal(compactAmpOut.length > 0 && compactVerbOut.length > 0, true);
+
+  // Round 18 P0 #1-#5 & P1 #6:
+  // 1. Serialized JSON passwords in single-quoted JS strings with `\\"` (JSON `\"`) and `\\\\"` (JSON `\\"`)
+  //    plus backslash-newline `\` JS string continuations (both single- and double-quoted, and key-then-continuation).
+  // 2. Public YAML block (`description: |`) containing `{` inside a template before `password: |` with comma.
+  // 3. YAML 1.2.2 anchor containing `=` (`password: &db=prod |-`) in both config and template modes.
+  // 4. Equals-style credentials in template text (`PASSWORD = ${configured}PRIVATE_SUFFIX`, mid-line `PASSWORD=${x}SUFFIX`).
+  // 5. Typed TypeScript declarations (`const password: string = "..."`, generics + `=>`, default params, ASI class fields).
+  // 6. Linear O(N) scanning of nested angle-bracket placeholders (`{password:<password:<...<x>}`).
+  const r18Code = [
+    'const jsonSingleEsc = \'{"password":"R18_SQ_PRE\\\\"R18_SQ_POST_SECRET","public":"KEEP_R18_SQ_ESC"}\';',
+    'const jsonSingleBsClose = \'{"password":"R18_SQ_BS\\\\\\\\","public":"KEEP_R18_SQ_BS"}\';',
+    'const jsonContSingle = \'{"password":"R18_CONT_S1_\\',
+    'R18_CONT_S2_SECRET","public":"KEEP_R18_CONT_S"}\';',
+    'const jsonContDouble = "{\\"password\\":\\"R18_CONT_D1_\\',
+    'R18_CONT_D2_SECRET\\",\\"public\\":\\"KEEP_R18_CONT_D\\"}";',
+    'const jsonContSplitKey = \'{"password":\\',
+    '"R18_CONT_SPLIT_SECRET","public":"KEEP_R18_CONT_SPLIT"}\';',
+    "const tplPubBlockAndAnchor = `",
+    "  description: |",
+    "    literal brace { inside public template block",
+    "  password: |",
+    "    first_part, R18_TPL_BLOCK_AFTER_COMMA_SECRET",
+    "  api_key: &db=prod |-",
+    "    region: R18_TPL_ANCHOR_EQ_BLOCK_SECRET",
+    "  public_after_r18_blocks: KEEP_R18_AFTER_BLOCKS",
+    "`;",
+    "const tplEnvEq = `",
+    "  PASSWORD = ${configured ?? 'R18_ENV_EQ_FALLBACK'}R18_ENV_EQ_SUFFIX # harmless r18 env note",
+    "  PUBLIC_HOST = keep.r18.example.com",
+    "  cmd API_KEY=${tok ?? \"R18_MID_EQ_FALLBACK\"}R18_MID_EQ_SUFFIX --verbose",
+    "  console: user ${u}, token=${tok} expired",
+    "`;",
+    'const password: string = "R18_TYPED_SIMPLE_SECRET";',
+    "let api_key: Record<string, (x: number) => string> | null =",
+    '  "R18_TYPED_GENERIC_NEXTLINE_SECRET";',
+    'function connect(token: string = "R18_TYPED_PARAM_SECRET", host: string = "KEEP_R18_PARAM_HOST") {}',
+    "class AuthCfg {",
+    "  password: string",
+    '  publicName = "KEEP_R18_CLASS_PUBLIC"',
+    "}",
+    "const cmpObj = { password: a < b }",
+    'const afterCmp = "KEEP_R18_AFTER_LT";',
+  ].join("\n");
+  const r18Out = redactContent(r18Code, { mode: "code" });
+  for (const leaked of [
+    "R18_SQ_PRE",
+    "R18_SQ_POST_SECRET",
+    "R18_SQ_BS",
+    "R18_CONT_S1_",
+    "R18_CONT_S2_SECRET",
+    "R18_CONT_D1_",
+    "R18_CONT_D2_SECRET",
+    "R18_CONT_SPLIT_SECRET",
+    "R18_TPL_BLOCK_AFTER_COMMA_SECRET",
+    "R18_TPL_ANCHOR_EQ_BLOCK_SECRET",
+    "R18_ENV_EQ_FALLBACK",
+    "R18_ENV_EQ_SUFFIX",
+    "R18_MID_EQ_FALLBACK",
+    "R18_MID_EQ_SUFFIX",
+    "R18_TYPED_SIMPLE_SECRET",
+    "R18_TYPED_GENERIC_NEXTLINE_SECRET",
+    "R18_TYPED_PARAM_SECRET",
+  ]) {
+    assert.equal(r18Out.includes(leaked), false, `expected ${leaked} to be redacted in:\n${r18Out}`);
+  }
+  for (const kept of [
+    '"public":"KEEP_R18_SQ_ESC"',
+    '"public":"KEEP_R18_SQ_BS"',
+    '"public":"KEEP_R18_CONT_S"',
+    '\\"public\\":\\"KEEP_R18_CONT_D\\"',
+    '"public":"KEEP_R18_CONT_SPLIT"',
+    "public_after_r18_blocks: KEEP_R18_AFTER_BLOCKS",
+    "# harmless r18 env note",
+    "PUBLIC_HOST = keep.r18.example.com",
+    "--verbose",
+    "token=${tok} expired",
+    'host: string = "KEEP_R18_PARAM_HOST"',
+    'publicName = "KEEP_R18_CLASS_PUBLIC"',
+    'const afterCmp = "KEEP_R18_AFTER_LT";',
+  ]) {
+    assert.ok(r18Out.includes(kept), `expected ${kept} to survive in:\n${r18Out}`);
+  }
+  assert.equal(redactContent(r18Out, { mode: "code" }), r18Out, "Round 18 code redaction must be idempotent");
+
+  // Round 18 P0 #3 in YAML config mode: `&db=prod |-` anchor with `=`.
+  const r18Yaml = [
+    "password: &db=prod |-",
+    "  region: R18_YAML_ANCHOR_EQ_SECRET",
+    "public_after_yaml_anchor: KEEP_R18_YAML_ANCHOR_PUBLIC",
+  ].join("\n");
+  const r18YamlOut = redactContent(r18Yaml, { mode: "config" });
+  assert.equal(r18YamlOut.includes("R18_YAML_ANCHOR_EQ_SECRET"), false, r18YamlOut);
+  assert.ok(r18YamlOut.includes("public_after_yaml_anchor: KEEP_R18_YAML_ANCHOR_PUBLIC"), r18YamlOut);
+  assert.equal(redactContent(r18YamlOut, { mode: "config" }), r18YamlOut);
+
+  // Round 18 P1 #6: Repeated assignments inside an angle-bracket placeholder must stay strictly O(N).
+  const nestedAngleStr = `const s = '{${"password:<".repeat(3_000)}x>}';`;
+  const nestedAngleYaml = `{${"password:<".repeat(3_000)}x>}`;
+  const tR18Angle = Date.now();
+  const angleStrOut = redactContent(nestedAngleStr, { mode: "code" });
+  const angleYamlOut = redactContent(nestedAngleYaml, { mode: "config" });
+  assert.ok(Date.now() - tR18Angle < 1_000, "nested angle-bracket placeholders must stay strictly O(N)");
+  assert.equal(angleStrOut.length > 0 && angleYamlOut.length > 0, true);
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
@@ -1345,9 +1449,12 @@ test("resolveGitfileTargetPath preserves component order on POSIX and qualifies 
   assert.equal(resolveGitfileTargetPath("\\\\server\\share\\repo\\nested", "\\admin", "win32"), "\\\\server\\share\\admin");
   assert.equal(resolveGitfileTargetPath("\\\\?\\UNC\\server\\share\\repo\\nested", "\\admin", "win32"), "\\\\?\\UNC\\server\\share\\admin");
 
-  // Windows: keep drive-absolute and UNC targets intact, resolve same-drive relative and ordinary relative paths.
+  // Windows: keep drive-absolute and UNC targets intact (including mixed `/` and `\` UNC prefixes), resolve same-drive relative and ordinary relative paths.
   assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "E:\\external\\admin", "win32"), "E:\\external\\admin");
   assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "\\\\server\\share\\admin", "win32"), "\\\\server\\share\\admin");
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "\\/server/share/admin", "win32"), "\\/server/share/admin");
+  assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "/\\server\\share\\admin", "win32"), "/\\server\\share\\admin");
+  assert.equal(resolveGitfileTargetPath("\\/server/share/repo/nested", "\\admin", "win32"), "\\/server/share\\admin");
   assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "d:sub\\admin", "win32"), "D:\\work\\nested\\sub\\admin");
   assert.equal(resolveGitfileTargetPath("D:\\work\\nested", "link\\..\\real-admin", "win32"), "D:\\work\\nested\\link\\..\\real-admin");
 });
