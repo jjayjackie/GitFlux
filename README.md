@@ -6,7 +6,7 @@
 
 **A full graphical Git client inside every [Paseo](https://paseo.sh) workspace.**
 
-Stage single lines, read the commit graph, rebase interactively and resolve conflicts,<br>
+Stage single lines, draft commits with AI, read the commit graph, rebase interactively and resolve conflicts,<br>
 on any host Paseo reaches, from a desktop to a phone.
 
 [![CI](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml)
@@ -40,9 +40,10 @@ where it does not.
     <td width="50%" valign="top">
       <h3>✏️ Precise staging &amp; AI commits</h3>
       Stage, unstage or discard a file, a folder, a hunk or a single line. Commit, amend, sign off, commit &amp; push
-      or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by isolated Paseo
-      providers (Claude or custom providers extending Claude, with custom model IDs), scoped to staged or working-tree
-      changes with custom prompt injection.
+      or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by any enabled Paseo
+      provider on the host (built-in, plugin such as Antigravity and Muse Code, or custom/derived providers with custom
+      model IDs and thinking effort), scoped to staged or working-tree changes with custom prompt injection and
+      non-destructive preview.
     </td>
   </tr>
   <tr>
@@ -85,6 +86,16 @@ where it does not.
 Every feature, pane by pane: [docs/features.md](docs/features.md).
 
 ## A quick tour
+
+### AI commit messages
+
+Generate commit messages directly from **Auto**, **Staged**, **All** or **Unstaged** changes using any enabled Paseo
+provider and catalog or custom model on the host, with custom prompt instructions, secret screening and a
+non-destructive preview card before applying.
+
+![An AI commit message suggestion with scope, model badge and preview](media/ai-commit.png)
+
+![AI commit settings with Paseo providers, custom model ID, reasoning effort and prompt injection](media/ai-settings.png)
 
 ### Diffs
 

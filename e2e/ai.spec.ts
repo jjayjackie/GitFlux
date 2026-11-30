@@ -36,10 +36,13 @@ test("ai: generates from staged changes, switches scope to all, and guards manua
   const problems = watchProblems(page);
   await openAi(page, "e2e-ai-scopes");
 
+  await page.getByTestId("ag-changes-staged-file-src/app.js").click();
+  await expect(page.getByTestId("ag-diff-body")).toBeVisible();
   await page.getByTestId("ag-ai-generate").click();
   await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
   await expect(page.getByTestId("ag-ai-suggestion-model")).toContainText("claude-3.5-haiku");
   await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("staged");
+  await page.mouse.move(0, 0);
   await page.screenshot({ path: join(SCREENSHOTS, "flow-ai-suggestion.png") });
 
   await page.getByTestId("ag-ai-apply").click();

@@ -48,11 +48,11 @@ RPCs and streaming subscriptions with the real daemon half, so the e2e tests act
 
 ```text
 index.client.tsx      registers the panel (workspace and Explorer), the settings screen, the Command Center items
-index.server.ts       registers the two settings documents and every RPC handler
+index.server.ts       registers the three settings documents and every RPC handler
 shared/               what both halves import: RPC contracts (shared/rpc/*), schemas, error codes, limits, settings
 server/core/          the guarded core: running git, deadlines, locks, validation, the safety policy, snapshots
 server/<domain>.ts    one file per RPC domain (repo, changes, conflict, operation, commit, history, branch, rebase,
-                      remote, tag, stash, worktree, submodule, diff, safety); highlight.ts tokenises diffs
+                      remote, tag, stash, worktree, submodule, diff, safety, ai); highlight.ts tokenises diffs
 client/ui/            the component kit, on Paseo's theme
 client/state/         queries and mutations per host, selection, the command bus, busy state, preferences, time
 client/layout/        the panel, the three-column shell, its narrow and medium forms
