@@ -37,7 +37,7 @@ async function rowAction(row: Locator, action: Locator) {
 test("changes: staged, unstaged and untracked files are listed, and a file opens its diff", async ({ page }) => {
   const problems = watchProblems(page);
   await open(page);
-  await expect(page.getByTestId("ag-split-workspace")).toBeVisible();
+  await expect(page.getByTestId("ag-split-workspace-divider")).toBeVisible();
   await expect(page.getByTestId("ag-detail")).toHaveCount(0);
   await expect(page.getByTestId("ag-changes-staged-file-src/app.js")).toBeVisible();
   await expect(page.getByTestId("ag-changes-staged-file-src/flags.js")).toBeVisible();
@@ -219,9 +219,9 @@ test("explorer sidebar opens diffs and commit files in the main workspace window
   await sidebar.getByTestId("ag-detail-back").click();
   await sidebar.getByTestId("ag-toolbar-more").click();
   const saved = page.waitForResponse((res) => res.url().includes("/rpc/e2e-explorer-diff-mode/settings.view.write"));
-  await page.getByTestId("ag-toolbar-diff-placement").click();
+  await sidebar.getByTestId("ag-toolbar-diff-placement").click();
   await saved;
-  await expect(page.getByTestId("ag-menu")).toHaveCount(0);
+  await expect(sidebar.getByTestId("ag-menu")).toHaveCount(0);
 
   await sidebar.getByTestId("ag-narrow-tabs-changes").click();
   await sidebar.getByTestId("ag-changes-unstaged-file-README.md").click();
