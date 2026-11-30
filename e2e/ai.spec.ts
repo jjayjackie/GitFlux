@@ -625,9 +625,9 @@ test("context menu: right-clicking another commit seamlessly switches menus with
     window.addEventListener(
       "contextmenu",
       (event) => {
-        queueMicrotask(() => {
+        setTimeout(() => {
           win.__ctxDefaultPrevented?.push(event.defaultPrevented);
-        });
+        }, 0);
       },
       true,
     );
@@ -675,8 +675,8 @@ test("context menu: right-clicking another commit seamlessly switches menus with
   await expect(menu).toHaveCount(0);
 
   // Verify every single contextmenu event had defaultPrevented === true (zero native menus!).
-  const prevented = await page.evaluate(() => (window as unknown as { __ctxDefaultPrevented?: boolean[] }).__ctxDefaultPrevented ?? []);
-  expect(prevented.length).toBeGreaterThanOrEqual(5);
-  expect(prevented.every(Boolean)).toBe(true);
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __ctxDefaultPrevented?: boolean[] }).__ctxDefaultPrevented ?? []))
+    .toEqual([true, true, true, true, true]);
   expect(problems).toEqual([]);
 });
