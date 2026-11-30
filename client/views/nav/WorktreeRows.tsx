@@ -61,12 +61,12 @@ export function WorktreeRow({ row, env }: RowViewProps<"worktree">) {
     <View {...hover}>
       <Row {...menu.rowProps} accessibilityLabel={worktree.path} selected={selected} onPress={open} testID={`ag-nav-worktree-${name}`}>
         <Glyph icon={worktree.current ? codicon.check : "FolderGit2"} color={worktree.current ? th.c.accent : undefined} />
-        <Tooltip text={[worktree.path, what, ...marks].filter((line) => line !== "").join("\n")} style={{ flexShrink: 1, minWidth: 0 }}>
+        <Tooltip text={[worktree.path, what, ...marks].filter((line) => line !== "").join("\n")} style={{ flexShrink: 1, minWidth: 48 }}>
           <T lines={1} weight={worktree.current ? "600" : undefined}>
             {name}
           </T>
         </Tooltip>
-        <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 2, minWidth: 0 }}>
+        <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 3, minWidth: 0 }}>
           {what}
         </T>
         <View style={{ flex: 1 }} />
@@ -128,7 +128,7 @@ export function SubmoduleRow({ row, env }: RowViewProps<"submodule">) {
     <View {...hover}>
       <Row {...menu.rowProps} accessibilityLabel={submodule.path} selected={selected} onPress={open} testID={`ag-nav-submodule-${submodule.path}`}>
         <Glyph icon="Package" />
-        <Tooltip text={hint} style={{ flexShrink: 1, minWidth: 0 }}>
+        <Tooltip text={hint} style={{ flexShrink: 1, minWidth: 48 }}>
           <T lines={1} tone={initialized ? "default" : "muted"}>
             {submodule.path}
           </T>

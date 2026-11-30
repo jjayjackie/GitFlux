@@ -6,7 +6,7 @@
 //   <IconButton icon="Search" label={t("common.search")} toggled={searching} onPress={toggleSearch} />
 //   <IconButton icon={codicon.repoPush} label={t("toolbar.push")} disabled reason={gate.reason} onPress={push} />
 
-import { forwardRef } from "react";
+import { forwardRef, useState } from "react";
 import type { ForwardedRef } from "react";
 import { Pressable } from "react-native";
 import type { View } from "react-native";
@@ -36,6 +36,7 @@ export interface IconButtonProps {
 
 function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, reason, toggled, color, danger, size, testID }: IconButtonProps, forwarded: ForwardedRef<View>) {
   const th = useTheme();
+  const [hovered, setHovered] = useState(false);
   const hover = useHint(disabled && reason ? reason : (hint ?? label));
   const setRef = (node: View | null) => {
     hover.ref.current = node;
@@ -45,6 +46,14 @@ function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, rea
   return (
     <Pressable
       {...hover}
+      onHoverIn={() => {
+        setHovered(true);
+        hover.onHoverIn();
+      }}
+      onHoverOut={() => {
+        setHovered(false);
+        hover.onHoverOut();
+      }}
       ref={setRef}
       accessibilityRole="button"
       accessibilityLabel={label}
@@ -59,8 +68,8 @@ function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, rea
       style={({ pressed }) => ({
         padding: th.compact ? 6 : 3,
         borderRadius: th.radius.sm,
-        opacity: disabled ? 0.4 : pressed ? 0.6 : 1,
-        backgroundColor: toggled ? th.c.surface2 : undefined,
+        opacity: disabled ? 0.4 : pressed ? 0.65 : 1,
+        backgroundColor: toggled ? th.c.surface2 : !disabled && hovered ? th.hover : undefined,
       })}
     >
       <Glyph icon={icon} size={size} color={color ?? (danger ? th.c.statusDanger : undefined)} />

@@ -37,11 +37,11 @@ export function TagRow({ row, env }: RowViewProps<"tag">) {
     <View {...hover}>
       <Row {...menu.rowProps} accessibilityLabel={`${name}, ${kind}`} selected={selected} onPress={() => env.setFocused(row.key)} testID={`ag-nav-tag-${name}`}>
         <Glyph icon={codicon.tag} color={tag.annotated ? th.c.accent : undefined} />
-        <Tooltip text={hint} style={{ flexShrink: 1, minWidth: 0 }}>
+        <Tooltip text={hint} style={{ flexShrink: 1, minWidth: 48 }}>
           <T lines={1}>{name}</T>
         </Tooltip>
         <View style={{ flex: 1 }} />
-        <T size={th.small} tone="muted" lines={1}>
+        <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 2, minWidth: 0 }}>
           {env.formatTime(tag.time)}
         </T>
         <Inline shown={hovered || selected || env.touch}>
@@ -85,16 +85,16 @@ export function StashRow({ row, env }: RowViewProps<"stash">) {
     <View {...hover}>
       <Row {...menu.rowProps} accessibilityLabel={`${stash.ref}: ${stash.message}`} selected={shown} onPress={show} testID={`ag-nav-stash-${stash.index}`}>
         <Glyph icon="Archive" />
-        <Tooltip text={`${stash.ref}\n${stash.message}\n${where}\n${env.formatTime(stash.time, "absolute")}`} style={{ flexShrink: 1, minWidth: 0 }}>
+        <Tooltip text={`${stash.ref}\n${stash.message}\n${where}\n${env.formatTime(stash.time, "absolute")}`} style={{ flexShrink: 1, minWidth: 56 }}>
           <T lines={1}>{stash.message}</T>
         </Tooltip>
         {stash.branch !== null && (
-          <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 2, minWidth: 0 }}>
+          <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 3, minWidth: 0 }}>
             {stash.branch}
           </T>
         )}
         <View style={{ flex: 1 }} />
-        <T size={th.small} tone="muted" lines={1}>
+        <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 2, minWidth: 0 }}>
           {env.formatTime(stash.time)}
         </T>
         <Inline shown={hovered || shown || env.touch}>

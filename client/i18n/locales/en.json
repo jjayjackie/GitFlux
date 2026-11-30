@@ -1021,6 +1021,7 @@
     "split": "Split",
     "splitHint": "Show the two versions side by side",
     "splitTooNarrow": "Too narrow to show the versions side by side",
+    "inlineNarrow": "Inline (narrow)",
     "unified": "Inline",
     "unifiedHint": "Show the removed lines above the added ones",
     "wrap": "Toggle Word Wrap",

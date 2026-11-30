@@ -79,7 +79,7 @@ export function RepositoryRow({ row, env }: RowViewProps<"repository">) {
       >
         <TreeTwistie row={{ hasChildren: row.hasChildren, expanded: row.expanded, toggle }} label={repository.name} />
         <Glyph icon={icon} />
-        <Tooltip text={repository.root} style={{ flexShrink: 1, minWidth: 0 }}>
+        <Tooltip text={repository.root} style={{ flexShrink: 1, minWidth: 48 }}>
           <T lines={1} weight={selected ? "600" : undefined}>
             {repository.name}
           </T>

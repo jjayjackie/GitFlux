@@ -982,6 +982,7 @@
     "split": "并排",
     "splitHint": "并排显示两个版本",
     "splitTooNarrow": "宽度不足，无法并排显示两个版本",
+    "inlineNarrow": "窄屏内联",
     "unified": "内联",
     "unifiedHint": "将删除的行显示在新增的行上方",
     "wrap": "切换自动换行",

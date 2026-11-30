@@ -94,11 +94,11 @@ export function CommitRow({ cwd, row, rail, selected, head, followed, current, n
     >
       {rail && <Rails rail={rail} height={th.row} kind={kind} />}
       {!pending && row.refs.length > 0 && <RefBadges refs={row.refs} lane={lane} followed={followed} current={current} room={narrow ? 1 : ROW_BADGES} testID={`${testID}-refs`} />}
-      <T lines={1} weight={head ? "600" : undefined} italic={pending !== null} tone={pending ? "muted" : "default"} style={{ flex: 1, minWidth: 0 }}>
+      <T lines={1} weight={head ? "600" : undefined} italic={pending !== null} tone={pending ? "muted" : "default"} style={{ flex: 1, minWidth: 80 }}>
         {subject}
       </T>
       {!narrow && (
-        <T size={th.small} tone="muted" lines={1} style={{ maxWidth: 140, flexShrink: 1000 }}>
+        <T size={th.small} tone="muted" lines={1} style={{ maxWidth: 128, flexShrink: 1000 }}>
           {row.author}
         </T>
       )}
@@ -108,7 +108,7 @@ export function CommitRow({ cwd, row, rail, selected, head, followed, current, n
         </T>
       )}
       {!pending && !narrow && (
-        <T size={th.small} tone="muted" mono lines={1} style={{ flexShrink: 0 }}>
+        <T size={th.small} tone="muted" mono lines={1} align="right" style={{ flexShrink: 0, minWidth: 54 }}>
           {shortHash(row.hash)}
         </T>
       )}

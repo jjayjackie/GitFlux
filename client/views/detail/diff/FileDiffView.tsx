@@ -21,6 +21,7 @@ import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { useCommand, useDetail } from "../../../state/selection.ts";
 import { useViewExtra } from "../../../state/view.ts";
 import {
+  Badge,
   Banner,
   Button,
   codicon,
@@ -213,12 +214,16 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
           minHeight: th.row + 6,
           paddingHorizontal: th.space.md,
           paddingVertical: th.space.xs,
+          backgroundColor: th.c.surface1,
           borderBottomWidth: 1,
           borderColor: th.c.border,
         }}
       >
         {embedded && <PathLabel file={file} />}
         <Segmented label={t("diff.layout")} value={layout} options={options} onChange={choose} testID="ag-diff-layout" />
+        {!hunks && prefs.diffMode === "split" && narrow && (
+          <Badge text={t("diff.inlineNarrow")} tone="muted" hint={t("diff.splitTooNarrow")} testID="ag-diff-inline-narrow" />
+        )}
         <IconButton icon="WrapText" label={t("diff.wrap")} toggled={prefs.diffWrap} onPress={() => void setPref("diffWrap", !prefs.diffWrap)} testID="ag-diff-wrap" />
         {!hunks && (
           <IconButton
