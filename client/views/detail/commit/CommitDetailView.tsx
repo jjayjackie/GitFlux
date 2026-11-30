@@ -186,7 +186,7 @@ function Header({ cwd, data }: { cwd: string; data: CommitDetail }) {
   const copy = useCopy();
   const status = useRepoStatus(cwd);
   const loaded = useLoadedCommits(cwd);
-  const actions = useCommitActions(cwd);
+  const actions = useCommitActions(cwd, { pushDetail: true });
   const head = status.data?.head ?? null;
   const followed = useMemo<Followed>(() => ({ upstream: status.data?.upstream ?? null, base: status.data?.base ?? null, all: false }), [status.data?.upstream, status.data?.base]);
   const items = actions({ hash: data.hash, subject: data.subject, refs: data.refs, ancestry: ancestry([...loaded.values()], head, data.hash) });
@@ -293,7 +293,7 @@ function ParentLink({ hash }: { hash: string }) {
   const label = t("detail.commitPane.openParent", { hash: hash.slice(0, 7) });
   const hover = useHint(label);
   return (
-    <Pressable {...hover} accessibilityRole="link" accessibilityLabel={label} onPress={() => setDetail({ kind: "commit", hash })} testID={`ag-commit-parent-${hash}`}>
+    <Pressable {...hover} accessibilityRole="link" accessibilityLabel={label} onPress={() => setDetail({ kind: "commit", hash }, { push: true })} testID={`ag-commit-parent-${hash}`}>
       <T size={th.small + 1} mono tone="accent">
         {hash.slice(0, 7)}
       </T>

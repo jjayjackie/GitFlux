@@ -165,7 +165,7 @@ function HistoryRow({
   const copy = useCopy();
   const [hovered, setHovered] = useState(false);
   const items = (): MenuItem[] => [
-    { id: "open", label: t("history.file.openCommit"), icon: codicon.gitCommit, onPress: () => setDetail({ kind: "commit", hash: commit.hash }) },
+    { id: "open", label: t("history.file.openCommit"), icon: codicon.gitCommit, onPress: () => setDetail({ kind: "commit", hash: commit.hash }, { push: true }) },
     {
       id: "blame",
       label: t("detail.commitPane.blameAt"),

@@ -228,8 +228,8 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
       ? [{ id: "open-file", label: t("changes.openFile"), icon: codicon.goToFile, onPress: () => openFile(path(file)), testID: `ag-menu-open-file-${file.path}` }]
       : []),
     separator("history"),
-    { id: "history", label: t("changes.fileHistory"), icon: codicon.history, disabled: !history, onPress: () => openFileHistory(cwd, file.path) },
-    { id: "blame", label: t("changes.blame"), icon: codicon.account, disabled: !history, onPress: () => openBlame(cwd, file.path) },
+    { id: "history", label: t("changes.fileHistory"), icon: codicon.history, disabled: !history, onPress: () => openFileHistory(cwd, file.path, { push: false }) },
+    { id: "blame", label: t("changes.blame"), icon: codicon.account, disabled: !history, onPress: () => openBlame(cwd, file.path, undefined, { push: false }) },
     separator("copy"),
     { id: "copy-path", label: t("changes.copyPath"), icon: codicon.copy, onPress: () => actions.copy(path(file)) },
     { id: "copy-relative", label: t("changes.copyRelativePath"), icon: codicon.copy, onPress: () => actions.copy(file.path) },

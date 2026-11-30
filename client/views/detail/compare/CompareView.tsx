@@ -42,7 +42,7 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
       <T mono size={th.small + 1} selectable testID="ag-compare-from">
         {shortHash(from)}
       </T>
-      <IconButton icon="ArrowLeftRight" label={t("detail.comparePane.swap")} onPress={() => setDetail({ kind: "compare", from: to, to: from })} testID="ag-compare-swap" />
+      <IconButton icon="ArrowLeftRight" label={t("detail.comparePane.swap")} onPress={() => setDetail({ kind: "compare", from: to, to: from }, { replace: true })} testID="ag-compare-swap" />
       <T mono size={th.small + 1} selectable testID="ag-compare-to">
         {shortHash(to)}
       </T>

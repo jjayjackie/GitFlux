@@ -210,13 +210,25 @@ test("explorer sidebar opens diffs and commit files in the main workspace window
   await expect(sidebar.getByTestId("ag-commit-files")).toBeVisible();
   await expect(sidebar.getByTestId("ag-diff-body")).toHaveCount(0);
 
-  await sidebar.locator('[data-testid^="ag-commit-files-file-"]').first().click();
+  const firstCommitFile = sidebar.locator('[data-testid^="ag-commit-files-file-"]:not([data-testid$="-more"])').first();
+  await firstCommitFile.click();
   await expect(sidebar.getByTestId("ag-commit-files")).toBeVisible();
   await expect(mainWindow.getByTestId("ag-diff-body")).toBeVisible();
   await expect(mainWindow.getByTestId("ag-diff-tab-title")).not.toContainText("README.md");
 
+  // Opening File History from a commit and pressing Back returns to the previously opened commit, not straight to the graph.
+  await firstCommitFile.click({ button: "right" });
+  await expect(sidebar.getByTestId("ag-menu")).toBeVisible();
+  await sidebar.getByTestId("ag-menu").getByRole("menuitem", { name: /file history/i }).click();
+  await expect(sidebar.getByTestId("ag-file-history")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-detail-close")).toBeVisible();
+  await sidebar.getByTestId("ag-detail-back").click();
+  await expect(sidebar.getByTestId("ag-commit-detail")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-detail-close")).toHaveCount(0);
+
   // Toggle back to classic inline panel mode from the toolbar menu; clicking a file now opens the inline detail overlay inside the sidebar.
   await sidebar.getByTestId("ag-detail-back").click();
+  await expect(sidebar.getByTestId("ag-detail-overlay")).toHaveCount(0);
   await sidebar.getByTestId("ag-toolbar-more").click();
   const saved = page.waitForResponse((res) => res.url().includes("/rpc/e2e-explorer-diff-mode/settings.view.write"));
   await sidebar.getByTestId("ag-toolbar-diff-placement").click();

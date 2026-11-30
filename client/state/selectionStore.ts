@@ -21,15 +21,28 @@ export type DetailTarget =
   | { kind: "conflict"; path: string };
 
 export type DetailKind = DetailTarget["kind"];
+export type ActiveDetailTarget = Exclude<DetailTarget, { kind: "none" }>;
+
+/** Maximum previous detail views kept in the per-workspace back-navigation stack. */
+export const DETAIL_HISTORY_MAX = 32;
+
+export interface DetailOptions {
+  /** Push the currently open detail onto `detailHistory` so Back returns to it (used for drill-down navigation). */
+  push?: boolean;
+  /** Keep `detailHistory` unchanged while replacing the active detail in place (e.g. Compare swap). */
+  replace?: boolean;
+}
 
 export interface Selection {
   /** The selected repository's root; null until one is chosen (the panel then takes the first). */
   repository: string | null;
   detail: DetailTarget;
+  /** Previous detail targets pushed during drill-down navigation, oldest first (bounded to DETAIL_HISTORY_MAX). */
+  detailHistory: readonly ActiveDetailTarget[];
 }
 
 export const NO_DETAIL: DetailTarget = { kind: "none" };
-const EMPTY: Selection = { repository: null, detail: NO_DETAIL };
+const EMPTY: Selection = { repository: null, detail: NO_DETAIL, detailHistory: [] };
 
 export const scopeKey = (hostId: string, workspaceId: string) => `${hostId}\u0000${workspaceId}`;
 
@@ -60,9 +73,9 @@ function update(hostId: string, workspaceId: string, change: (current: Selection
   emit();
 }
 
-/** Selects a repository. Choosing another one clears the detail column: what it showed belongs to the old one. */
+/** Selects a repository. Choosing another one clears the detail column and its back stack: what it showed belongs to the old one. */
 export function setRepository(hostId: string, workspaceId: string, root: string | null): void {
-  update(hostId, workspaceId, (current) => (current.repository === root ? current : { repository: root, detail: NO_DETAIL }));
+  update(hostId, workspaceId, (current) => (current.repository === root ? current : { repository: root, detail: NO_DETAIL, detailHistory: [] }));
 }
 
 /** Records the panel's initial resolved repository without clearing any detail target that was already set. */
@@ -70,9 +83,71 @@ export function syncInitialRepository(hostId: string, workspaceId: string, root:
   update(hostId, workspaceId, (current) => (current.repository !== null ? current : { ...current, repository: root }));
 }
 
-/** Shows something in the detail column; `{ kind: "none" }` closes it. */
-export function setDetail(hostId: string, workspaceId: string, detail: DetailTarget): void {
-  update(hostId, workspaceId, (current) => (sameDetail(current.detail, detail) ? current : { ...current, detail }));
+/**
+ * Shows something in the detail column; `{ kind: "none" }` closes it and clears the back stack.
+ * Pass `{ push: true }` for drill-down transitions (e.g. Commit → File History) so Back returns to the previous detail,
+ * or `{ replace: true }` to update in place while keeping the existing back stack.
+ */
+export function setDetail(hostId: string, workspaceId: string, detail: DetailTarget, options?: DetailOptions): void {
+  update(hostId, workspaceId, (current) => {
+    if (detail.kind === "none") {
+      if (current.detail.kind === "none" && current.detailHistory.length === 0) return current;
+      return { ...current, detail: NO_DETAIL, detailHistory: [] };
+    }
+    if (options?.push) {
+      if (sameDetail(current.detail, detail)) return current;
+      const nextHistory =
+        current.detail.kind !== "none" ? [...current.detailHistory, current.detail].slice(-DETAIL_HISTORY_MAX) : [];
+      return { ...current, detail, detailHistory: nextHistory };
+    }
+    if (options?.replace) {
+      if (sameDetail(current.detail, detail)) return current;
+      return { ...current, detail };
+    }
+    if (sameDetail(current.detail, detail) && current.detailHistory.length === 0) return current;
+    return { ...current, detail, detailHistory: [] };
+  });
+}
+
+/** Steps back to the previous detail in `detailHistory`, or closes the detail column if at the root. */
+export function popDetail(hostId: string, workspaceId: string): boolean {
+  const current = getSelection(hostId, workspaceId);
+  if (current.detail.kind === "none") return false;
+  update(hostId, workspaceId, (state) => {
+    if (state.detail.kind === "none") return state;
+    if (state.detailHistory.length > 0) {
+      const prev = state.detailHistory[state.detailHistory.length - 1];
+      return { ...state, detail: prev, detailHistory: state.detailHistory.slice(0, -1) };
+    }
+    return { ...state, detail: NO_DETAIL, detailHistory: [] };
+  });
+  return true;
+}
+
+const isViewerDetail = (entry: ActiveDetailTarget) => entry.kind === "file" || entry.kind === "conflict" || entry.kind === "blame";
+
+/** Removes inline viewer entries (file/conflict/blame) from `detailHistory` when workspace diff mode is active. */
+export function pruneViewerDetailsFromHistory(hostId: string, workspaceId: string): void {
+  update(hostId, workspaceId, (current) => {
+    if (!current.detailHistory.some(isViewerDetail)) return current;
+    return { ...current, detailHistory: current.detailHistory.filter((entry) => !isViewerDetail(entry)) };
+  });
+}
+
+/** Removes a dropped or popped stash from both the active detail and `detailHistory` so Back never revisits it. */
+export function dropStashDetail(hostId: string, workspaceId: string, hash: string): void {
+  update(hostId, workspaceId, (current) => {
+    const isTarget = (entry: DetailTarget) => entry.kind === "stash" && entry.hash === hash;
+    const nextHistory = current.detailHistory.filter((entry) => !isTarget(entry));
+    const historyChanged = nextHistory.length !== current.detailHistory.length;
+    if (isTarget(current.detail)) {
+      if (nextHistory.length > 0) {
+        return { ...current, detail: nextHistory[nextHistory.length - 1], detailHistory: nextHistory.slice(0, -1) };
+      }
+      return { ...current, detail: NO_DETAIL, detailHistory: [] };
+    }
+    return historyChanged ? { ...current, detailHistory: nextHistory } : current;
+  });
 }
 
 /** Whether two detail targets show the same thing. */

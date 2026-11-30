@@ -37,7 +37,11 @@ export interface ShellProps {
   detail: ReactNode;
   /** The detail column shows something: the narrow layout pushes it over the rest. */
   detailOpen: boolean;
-  /** The narrow layout's back control. */
+  /** True when the detail column has previous drill-down history to step back to (e.g. Commit → File History). */
+  canGoBackDetail?: boolean;
+  /** Steps back one level in the detail history (or closes the detail overlay when at root). */
+  onBackDetail?: () => void;
+  /** Closes the detail overlay completely. */
   onCloseDetail: () => void;
   /** Where diffs open: "workspace" balances Changes | Graph side by side until an inspector opens; "panel" uses the classic layout. */
   diffPlacement?: DiffPlacement;
@@ -47,7 +51,19 @@ export interface ShellProps {
 
 const FILL = { flex: 1, minWidth: 0, minHeight: 0 } as const;
 
-export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onCloseDetail, diffPlacement = "workspace", banner }: ShellProps) {
+export function Shell({
+  nav,
+  toolbar,
+  changes,
+  graph,
+  detail,
+  detailOpen,
+  canGoBackDetail = false,
+  onBackDetail,
+  onCloseDetail,
+  diffPlacement = "workspace",
+  banner,
+}: ShellProps) {
   const th = useTheme();
   const { t } = useT();
   const { layout } = useHostValue();
@@ -55,6 +71,7 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
   const [width, setWidth] = useState(0);
   const [drawer, setDrawer] = useState(false); // the medium layout's navigation drawer: closed until asked for
   const mode = layoutMode(width, layout.compact);
+  const backDetail = onBackDetail ?? onCloseDetail;
 
   const toggleNav = () => {
     if (mode === "medium") setDrawer((open) => !open);
@@ -232,8 +249,9 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
         {detailOpen && (
           // Over the rest rather than in its place, so that the list under it keeps its scroll position.
           <View testID="ag-detail-overlay" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: th.c.surface0 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", minHeight: th.row + 8, paddingHorizontal: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
-              <Button variant="ghost" small icon="ChevronLeft" label={t("shell.back")} onPress={onCloseDetail} testID="ag-detail-back" />
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: th.row + 8, paddingHorizontal: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
+              <Button variant="ghost" small icon="ChevronLeft" label={t("shell.back")} onPress={backDetail} testID="ag-detail-back" />
+              {canGoBackDetail && <IconButton icon="X" label={t("shell.closeDetail")} onPress={onCloseDetail} testID="ag-detail-close" />}
             </View>
             {column("detail", detail)}
           </View>

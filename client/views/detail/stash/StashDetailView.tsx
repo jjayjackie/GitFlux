@@ -14,7 +14,7 @@ import { useOpenViewer } from "../../../state/diffTab.ts";
 import { buildFileSiblings } from "../../../state/diffTabStore.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
-import { NO_DETAIL, useDetail } from "../../../state/selection.ts";
+import { dropStashDetail, useScope } from "../../../state/selection.ts";
 import { Button } from "../../../ui/Button.tsx";
 import { useDialogs } from "../../../ui/Dialog.tsx";
 import { EmptyState } from "../../../ui/EmptyState.tsx";
@@ -24,6 +24,7 @@ import { SplitPane } from "../../../ui/SplitPane.tsx";
 import { T } from "../../../ui/Text.tsx";
 import { useTheme } from "../../../ui/theme.ts";
 import { FileTree } from "../../files/FileTree.tsx";
+import { useFileMenu } from "../commit/fileMenu.ts";
 import { FileDiffView } from "../diff/FileDiffView.tsx";
 
 export interface StashDetailViewProps {
@@ -50,8 +51,9 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
   const toast = useToast();
   const dialogs = useDialogs();
   const formatTime = useFormatTime();
-  const [, setDetail] = useDetail();
+  const { hostId, workspaceId } = useScope();
   const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
+  const fileMenu = useFileMenu(cwd, stash.hash);
   const [chosen, setChosen] = useState<string | null>(null);
   const [split, setSplit] = useState<number | null>(null);
   const show = useGitQuery(stashShowRpc, { cwd, hash: stash.hash }, { staleTime: 60_000 });
@@ -122,7 +124,7 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
             void pop.run({ hash: stash.hash }).then((result) => {
               if (result.status !== "ok") return;
               reported(result.output.conflicted, t("stash.popped", { ref: stash.ref }));
-              if (!result.output.conflicted) setDetail(NO_DETAIL);
+              if (!result.output.conflicted) dropStashDetail(hostId, workspaceId, stash.hash);
             })
           }
           testID="ag-stash-detail-pop"
@@ -133,7 +135,7 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
           icon="Trash2"
           label={t("stash.drop")}
           disabled={busy}
-          onPress={() => dialogs.open<DropStashDialogProps>(DropStashDialog, { cwd, stash, onDropped: () => setDetail(NO_DETAIL) })}
+          onPress={() => dialogs.open<DropStashDialogProps>(DropStashDialog, { cwd, stash, onDropped: () => dropStashDetail(hostId, workspaceId, stash.hash) })}
           testID="ag-stash-detail-drop"
         />
       </View>
@@ -164,7 +166,7 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
           </T>
         )}
       </View>
-      <FileTree treeId={`stash-${stash.hash}`} files={files} selectedPath={selected?.path ?? null} onOpen={openStashFile} testID="ag-stash-files" />
+      <FileTree treeId={`stash-${stash.hash}`} files={files} selectedPath={selected?.path ?? null} onOpen={openStashFile} fileMenu={fileMenu} testID="ag-stash-files" />
     </View>
   );
 

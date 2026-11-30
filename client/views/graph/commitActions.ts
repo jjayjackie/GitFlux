@@ -74,7 +74,7 @@ export function useCopy() {
 }
 
 /** Builds a commit's menu entries. */
-export function useCommitActions(cwd: string): (target: CommitTarget) => MenuItem[] {
+export function useCommitActions(cwd: string, options?: { pushDetail?: boolean }): (target: CommitTarget) => MenuItem[] {
   const { t } = useT();
   const dispatch = useDispatch();
   const [, setDetail] = useDetail();
@@ -82,6 +82,7 @@ export function useCommitActions(cwd: string): (target: CommitTarget) => MenuIte
   const status = useRepoStatus(cwd).data;
   const head = status?.head ?? null;
   const branch = status?.branch ?? null;
+  const pushDetail = options?.pushDetail ?? false;
   return useCallback(
     (target: CommitTarget): MenuItem[] => {
       const picks = target.picks ?? [target.hash];
@@ -144,12 +145,12 @@ export function useCommitActions(cwd: string): (target: CommitTarget) => MenuIte
           disabled: head === null || target.hash === head,
           reason: noHead,
           onPress: () => {
-            if (head !== null) setDetail({ kind: "compare", from: target.hash, to: head });
+            if (head !== null) setDetail({ kind: "compare", from: target.hash, to: head }, pushDetail ? { push: true } : undefined);
           },
         },
       ];
       const compare = target.compare;
-      if (compare) items.push({ id: COMMIT_ACTION.compareSelected, label: t("graph.menu.compareSelected"), onPress: () => setDetail({ kind: "compare", from: compare.from, to: compare.to }) });
+      if (compare) items.push({ id: COMMIT_ACTION.compareSelected, label: t("graph.menu.compareSelected"), onPress: () => setDetail({ kind: "compare", from: compare.from, to: compare.to }, pushDetail ? { push: true } : undefined) });
       const selection = target.selection;
       if (selection) items.push({ id: COMMIT_ACTION.select, label: selection.selected ? t("graph.menu.deselect") : t("graph.menu.select"), checked: selection.selected, onPress: selection.toggle });
       items.push(
@@ -159,6 +160,6 @@ export function useCommitActions(cwd: string): (target: CommitTarget) => MenuIte
       );
       return items;
     },
-    [t, dispatch, setDetail, copy, head, branch],
+    [t, dispatch, setDetail, copy, head, branch, pushDetail],
   );
 }

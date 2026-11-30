@@ -11,7 +11,7 @@ import { View } from "react-native";
 import type { DiffSource, FileChange } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useLayoutMode } from "../../layout/pane.ts";
-import { NO_DETAIL, useDetail } from "../../state/selection.ts";
+import { useDetail, useDetailNavigation } from "../../state/selection.ts";
 import type { DetailTarget } from "../../state/selection.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { FileIcon } from "../../ui/FileIcon.tsx";
@@ -38,7 +38,8 @@ export function DetailView({ cwd }: DetailViewProps) {
   const th = useTheme();
   const { t } = useT();
   const mode = useLayoutMode();
-  const [detail, setDetail] = useDetail();
+  const [detail] = useDetail();
+  const { canGoBack, goBack, closeAll } = useDetailNavigation();
   if (detail.kind === "none") return <EmptyState icon="FileDiff" title={t("shell.nothingSelected")} testID="ag-detail-empty" />;
   return (
     <View testID="ag-detail" style={{ flex: 1, minHeight: 0 }}>
@@ -54,10 +55,11 @@ export function DetailView({ cwd }: DetailViewProps) {
           borderColor: th.c.border,
         }}
       >
+        {mode !== "narrow" && canGoBack && <IconButton icon="ChevronLeft" label={t("shell.back")} onPress={goBack} testID="ag-detail-back" />}
         <View style={{ flex: 1, minWidth: 0 }} testID="ag-detail-title">
           <Title detail={detail} />
         </View>
-        {mode !== "narrow" && <IconButton icon="X" label={t("shell.closeDetail")} onPress={() => setDetail(NO_DETAIL)} testID="ag-detail-close" />}
+        {mode !== "narrow" && <IconButton icon="X" label={t("shell.closeDetail")} onPress={closeAll} testID="ag-detail-close" />}
       </View>
       <View key={JSON.stringify(detail)} style={{ flex: 1, minHeight: 0 }}>
         <Pane cwd={cwd} detail={detail} />

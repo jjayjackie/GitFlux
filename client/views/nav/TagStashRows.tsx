@@ -7,7 +7,7 @@ import { useT } from "../../i18n/messages.ts";
 import { tagMenu } from "../../dialogs/refs/refMenus.ts";
 import { DropStashDialog } from "../../dialogs/refs/DropStashDialog.tsx";
 import type { DropStashDialogProps } from "../../dialogs/refs/DropStashDialog.tsx";
-import { NO_DETAIL } from "../../state/selection.ts";
+import { dropStashDetail, useScope } from "../../state/selection.ts";
 import * as codicon from "../../ui/codicons.ts";
 import { MoreButton, separator, useContextMenu } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
@@ -57,14 +57,13 @@ export function TagRow({ row, env }: RowViewProps<"tag">) {
 export function StashRow({ row, env }: RowViewProps<"stash">) {
   const th = useTheme();
   const { t } = useT();
+  const { hostId, workspaceId } = useScope();
   const { cwd, dialogs, actions } = env;
   const stash = row.stash;
   const shown = env.detail.kind === "stash" && env.detail.hash === stash.hash;
   const [hovered, hover] = useHovered();
   const show = () => env.setDetail({ kind: "stash", hash: stash.hash });
-  const closeIfShown = (gone: StashEntry) => {
-    if (env.detail.kind === "stash" && env.detail.hash === gone.hash) env.setDetail(NO_DETAIL);
-  };
+  const closeIfShown = (gone: StashEntry) => dropStashDetail(hostId, workspaceId, gone.hash);
   const busy = actions.can.stash;
   const items = (): MenuItem[] => [
     { id: "show", label: t("stash.show"), icon: "FileDiff", onPress: show },

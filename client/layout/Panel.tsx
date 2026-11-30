@@ -22,7 +22,16 @@ import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
 import { keys } from "../state/keys.ts";
 import { usePrefs } from "../state/prefs.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
-import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
+import {
+  popDetail,
+  pruneViewerDetailsFromHistory,
+  ScopeProvider,
+  useCommand,
+  useDetail,
+  useDetailNavigation,
+  useScope,
+  useSelectedRepository,
+} from "../state/selection.ts";
 import { deliver, setRepository as storeRepository, syncInitialRepository } from "../state/selectionStore.ts";
 import { useView, ViewProvider } from "../state/view.ts";
 import { Banner } from "../ui/Banner.tsx";
@@ -87,12 +96,11 @@ function Workspace({ workspaceId }: { workspaceId: string }) {
   const { t } = useT();
   const dialogs = useDialogs();
   const { hostId } = useScope();
-  const [, setDetail] = useDetail();
   useReconnectRefresh();
   usePanelShortcuts();
   useCommand(["show-shortcuts", "close-detail"], (command) => {
     if (command.type === "show-shortcuts") dialogs.open(ShortcutsDialog, {});
-    else setDetail(NO_DETAIL);
+    else popDetail(hostId, workspaceId);
   });
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
   useEffect(() => {
@@ -113,7 +121,8 @@ function Repositories({ directory }: { directory: string }) {
   const { prefs } = usePrefs();
   const { view, setView } = useView();
   const [chosen, choose] = useSelectedRepository();
-  const [detail, setDetail] = useDetail();
+  const [detail] = useDetail();
+  const { canGoBack, goBack, closeAll } = useDetailNavigation();
   const invalidateRepo = useInvalidateRepo();
   const queryClient = useQueryClient();
   const callDiscover = useRpc(repoDiscoverRpc);
@@ -151,20 +160,22 @@ function Repositories({ directory }: { directory: string }) {
   }, [data, selectedRoot, chosen, chosenStillExists, hostId, workspaceId, view.repository, setView]);
 
   // When switching from inline "panel" mode to "workspace" mode while a file/conflict/blame is open in `detail`,
-  // promote it to the main-window Diff tab and clear the inline pane.
+  // promote it to the main-window Diff tab, prune inline viewer entries from `detailHistory`, and pop back to any
+  // underlying inspector (e.g. Commit / File History) or close the inline pane.
   useEffect(() => {
     if (prefs.diffPlacement !== "workspace" || !selectedRoot) return;
+    pruneViewerDetailsFromHistory(hostId, workspaceId);
     if (detail.kind === "file") {
       openWorkspaceViewer(hostId, workspaceId, { kind: "file", cwd: selectedRoot, source: detail.source, file: detail.file });
-      setDetail(NO_DETAIL);
+      popDetail(hostId, workspaceId);
     } else if (detail.kind === "conflict") {
       openWorkspaceViewer(hostId, workspaceId, { kind: "conflict", cwd: selectedRoot, path: detail.path });
-      setDetail(NO_DETAIL);
+      popDetail(hostId, workspaceId);
     } else if (detail.kind === "blame") {
       openWorkspaceViewer(hostId, workspaceId, detail.rev === undefined ? { kind: "blame", cwd: selectedRoot, path: detail.path } : { kind: "blame", cwd: selectedRoot, path: detail.path, rev: detail.rev });
-      setDetail(NO_DETAIL);
+      popDetail(hostId, workspaceId);
     }
-  }, [prefs.diffPlacement, detail, selectedRoot, hostId, workspaceId, setDetail]);
+  }, [prefs.diffPlacement, detail, selectedRoot, hostId, workspaceId]);
 
   useCommand(["refresh"], () => {
     const discoveryKey = keys.repositories(host.id, directory, { includeParent: true });
@@ -249,7 +260,9 @@ function Repositories({ directory }: { directory: string }) {
       graph={<GraphView key={cwd} cwd={cwd} />}
       detail={<DetailView key={cwd} cwd={cwd} />}
       detailOpen={detail.kind !== "none"}
-      onCloseDetail={() => setDetail(NO_DETAIL)}
+      canGoBackDetail={canGoBack}
+      onBackDetail={goBack}
+      onCloseDetail={closeAll}
       diffPlacement={prefs.diffPlacement}
       />
       </RefMenuProvider>

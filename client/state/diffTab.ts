@@ -8,6 +8,7 @@ import { getWorkspaceViewer, openMainWorkspacePanel, openWorkspaceViewer, subscr
 import type { ViewerState, ViewerTarget } from "./diffTabStore.ts";
 import { usePrefs } from "./prefs.ts";
 import { useDetail, useScope } from "./selection.ts";
+import type { DetailOptions } from "./selection.ts";
 import { setDetail as storeDetail, setRepository as storeRepository } from "./selectionStore.ts";
 import { writeStoredRepo } from "../web.ts";
 
@@ -27,11 +28,11 @@ export interface ViewerOpener {
   viewerTarget: ViewerTarget | null;
   openFileDiff(cwd: string, source: DiffSource, file: FileChange, siblings?: readonly ViewerTarget[]): void;
   openConflict(cwd: string, path: string, siblings?: readonly ViewerTarget[]): void;
-  openBlame(cwd: string, path: string, rev?: string): void;
+  openBlame(cwd: string, path: string, rev?: string, options?: DetailOptions): void;
   /** Opens a commit in the inspector for `cwd` (focusing the main panel when called from inside the Diff tab). */
-  openCommit(cwd: string, hash: string): void;
+  openCommit(cwd: string, hash: string, options?: DetailOptions): void;
   /** Opens a file's history in the inspector for `cwd` (focusing the main panel when called from inside the Diff tab). */
-  openFileHistory(cwd: string, path: string): void;
+  openFileHistory(cwd: string, path: string, options?: DetailOptions): void;
   /** The currently highlighted file path for a working/staged section, matching whichever placement is active. */
   selectedFileIn(cwd: string, sourceKind: "staged" | "changes"): string | null;
   /** The currently highlighted conflict path, matching whichever placement is active. */
@@ -79,37 +80,38 @@ export function useOpenViewer(): ViewerOpener {
   );
 
   const openBlame = useCallback(
-    (cwd: string, path: string, rev?: string) => {
+    (cwd: string, path: string, rev?: string, options?: DetailOptions) => {
       const next = rev === undefined ? ({ kind: "blame", path } as const) : ({ kind: "blame", path, rev } as const);
+      const nav = options ?? { push: true };
       if (diffPlacement === "workspace") {
         openWorkspaceViewer(hostId, workspaceId, rev === undefined ? { kind: "blame", cwd, path } : { kind: "blame", cwd, path, rev });
       } else if (inDiffTab) {
         storeRepository(hostId, workspaceId, cwd);
         writeStoredRepo(hostId, workspaceId, cwd);
-        storeDetail(hostId, workspaceId, next);
+        storeDetail(hostId, workspaceId, next, nav);
         openMainWorkspacePanel(workspaceId);
       } else {
-        setDetail(next);
+        setDetail(next, nav);
       }
     },
     [diffPlacement, hostId, workspaceId, inDiffTab, setDetail],
   );
 
   const openCommit = useCallback(
-    (cwd: string, hash: string) => {
+    (cwd: string, hash: string, options?: DetailOptions) => {
       storeRepository(hostId, workspaceId, cwd);
       writeStoredRepo(hostId, workspaceId, cwd);
-      storeDetail(hostId, workspaceId, { kind: "commit", hash });
+      storeDetail(hostId, workspaceId, { kind: "commit", hash }, options ?? { push: true });
       if (inDiffTab) openMainWorkspacePanel(workspaceId);
     },
     [hostId, workspaceId, inDiffTab],
   );
 
   const openFileHistory = useCallback(
-    (cwd: string, path: string) => {
+    (cwd: string, path: string, options?: DetailOptions) => {
       storeRepository(hostId, workspaceId, cwd);
       writeStoredRepo(hostId, workspaceId, cwd);
-      storeDetail(hostId, workspaceId, { kind: "fileHistory", path });
+      storeDetail(hostId, workspaceId, { kind: "fileHistory", path }, options ?? { push: true });
       if (inDiffTab) openMainWorkspacePanel(workspaceId);
     },
     [hostId, workspaceId, inDiffTab],
