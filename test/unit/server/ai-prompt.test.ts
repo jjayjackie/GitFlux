@@ -729,6 +729,48 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   }
   assert.ok(tsLexOut.includes('const keep = "KEEP_AFTER_INLINE_BC"; // harmless ts note'));
   assert.equal(redactContent(tsLexOut, { mode: "code" }), tsLexOut, "multiline template & block comment redaction must be idempotent");
+
+  // Round 14 P0 #1: Embedded YAML passphrases & block scalars inside a multiline TS template literal are redacted
+  // while keeping lexical tracking active for adjacent public fields and closing-line comments.
+  const tsEmbeddedYamlTemplate = [
+    "const cfg = `",
+    "  password: correct horse battery staple passphrase",
+    "  client_secret: |-",
+    "    EMBEDDED_TEMPLATE_BLOCK_SECRET",
+    "  public_in_template: KEEP_TEMPLATE_PUBLIC",
+    "`; // password: AFTER_EMBEDDED_YAML_SECRET",
+  ].join("\n");
+  const tsYamlOut = redactContent(tsEmbeddedYamlTemplate, { mode: "code" });
+  for (const leaked of ["correct", "horse", "battery", "staple", "passphrase", "EMBEDDED_TEMPLATE_BLOCK_SECRET", "AFTER_EMBEDDED_YAML_SECRET"]) {
+    assert.equal(tsYamlOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${tsYamlOut}`);
+  }
+  assert.ok(tsYamlOut.includes("public_in_template: KEEP_TEMPLATE_PUBLIC"));
+  assert.equal(redactContent(tsYamlOut, { mode: "code" }), tsYamlOut, "embedded YAML template redaction must be idempotent");
+
+  // Round 14 P0 #2: JS/TS regex literals containing backticks (`/`/`, `/[`"'/]/`, `/password: `x`/g`) never enter
+  // template literal state or hide credentials in same-line or following `//` comments.
+  const regexBacktickCode = [
+    "const re1 = /`/;",
+    "// password: AFTER_REGEX_LINE_SECRET_111",
+    "const re2 = /[`\"'/]/g; // password: SAME_LINE_REGEX_SECRET_222",
+    "const re3 = /password: `x`/g; // api_key: REGEX_MATCH_SKIP_SECRET_333",
+    "const div = a / b; // harmless division note",
+  ].join("\n");
+  const regexOut = redactContent(regexBacktickCode, { mode: "code" });
+  for (const leaked of ["AFTER_REGEX_LINE_SECRET_111", "SAME_LINE_REGEX_SECRET_222", "REGEX_MATCH_SKIP_SECRET_333"]) {
+    assert.equal(regexOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${regexOut}`);
+  }
+  assert.ok(regexOut.includes("const re1 = /`/;"));
+  assert.ok(regexOut.includes("const div = a / b; // harmless division note"));
+  assert.equal(redactContent(regexOut, { mode: "code" }), regexOut, "regex-backtick code redaction must be idempotent");
+
+  // Round 14 P1 #3: Single-line block comment containing thousands of quoted credentials stays strictly O(line.length).
+  const bigBlockComment = `/* [${Array.from({ length: 5_000 }, (_, i) => `{"api_key":"bc_secret_${i}_xxxx"}`).join(",")}] */ const safe = "KEEP_AFTER_BIG_BC";`;
+  const tBigBc = Date.now();
+  const bigBcOut = redactContent(bigBlockComment, { mode: "code" });
+  assert.ok(Date.now() - tBigBc < 1_000, "block-comment scanning with thousands of credentials must stay linear O(line.length)");
+  assert.equal(bigBcOut.includes("bc_secret_"), false);
+  assert.ok(bigBcOut.includes('const safe = "KEEP_AFTER_BIG_BC";'));
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
@@ -886,14 +928,14 @@ test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap
   });
   assert.equal(gitSwapRes.ok, false, "replacing .git inside unchanged parent dir must fail closed");
 
-  // 6. Round 13 P1 #2: Valid POSIX pathname containing both an embedded newline and a trailing space tracks HEAD
-  //    accurately instead of splitting `--show-toplevel` into a false nonempty prefix (`D:plain`).
+  // 6. Round 13 P1 #2 + Round 14 P2: Valid POSIX pathname containing an embedded newline, trailing space, AND a
+  //    terminal carriage return (`\r`) tracks HEAD accurately instead of stripping `\r` as CRLF or splitting `--show-toplevel`.
   if (process.platform !== "win32") {
-    const nlName = "nested\nline ";
+    const nlName = "nested\nline \r";
     const nlDir = join(root, nlName);
     makeRepo(nlDir, "nl-v1");
     const nlRes1 = await fingerprintNestedDirectory(root, `${nlName}/`, gitRun);
-    assert.equal(nlRes1.ok, true, "nested repo with newline & trailing space in path must fingerprint cleanly");
+    assert.equal(nlRes1.ok, true, "nested repo with newline, space, and terminal CR in path must fingerprint cleanly");
     assert.ok(nlRes1.token.startsWith("D:") && nlRes1.token !== "D:plain", `expected HEAD OID token, got ${nlRes1.token}`);
 
     writeFileSync(join(nlDir, "file.txt"), "nl-v2\n", "utf8");
@@ -909,8 +951,54 @@ test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap
 
     const nlRes2 = await fingerprintNestedDirectory(root, `${nlName}/`, gitRun);
     assert.equal(nlRes2.ok, true);
-    assert.notEqual(nlRes2.token, nlRes1.token, "advancing HEAD inside newline-named nested repo must change fingerprint");
+    assert.notEqual(nlRes2.token, nlRes1.token, "advancing HEAD inside newline/CR-named nested repo must change fingerprint");
+
+    // 7. Round 14 P1 #1: FIFO `.git` marker must open nonblockingly (`O_NONBLOCK`) and fail closed immediately.
+    const fifoDir = join(root, "fifo-repo");
+    mkdirSync(fifoDir);
+    execFileSync("mkfifo", [join(fifoDir, ".git")], { stdio: "ignore" });
+    const tFifo = Date.now();
+    const fifoRes = await fingerprintNestedDirectory(root, "fifo-repo/", gitRun);
+    assert.ok(Date.now() - tFifo < 1_000, "opening a FIFO `.git` marker must never block");
+    assert.equal(fifoRes.ok, false);
+    assert.equal(fifoRes.token, "type-changed");
   }
+
+  // 8. Round 14 P1 #2: Regular `.git` gitfile (submodule / linked worktree layout) pins its target administrative
+  //    gitdir too — normal HEAD advances are tracked, while replacing the target gitdir mid-inspection fails closed.
+  const gfWorkDir = join(root, "gitfile-work");
+  const gfAdminDir = join(root, "gitfile-admin");
+  const gfDonorDir = join(root, "gitfile-donor");
+  makeRepo(gfWorkDir, "gf-v1");
+  renameSync(join(gfWorkDir, ".git"), gfAdminDir);
+  writeFileSync(join(gfWorkDir, ".git"), "gitdir: ../gitfile-admin\n", "utf8");
+
+  const gfRes1 = await fingerprintNestedDirectory(root, "gitfile-work/", gitRun);
+  assert.equal(gfRes1.ok, true, "regular `.git` gitfile repo must fingerprint cleanly");
+  assert.ok(gfRes1.token.startsWith("D:") && gfRes1.token !== "D:plain");
+
+  writeFileSync(join(gfWorkDir, "file.txt"), "gf-v2\n", "utf8");
+  const gfEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  execFileSync("git", ["add", "--all"], { cwd: gfWorkDir, stdio: "ignore", env: gfEnv });
+  execFileSync("git", ["commit", "--quiet", "-m", "gf-v2"], { cwd: gfWorkDir, stdio: "ignore", env: gfEnv });
+  const gfRes2 = await fingerprintNestedDirectory(root, "gitfile-work/", gitRun);
+  assert.equal(gfRes2.ok, true);
+  assert.notEqual(gfRes2.token, gfRes1.token, "advancing HEAD in a gitfile repo must change fingerprint");
+
+  makeRepo(gfDonorDir, "donor");
+  const gfSwapRes = await fingerprintNestedDirectory(root, "gitfile-work/", gitRun, undefined, {
+    beforeGitRead: async () => {
+      rmSync(gfAdminDir, { recursive: true, force: true });
+      renameSync(join(gfDonorDir, ".git"), gfAdminDir);
+    },
+  });
+  assert.equal(gfSwapRes.ok, false, "replacing the administrative gitdir targeted by a regular `.git` file must fail closed");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

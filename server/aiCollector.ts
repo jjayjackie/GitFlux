@@ -8,9 +8,9 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readFile, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   AI_COLLECT_TIMEOUT_MS,
   AI_DETAILED_FILES_MAX,
@@ -493,7 +493,9 @@ async function streamFilePatch(
 }
 
 const OPEN_NOFOLLOW_FLAGS =
-  fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+  fsConstants.O_RDONLY |
+  (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+  (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
 
 type VerifiedOpenResult =
   | { kind: "file"; fd: FileHandle; stat: Stats; abs: string }
@@ -565,7 +567,8 @@ const OPEN_DIR_NOFOLLOW_FLAGS =
   typeof fsConstants.O_DIRECTORY === "number" && process.platform !== "win32"
     ? fsConstants.O_RDONLY |
       fsConstants.O_DIRECTORY |
-      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0)
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+      (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0)
     : null;
 
 export interface NestedDirectoryHooks {
@@ -626,13 +629,18 @@ export async function fingerprintNestedDirectory(
     return { ok: false, token: "outside" };
   }
 
+  // On POSIX, Git terminates `rev-parse` path output with a single `\n`, so a directory name ending in a literal
+  // `\r` must preserve that `\r` (only Windows strips `\r\n`).
   const stripTrailingLineEnd = (s: string): string =>
-    s.endsWith("\r\n") ? s.slice(0, -2) : s.endsWith("\n") ? s.slice(0, -1) : s;
+    process.platform === "win32" && s.endsWith("\r\n") ? s.slice(0, -2) : s.endsWith("\n") ? s.slice(0, -1) : s;
 
   let dirFd: FileHandle | undefined;
   let gitMarkerFd: FileHandle | undefined;
+  let gitDirFd: FileHandle | undefined;
   let pinnedDirStat: BigIntStats;
   let pinnedGitStat: BigIntStats | null = null;
+  let pinnedTargetGitDirStat: BigIntStats | null = null;
+  let resolvedTargetGitDir: string | null = null;
   let expectedRealGitDir: string | null = null;
   const gitMarkerPath = join(abs, ".git");
 
@@ -733,6 +741,48 @@ export async function fingerprintNestedDirectory(
           }
         }
       }
+
+      if (pinnedTargetGitDirStat !== null && expectedRealGitDir !== null && resolvedTargetGitDir !== null) {
+        let postTargetReal: string;
+        let postTargetSt: BigIntStats;
+        try {
+          postTargetReal = await realpath(resolvedTargetGitDir);
+          if (!samePathText(postTargetReal, expectedRealGitDir)) return false;
+          postTargetSt = await lstat(expectedRealGitDir, { bigint: true });
+        } catch {
+          return false;
+        }
+        if (
+          !postTargetSt.isDirectory() ||
+          postTargetSt.isSymbolicLink() ||
+          ((pinnedTargetGitDirStat.ino !== 0n || postTargetSt.ino !== 0n) &&
+            (pinnedTargetGitDirStat.dev !== postTargetSt.dev || pinnedTargetGitDirStat.ino !== postTargetSt.ino)) ||
+          postTargetSt.ctimeNs !== pinnedTargetGitDirStat.ctimeNs ||
+          postTargetSt.mtimeNs !== pinnedTargetGitDirStat.mtimeNs
+        ) {
+          return false;
+        }
+        if (gitDirFd === undefined && pinnedTargetGitDirStat.birthtimeNs !== postTargetSt.birthtimeNs) {
+          return false;
+        }
+        if (gitDirFd !== undefined) {
+          try {
+            const liveTarget = await gitDirFd.stat({ bigint: true });
+            if (
+              !liveTarget.isDirectory() ||
+              liveTarget.nlink === 0n ||
+              liveTarget.dev !== postTargetSt.dev ||
+              liveTarget.ino !== postTargetSt.ino ||
+              liveTarget.ctimeNs !== pinnedTargetGitDirStat.ctimeNs ||
+              liveTarget.mtimeNs !== pinnedTargetGitDirStat.mtimeNs
+            ) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+      }
       return true;
     };
 
@@ -742,8 +792,8 @@ export async function fingerprintNestedDirectory(
 
     if (hooks?.afterPin) await hooks.afterPin();
 
-    // Pin the `.git` marker itself (directory OR regular gitfile) with `O_NOFOLLOW` on POSIX (`lstat` on Windows)
-    // so replacing `.git` while keeping `abs`'s inode unchanged is detected immediately.
+    // Pin the `.git` marker itself (directory OR regular gitfile) nonblockingly with `O_NOFOLLOW | O_NONBLOCK`
+    // on POSIX (`lstat` on Windows) so a FIFO cannot block the worker and replacing `.git` is detected immediately.
     try {
       if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
         gitMarkerFd = await open(gitMarkerPath, OPEN_NOFOLLOW_FLAGS);
@@ -756,13 +806,58 @@ export async function fingerprintNestedDirectory(
       }
       if (pinnedGitStat.isDirectory()) {
         expectedRealGitDir = await realpath(gitMarkerPath);
+      } else {
+        // Regular `.git` gitfile (submodules & linked worktrees): read `gitdir:` from the pinned file handle,
+        // resolve its target administrative directory, and pin THAT directory too so retargeting or replacing
+        // the administrative gitdir fails closed.
+        const GITFILE_MAX_BYTES = 8 * 1024;
+        if (pinnedGitStat.size > BigInt(GITFILE_MAX_BYTES)) {
+          return { ok: false, token: "dir-unreadable" };
+        }
+        let gitfileText: string;
+        if (gitMarkerFd !== undefined) {
+          const byteLen = Number(pinnedGitStat.size);
+          const buf = Buffer.alloc(Math.max(byteLen, 1));
+          let off = 0;
+          while (off < byteLen) {
+            const { bytesRead } = await gitMarkerFd.read(buf, off, byteLen - off, off);
+            if (bytesRead <= 0) break;
+            off += bytesRead;
+          }
+          gitfileText = buf.subarray(0, off).toString("utf8");
+        } else {
+          gitfileText = await readFile(gitMarkerPath, "utf8");
+        }
+        const firstLineEnd = gitfileText.indexOf("\n");
+        const rawLine = firstLineEnd === -1 ? gitfileText : gitfileText.slice(0, firstLineEnd);
+        const strippedLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (!strippedLine.startsWith("gitdir:")) {
+          return { ok: false, token: "dir-unreadable" };
+        }
+        const rawTarget = strippedLine.slice("gitdir:".length).replace(/^[ \t]+/, "");
+        if (!rawTarget) {
+          return { ok: false, token: "dir-unreadable" };
+        }
+        resolvedTargetGitDir = resolve(expectedRealAbs, rawTarget);
+        expectedRealGitDir = await realpath(resolvedTargetGitDir);
+        if (OPEN_DIR_NOFOLLOW_FLAGS !== null) {
+          gitDirFd = await open(expectedRealGitDir, OPEN_DIR_NOFOLLOW_FLAGS);
+          pinnedTargetGitDirStat = await gitDirFd.stat({ bigint: true });
+        } else {
+          pinnedTargetGitDirStat = await lstat(expectedRealGitDir, { bigint: true });
+        }
+        if (!pinnedTargetGitDirStat.isDirectory() || pinnedTargetGitDirStat.isSymbolicLink()) {
+          return { ok: false, token: "type-changed" };
+        }
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code === "ENOTDIR" || code === "ELOOP") {
         return { ok: false, token: "type-changed" };
       }
-      if (code !== "ENOENT") {
+      if (pinnedGitStat === null && code === "ENOENT") {
+        // `.git` marker itself does not exist -> handled below after identity re-verification.
+      } else {
         return { ok: false, token: "dir-unreadable" };
       }
     }
@@ -783,7 +878,7 @@ export async function fingerprintNestedDirectory(
 
     try {
       // Query `--show-prefix`, `--show-toplevel`, and `--absolute-git-dir` independently and strip ONLY Git's single
-      // terminating line break so valid POSIX pathnames containing newlines or trailing spaces are preserved verbatim.
+      // terminating line break so valid POSIX pathnames containing newlines, trailing spaces, or `\r` stay verbatim.
       const [prefixOut, topOut, gitDirOut] = await Promise.all([
         runRead(["-C", abs, "rev-parse", "--show-prefix"]),
         runRead(["-C", abs, "rev-parse", "--show-toplevel"]),
@@ -801,11 +896,12 @@ export async function fingerprintNestedDirectory(
       if (!samePathText(gitRealTop, expectedRealAbs)) {
         return { ok: false, token: "type-changed" };
       }
-      if (expectedRealGitDir !== null) {
-        const gitRealDir = await realOrSelf(rawGitDir);
-        if (!samePathText(gitRealDir, expectedRealGitDir)) {
-          return { ok: false, token: "type-changed" };
-        }
+      if (expectedRealGitDir === null) {
+        return { ok: false, token: "dir-unreadable" };
+      }
+      const gitRealDir = await realOrSelf(rawGitDir);
+      if (!samePathText(gitRealDir, expectedRealGitDir)) {
+        return { ok: false, token: "type-changed" };
       }
 
       // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
@@ -827,6 +923,7 @@ export async function fingerprintNestedDirectory(
     if (code === "ENOENT") return { ok: false, token: "missing" };
     return { ok: false, token: "dir-unreadable" };
   } finally {
+    await gitDirFd?.close().catch(() => {});
     await gitMarkerFd?.close().catch(() => {});
     await dirFd?.close().catch(() => {});
   }

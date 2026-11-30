@@ -2856,3 +2856,60 @@ test("ai Round 13 hardening: blank-separated commented YAML scalars, credentials
     plugin.stop();
   }
 });
+
+test("ai Round 14 hardening: embedded YAML passphrases in TS multiline templates and regex literals containing backticks before credential comments", async (t) => {
+  const repo = repository(t);
+  repo.write("src/r14-template.ts", "export const tpl = ``;\n");
+  repo.write("src/r14-regex.ts", "export const re = /a/;\n");
+  repo.commit("seed");
+
+  repo.write(
+    "src/r14-template.ts",
+    [
+      "export const tpl = `",
+      "  password: R14_EMBEDDED_MULTI WORD TEMPLATE PASSPHRASE",
+      "  client_secret: |-",
+      "    R14_EMBEDDED_BLOCK_SECRET",
+      "  public_in_template: KEEP_R14_TEMPLATE_PUBLIC",
+      "`; // password: R14_AFTER_TEMPLATE_COMMENT_SECRET",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "src/r14-regex.ts",
+    [
+      "export const hasBacktick = /`/g;",
+      "// password: R14_AFTER_REGEX_BACKTICK_SECRET",
+      "export const keepRegex = true; // harmless r14 regex note",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r14-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "R14_EMBEDDED_MULTI",
+      "PASSPHRASE",
+      "R14_EMBEDDED_BLOCK_SECRET",
+      "R14_AFTER_TEMPLATE_COMMENT_SECRET",
+      "R14_AFTER_REGEX_BACKTICK_SECRET",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of ["KEEP_R14_TEMPLATE_PUBLIC", "// harmless r14 regex note"]) {
+      assert.ok(prompt.includes(kept), `expected public field or harmless comment ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+});
