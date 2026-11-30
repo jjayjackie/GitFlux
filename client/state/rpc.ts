@@ -80,7 +80,7 @@ export function useGitQuery<I extends ZodType, O extends ZodType, Data = ZodOutp
   const interval = options.refetchInterval;
   return useQuery<ZodOutput<O>, Error, Data>({
     queryKey: rpcKey(host.id, contract.name, input as unknown as Readonly<Record<string, unknown>> | null),
-    queryFn: () => call(input as ZodInput<I>),
+    queryFn: () => call(input as unknown as Parameters<typeof call>[0]),
     enabled: host.online && input !== null && options.enabled !== false,
     select: options.select,
     staleTime: options.staleTime,
@@ -221,7 +221,7 @@ export function useGitMutation<I extends ZodType, O extends ZodType>(
       });
       let result: GitMutationResult<Output> = { status: "unknown" };
       try {
-        const answer = await Promise.race([send(Object.assign({}, input, { cwd }) as unknown as ZodInput<I>), watchdog]);
+        const answer = await Promise.race([send(Object.assign({}, input, { cwd }) as unknown as Parameters<typeof send>[0]), watchdog]);
         result = answer === TIMED_OUT ? { status: "unknown" } : { status: "ok", output: answer as Output };
       } catch (error) {
         result = isGitError(error) ? { status: "error", error, info: gitErrorFrom(error) } : { status: "unknown" };

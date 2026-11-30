@@ -6,10 +6,10 @@
 //   <IconButton icon="Search" label={t("common.search")} toggled={searching} onPress={toggleSearch} />
 //   <IconButton icon={codicon.repoPush} label={t("toolbar.push")} disabled reason={gate.reason} onPress={push} />
 
-import { forwardRef, useState } from "react";
+import { forwardRef } from "react";
 import type { ForwardedRef } from "react";
 import { Pressable } from "react-native";
-import type { View } from "react-native";
+import type { PressableStateCallbackType, View } from "react-native";
 import { useHint } from "./floating/Tooltip.tsx";
 import { Glyph } from "./Glyph.tsx";
 import type { IconSource } from "./Glyph.tsx";
@@ -36,7 +36,6 @@ export interface IconButtonProps {
 
 function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, reason, toggled, color, danger, size, testID }: IconButtonProps, forwarded: ForwardedRef<View>) {
   const th = useTheme();
-  const [hovered, setHovered] = useState(false);
   const hover = useHint(disabled && reason ? reason : (hint ?? label));
   const setRef = (node: View | null) => {
     hover.ref.current = node;
@@ -46,14 +45,6 @@ function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, rea
   return (
     <Pressable
       {...hover}
-      onHoverIn={() => {
-        setHovered(true);
-        hover.onHoverIn();
-      }}
-      onHoverOut={() => {
-        setHovered(false);
-        hover.onHoverOut();
-      }}
       ref={setRef}
       accessibilityRole="button"
       accessibilityLabel={label}
@@ -65,7 +56,7 @@ function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, rea
       // Not the disabled prop: that would switch off hovering, and the hint that says why with it.
       onPress={disabled ? undefined : onPress}
       onLongPress={disabled ? undefined : onLongPress}
-      style={({ pressed }) => ({
+      style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
         padding: th.compact ? 6 : 3,
         borderRadius: th.radius.sm,
         opacity: disabled ? 0.4 : pressed ? 0.65 : 1,

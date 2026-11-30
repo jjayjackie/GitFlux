@@ -42,7 +42,7 @@ export function Heading({ title, collapsed, onToggle, count, group, onChevron, c
         flexDirection: "row",
         alignItems: "center",
         gap: 4,
-        height: th.row + 2,
+        height: th.row,
         paddingLeft: 8,
         paddingRight: 8,
         backgroundColor: th.c.surface1,

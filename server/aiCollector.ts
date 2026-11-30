@@ -29,7 +29,7 @@ import { parseStatusRecords, readPorcelain } from "./repo.ts";
 // --- pure path classifiers & scope resolution (unit-tested) ---------------------------------------
 
 const SAFE_ENV_SUFFIX = /\.(?:example|sample|template|dist|schema)$/i;
-const SENSITIVE_NAME = /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|credentials\.json|secrets?\.[a-z0-9]+)$/i;
+const SENSITIVE_NAME = /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|credentials\.json)$/i;
 const SENSITIVE_EXT = /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|tfvars)$/i;
 const SENSITIVE_SEGMENT = /(?:^|\/)(?:\.aws|\.ssh|secrets?|credentials?)(?:\/|$)/i;
 
@@ -41,7 +41,7 @@ export function isSensitivePath(repoPath: string): boolean {
   if (SENSITIVE_NAME.test(name)) return true;
   if (SENSITIVE_EXT.test(name)) return true;
   if (SENSITIVE_SEGMENT.test(normalized) && !/\.(?:md|txt|ts|tsx|js|jsx|test\.[a-z]+)$/i.test(name)) return true;
-  if (/(?:secret|credential|private[_-]?key)/i.test(name) && /\.(?:json|ya?ml|toml|ini|env|conf|cfg|txt|properties)$/i.test(name)) return true;
+  if (/(?:secret|credential|private[_-]?key)/i.test(name) && /\.(?:json|ya?ml|toml|ini|env|conf|cfg|txt|properties|xml|plist)$/i.test(name)) return true;
   return false;
 }
 

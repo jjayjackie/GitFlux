@@ -141,7 +141,7 @@ async function discard(
     // As in VS Code, the panel then asks whether to delete the verified remaining untracked files for good.
     console.warn(`[gitflux] could not move to the Trash: ${redact(error instanceof Error ? error.message : String(error))}`);
     const remainingUntracked = await existingPaths(ctx, untracked);
-    return { trashFailed: true, remainingUntracked };
+    return remainingUntracked.length > 0 ? { trashFailed: true, remainingUntracked } : { trashFailed: true };
   }
   return { trashFailed: false };
 }
