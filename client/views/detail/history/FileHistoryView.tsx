@@ -186,7 +186,7 @@ function HistoryRow({
       delayLongPress={menu.rowProps.delayLongPress}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
-      accessibilityRole="button"
+      role="option"
       accessibilityLabel={t("graph.row", { subject: commit.subject, author: commit.author, time })}
       accessibilityState={{ selected }}
       aria-selected={selected}

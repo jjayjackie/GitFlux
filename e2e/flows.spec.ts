@@ -179,11 +179,12 @@ test("a merge stopped on a conflict: the banner, the conflicted file and the con
   expect(problems).toEqual([]);
 });
 
-test("explorer sidebar opens diffs and commit files in the main workspace window, and toggles back to inline panel mode", async ({ page }) => {
+test("explorer sidebar opens diffs and commit files in the main workspace window, and toggles back to inline panel mode", async ({ page }, testInfo) => {
   const problems = watchProblems(page);
+  const host = `e2e-explorer-diff-mode-${testInfo.retry}`;
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(
-    `/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "380", host: "e2e-explorer-diff-mode" }).toString()}`,
+    `/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "380", host }).toString()}`,
   );
   const sidebar = page.getByTestId("preview-panel");
   const mainWindow = page.getByTestId("preview-workspace-panel");
@@ -230,7 +231,7 @@ test("explorer sidebar opens diffs and commit files in the main workspace window
   await sidebar.getByTestId("ag-detail-back").click();
   await expect(sidebar.getByTestId("ag-detail-overlay")).toHaveCount(0);
   await sidebar.getByTestId("ag-toolbar-more").click();
-  const saved = page.waitForResponse((res) => res.url().includes("/rpc/e2e-explorer-diff-mode/settings.view.write"));
+  const saved = page.waitForResponse((res) => res.url().includes(`/rpc/${host}/settings.view.write`));
   await sidebar.getByTestId("ag-toolbar-diff-placement").click();
   await saved;
   await expect(sidebar.getByTestId("ag-menu")).toHaveCount(0);

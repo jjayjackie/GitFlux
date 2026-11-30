@@ -20,6 +20,7 @@ import {
   deliver,
   dropStashDetail,
   getSelection,
+  NO_DETAIL,
   popDetail,
   pruneViewerDetailsFromHistory,
   registerHandler,
