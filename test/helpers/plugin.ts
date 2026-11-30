@@ -37,9 +37,12 @@ export interface StartOptions {
   deadlines?: Partial<Deadlines>;
   /** A shorter wait for a repository's queue, for REPOSITORY_BUSY tests. */
   lockWaitMs?: number;
-  /** Shorter AI generation / archive deadlines for timeout tests. */
+  /** Shorter AI generation / archive / sandbox provisioning deadlines for timeout tests. */
   aiGenerateTimeoutMs?: number;
   aiArchiveTimeoutMs?: number;
+  aiSandboxProvisionTimeoutMs?: number;
+  /** Isolated parent directory for the AI sandbox workspace in tests. */
+  aiSandboxParentDir?: string;
   /** Optional Paseo API double for AI integration tests. */
   paseo?: unknown;
 }
@@ -152,6 +155,8 @@ export function startPlugin(options: StartOptions = {}): Plugin {
     lockWaitMs: options.lockWaitMs,
     aiGenerateTimeoutMs: options.aiGenerateTimeoutMs,
     aiArchiveTimeoutMs: options.aiArchiveTimeoutMs,
+    aiSandboxProvisionTimeoutMs: options.aiSandboxProvisionTimeoutMs,
+    aiSandboxParentDir: options.aiSandboxParentDir,
   });
   const cleanup = contribute(server);
 

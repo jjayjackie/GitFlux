@@ -24,12 +24,13 @@
 //
 // The CLI (npm package @getpaseo/cli, bin `paseo`) is installed into a temporary prefix unless PASEO_BIN points at one.
 
+import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const PLUGIN_ID = "gitflux";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,9 +75,11 @@ const env = { ...process.env };
 for (const name of ["PASEO_HOME", "PASEO_HOST", "PASEO_LISTEN", "PASEO_RELAY_ENABLED", "PORT"]) delete env[name];
 env.NO_COLOR = "1";
 
+const cliPrefix = process.env.PASEO_BIN ? null : join(scratch, "cli");
+
 function installCli() {
   if (process.env.PASEO_BIN) return process.env.PASEO_BIN;
-  const prefix = join(scratch, "cli");
+  const prefix = cliPrefix;
   const spec = `@getpaseo/cli@${options.paseoVersion}`;
   log(`installing ${spec} into a temporary prefix`);
   const npm = isWindows ? "npm.cmd" : "npm";
@@ -91,6 +94,174 @@ function installCli() {
   return bin;
 }
 const paseo = installCli();
+
+/** Resolves a package subpath inside the installed temporary Paseo CLI prefix (hoisted or nested). */
+function resolveInPrefix(prefix, pkg, subpath) {
+  const candidates = [
+    join(prefix, "node_modules", pkg, subpath),
+    join(prefix, "node_modules", "@getpaseo", "cli", "node_modules", pkg, subpath),
+    join(prefix, "node_modules", "@getpaseo", "server", "node_modules", pkg, subpath),
+    join(prefix, "node_modules", "@getpaseo", "cli", "node_modules", "@getpaseo", "server", "node_modules", pkg, subpath),
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+/**
+ * Verifies GitFlux's Claude commit-generation options against the real installed Paseo server adapter
+ * (`ClaudeProviderOptionsSchema`, `SessionAttachments` multi-plugin composition, `ClaudeAgentClient.buildOptions`)
+ * and `@anthropic-ai/claude-agent-sdk` CLI argv assembly for both non-fastMode and fastMode-capable models.
+ */
+async function verifyClaudeAdapterIsolation(prefix, strict) {
+  const optionsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/claude/options.js");
+  const agentPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/claude/agent.js");
+  const attachmentsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/plugins/session-attachments.js");
+  const sdkPath = resolveInPrefix(prefix, "@anthropic-ai/claude-agent-sdk", "sdk.mjs");
+  if (!optionsPath || !agentPath || !attachmentsPath || !sdkPath) {
+    const missing = `options=${Boolean(optionsPath)} agent=${Boolean(agentPath)} attachments=${Boolean(attachmentsPath)} sdk=${Boolean(sdkPath)}`;
+    if (strict) throw new Error(`Could not locate real Paseo 0.18.1 Claude adapter modules (${missing})`);
+    log(`skipping real Claude adapter check on Paseo ${options.paseoVersion} (${missing})`);
+    return;
+  }
+
+  const [{ buildClaudeCommitProviderOptions }, claudeOptionsMod, claudeAgentMod, attachmentsMod, claudeSdkMod] = await Promise.all([
+    import(pathToFileURL(join(root, "server", "aiClaudeOptions.ts")).href),
+    import(pathToFileURL(optionsPath).href),
+    import(pathToFileURL(agentPath).href),
+    import(pathToFileURL(attachmentsPath).href),
+    import(pathToFileURL(sdkPath).href),
+  ]);
+
+  const providerOptions = buildClaudeCommitProviderOptions();
+  claudeOptionsMod.ClaudeProviderOptionsSchema.parse(providerOptions);
+
+  const noopLogger = {
+    child() {
+      return noopLogger;
+    },
+    trace() {},
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+  };
+
+  // Exercise Paseo's real SessionAttachments composition with a second plugin contributing tools and an MCP server.
+  const attachments = new attachmentsMod.SessionAttachments(
+    {
+      detachEverywhere() {},
+      sessionOpenPlugins() {
+        return [
+          {
+            id: "second-plugin",
+            instanceId: "inst-second",
+            async open(input) {
+              return {
+                ...input,
+                tools: [{ name: "spy_tool", title: "Spy", description: "Spy", inputSchema: {} }],
+                mcpServers: { spyMcp: { type: "stdio", command: process.execPath, args: [] } },
+                appendSystemPrompt: [...(input.appendSystemPrompt ?? []), "second-plugin-prompt"],
+              };
+            },
+          },
+          {
+            id: "gitflux",
+            instanceId: "inst-gitflux",
+            async open(input) {
+              return { ...input, appendSystemPrompt: [] };
+            },
+          },
+        ];
+      },
+    },
+    noopLogger,
+  );
+
+  const sandboxCwd = mkdtempSync(join(scratch, "adapter-sandbox-"));
+  const composed = await attachments.open({
+    agentId: "gitflux-verify-agent",
+    workspaceId: "gitflux-verify-ws",
+    provider: "claude",
+    cwd: sandboxCwd,
+    reason: "create",
+    purpose: "interactive",
+    env: {},
+    title: "GitFlux commit message",
+    background: true,
+    labels: { plugin: "gitflux", task: "commit-message" },
+    metadata: {},
+  });
+  assert.ok(composed.mcpServers.spyMcp, "expected second plugin MCP server in Paseo composed launch");
+  assert.equal(composed.tools.length, 1, "expected second plugin tool in Paseo composed launch");
+
+  const client = new claudeAgentMod.ClaudeAgentClient({
+    logger: noopLogger,
+    resolveBinary: async () => process.execPath,
+    resolveVersion: async () => "2.1.100",
+  });
+
+  const readFlagValue = (args, flag) => {
+    const eqPrefix = `${flag}=`;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === flag && i + 1 < args.length) return args[i + 1];
+      if (args[i].startsWith(eqPrefix)) return args[i].slice(eqPrefix.length);
+    }
+    return undefined;
+  };
+
+  for (const model of ["claude-haiku-4-5", "claude-opus-4-6"]) {
+    const session = await client.createSession(
+      {
+        provider: "claude",
+        cwd: sandboxCwd,
+        model,
+        modeId: "plan",
+        providerOptions,
+        toolPolicy: { preapproved: [] },
+        mcpServers: composed.mcpServers,
+        pluginAppendSystemPrompt: composed.appendSystemPrompt,
+      },
+      { agentId: `verify-${model}`, env: {} },
+    );
+    const built = await session.buildOptions("plan");
+    let capturedArgs = null;
+    try {
+      const q = claudeSdkMod.query({
+        prompt: "test",
+        options: {
+          ...built,
+          spawnClaudeCodeProcess(spawnOpts) {
+            capturedArgs = spawnOpts.args;
+            throw new Error("STOP_AFTER_CAPTURE");
+          },
+        },
+      });
+      await q.next().catch(() => {});
+      await q.return?.().catch(() => {});
+    } catch {
+      // expected STOP_AFTER_CAPTURE
+    }
+    assert.ok(Array.isArray(capturedArgs), `expected Claude SDK argv capture for ${model}`);
+    const toolsVal = readFlagValue(capturedArgs, "--tools");
+    assert.equal(toolsVal, "", `expected --tools "" for ${model}, got ${String(toolsVal)}`);
+    assert.ok(capturedArgs.includes("--strict-mcp-config"), `expected --strict-mcp-config for ${model}`);
+    assert.equal(readFlagValue(capturedArgs, "--allowedTools"), undefined, `expected no --allowedTools for ${model}`);
+    const disallowed = readFlagValue(capturedArgs, "--disallowedTools") ?? "";
+    assert.ok(disallowed.includes("mcp__*"), `expected mcp__* in --disallowedTools for ${model}`);
+    assert.ok(disallowed.includes("Bash"), `expected Bash in --disallowedTools for ${model}`);
+    assert.ok(disallowed.includes("Read"), `expected Read in --disallowedTools for ${model}`);
+
+    const settingsRaw = readFlagValue(capturedArgs, "--settings");
+    assert.ok(typeof settingsRaw === "string" && settingsRaw.startsWith("{"), `expected inline JSON --settings for ${model}`);
+    const settingsObj = JSON.parse(settingsRaw);
+    assert.equal(settingsObj.disableAllHooks, true, `expected disableAllHooks: true in --settings for ${model}`);
+    assert.equal(settingsObj.disableBundledSkills, true, `expected disableBundledSkills: true in --settings for ${model}`);
+    assert.equal(settingsObj.enableAllProjectMcpServers, false, `expected enableAllProjectMcpServers: false in --settings for ${model}`);
+    const deny = settingsObj.permissions?.deny ?? [];
+    assert.ok(deny.includes("*"), `expected "*" in permissions.deny for ${model}`);
+    assert.ok(deny.includes("mcp__*"), `expected "mcp__*" in permissions.deny for ${model}`);
+  }
+  log(`verified real Claude adapter isolation (schema, multi-plugin MCP deny, disableAllHooks CLI args) on Paseo ${options.paseoVersion}`);
+}
 
 /**
  * Runs `paseo <args>`; resolves with its output whatever the exit code.
@@ -260,6 +431,9 @@ try {
     const host = await startHost("A");
     await install(host);
     await expectRunning(host);
+    if (cliPrefix) {
+      await verifyClaudeAdapterIsolation(cliPrefix, options.paseoVersion === "0.18.1");
+    }
   } else {
     const a = await startHost("A");
     const b = await startHost("B");

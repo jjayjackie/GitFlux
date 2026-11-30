@@ -10,8 +10,8 @@
 
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { chmod, lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { AI_ACTIVE_JOBS_MAX, AI_COLLECT_TIMEOUT_MS } from "../shared/limits.ts";
 import {
@@ -24,6 +24,7 @@ import {
   type AiProviderEntry,
 } from "../shared/rpc/ai.ts";
 import { aiCommitSettingsSchema, type AiCommitSettings } from "../shared/settings.ts";
+import { buildClaudeCommitProviderOptions } from "./aiClaudeOptions.ts";
 import { collectAiCommitContext } from "./aiCollector.ts";
 import { AI_COMMIT_OUTPUT_SCHEMA, buildCommitPrompt, parseAiCommitOutput } from "./aiPrompt.ts";
 import { GitError } from "./core/errors.ts";
@@ -72,7 +73,7 @@ export function register(server: Registrar, deps: ServerDeps): void {
       scope: input.scope,
       amend: input.amend,
       includeUntrackedContent,
-      includePatches: false,
+      includePatches: true,
     });
     return {
       resolvedScope: collected.resolvedScope,
@@ -92,8 +93,10 @@ export function register(server: Registrar, deps: ServerDeps): void {
 }
 
 /**
- * Defense-in-depth lifecycle hook: strips host/plugin-contributed tools, MCP servers, and appended prompts from
- * GitFlux's ephemeral commit-message agents on Paseo 0.18.1+.
+ * Best-effort lifecycle hook: clears any `appendSystemPrompt` chained from earlier plugins for GitFlux's ephemeral
+ * commit-message agents. Note that Paseo's `SessionAttachments` passes empty `tools`/`mcpServers` to each plugin and
+ * unions all plugins' contributions afterward, so tool and MCP denial across all plugins is enforced at the Claude
+ * adapter layer (`buildClaudeCommitProviderOptions`), not by this hook.
  */
 export function registerLifecycleHooks(server: Registrar): () => void {
   if (typeof server.addHook !== "function") return () => {};
@@ -101,8 +104,6 @@ export function registerLifecycleHooks(server: Registrar): () => void {
     if (request.labels?.plugin !== "gitflux" || request.labels?.task !== "commit-message") return;
     return {
       ...request,
-      tools: [],
-      mcpServers: {},
       appendSystemPrompt: [],
     };
   });
@@ -151,10 +152,86 @@ function normalizeModel(model: RawModel): AiModelEntry {
   };
 }
 
-function normalizeProvider(entry: RawProviderEntry): AiProviderEntry {
+interface ProviderConfigSpec {
+  label?: string;
+  enabled?: boolean;
+  extends?: string;
+}
+
+interface ProviderConfigMap {
+  providerOverrides: Record<string, ProviderConfigSpec>;
+  providers: Record<string, ProviderConfigSpec>;
+}
+
+async function readProviderConfigMap(paseo: ServerPaseoApi | undefined): Promise<ProviderConfigMap> {
+  const empty: ProviderConfigMap = { providerOverrides: {}, providers: {} };
+  try {
+    const configApi = paseo?.config;
+    if (!configApi || typeof configApi.get !== "function") return empty;
+    const res = await configApi.get();
+    const raw = res?.config as unknown as Partial<ProviderConfigMap> | undefined;
+    return {
+      providerOverrides: raw?.providerOverrides && typeof raw.providerOverrides === "object" ? raw.providerOverrides : {},
+      providers: raw?.providers && typeof raw.providers === "object" ? raw.providers : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/** Resolves the underlying Paseo adapter family for built-in or derived custom providers (`extends`). */
+function resolveAdapterFromMap(providerId: string, configMap: ProviderConfigMap): string {
+  let current = providerId.trim();
+  const isKnown = (id: string) => {
+    const lower = id.toLowerCase();
+    return lower === "codex" || lower === "claude" || lower === "opencode";
+  };
+  if (isKnown(current)) return current.toLowerCase();
+  for (let depth = 0; depth < 4; depth++) {
+    const extended = configMap.providerOverrides[current]?.extends ?? configMap.providers[current]?.extends;
+    if (typeof extended !== "string" || extended.trim() === "") break;
+    current = extended.trim();
+    if (isKnown(current)) return current.toLowerCase();
+  }
+  return current.toLowerCase();
+}
+
+/**
+ * Evaluates whether an adapter has verified tool-denial, hook-isolation, and zero secondary-provider leakage on
+ * Paseo 0.18.1. Only Claude (and custom providers extending Claude) currently satisfies all three guarantees.
+ */
+function evaluateAdapterEligibility(
+  providerId: string,
+  adapter: string,
+): { commitEligible: boolean; ineligibleReason: string | null } {
+  if (adapter === "claude") {
+    return { commitEligible: true, ineligibleReason: null };
+  }
+  if (adapter === "opencode") {
+    return {
+      commitEligible: false,
+      ineligibleReason:
+        "OpenCode on Paseo 0.18.1 runs native session auto-titling that can send diffs to a secondary model (small_model); select Claude or a custom provider extending Claude.",
+    };
+  }
+  if (adapter === "codex") {
+    return {
+      commitEligible: false,
+      ineligibleReason:
+        "Codex on Paseo 0.18.1 does not expose schema-enforced tool-denial controls; select Claude or a custom provider extending Claude.",
+    };
+  }
+  return {
+    commitEligible: false,
+    ineligibleReason: `Provider '${providerId}' (adapter '${adapter}') does not expose verified tool-denial and hook-isolation controls on Paseo 0.18.1; select Claude or a custom provider extending Claude.`,
+  };
+}
+
+function normalizeProvider(entry: RawProviderEntry, configMap: ProviderConfigMap): AiProviderEntry {
   const models = (entry.models ?? [])
     .filter((model) => model.isSelectable !== false && typeof model.id === "string" && model.id.trim() !== "")
     .map(normalizeModel);
+  const eligibility = evaluateAdapterEligibility(entry.provider, resolveAdapterFromMap(entry.provider, configMap));
   return {
     id: entry.provider,
     label: entry.label?.trim() || entry.provider,
@@ -162,6 +239,8 @@ function normalizeProvider(entry: RawProviderEntry): AiProviderEntry {
     status: entry.status ?? "unknown",
     enabled: entry.enabled !== false,
     error: entry.error ? redact(entry.error) : null,
+    commitEligible: eligibility.commitEligible,
+    ineligibleReason: eligibility.ineligibleReason,
     models,
   };
 }
@@ -177,9 +256,10 @@ function providersOf(paseo: ServerPaseoApi | undefined): ServerPaseoApi["provide
   }
 }
 
-async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promise<AiProviderEntry[]> {
+async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promise<{ entries: AiProviderEntry[]; configMap: ProviderConfigMap }> {
   const providers = providersOf(paseo);
-  if (!providers) return [];
+  if (!providers) return { entries: [], configMap: { providerOverrides: {}, providers: {} } };
+  const configMap = await readProviderConfigMap(paseo);
   let rawEntries: readonly RawProviderEntry[] = [];
   try {
     const ready = await providers.waitForReady({ ...(cwd ? { cwd } : {}), timeoutMs: 8_000 });
@@ -196,7 +276,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
   const byId = new Map<string, AiProviderEntry>();
   for (const entry of rawEntries) {
     if (typeof entry?.provider !== "string" || !entry.provider.trim()) continue;
-    byId.set(entry.provider, normalizeProvider(entry));
+    byId.set(entry.provider, normalizeProvider(entry, configMap));
   }
 
   if (byId.size === 0 && typeof providers.listAvailable === "function") {
@@ -204,6 +284,7 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
       const avail = await providers.listAvailable();
       for (const item of avail?.providers ?? []) {
         if (typeof item?.provider !== "string" || !item.provider.trim() || byId.has(item.provider)) continue;
+        const eligibility = evaluateAdapterEligibility(item.provider, resolveAdapterFromMap(item.provider, configMap));
         byId.set(item.provider, {
           id: item.provider,
           label: item.provider,
@@ -211,6 +292,8 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
           status: item.available ? "ready" : "unavailable",
           enabled: item.available,
           error: item.error ? redact(item.error) : null,
+          commitEligible: eligibility.commitEligible,
+          ineligibleReason: eligibility.ineligibleReason,
           models: [],
         });
       }
@@ -220,36 +303,37 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
   }
 
   // Also surface custom providers declared in daemon config if snapshot hasn't hydrated them yet.
-  try {
-    const configApi = paseo.config;
-    if (configApi && typeof configApi.get === "function") {
-      const res = await configApi.get();
-      const rawConfig = res?.config as unknown as { providers?: Record<string, { label?: string; enabled?: boolean }> } | undefined;
-      if (rawConfig?.providers && typeof rawConfig.providers === "object") {
-        for (const [id, spec] of Object.entries(rawConfig.providers)) {
-          if (!id.trim() || byId.has(id)) continue;
-          byId.set(id, {
-            id,
-            label: spec?.label?.trim() || id,
-            source: "custom",
-            status: spec?.enabled === false ? "disabled" : "configured",
-            enabled: spec?.enabled !== false,
-            error: null,
-            models: [],
-          });
-        }
-      }
-    }
-  } catch {
-    // config inspection is purely additive
+  for (const [id, spec] of Object.entries(configMap.providers)) {
+    if (!id.trim() || byId.has(id)) continue;
+    const eligibility = evaluateAdapterEligibility(id, resolveAdapterFromMap(id, configMap));
+    byId.set(id, {
+      id,
+      label: spec?.label?.trim() || id,
+      source: "custom",
+      status: spec?.enabled === false ? "disabled" : "configured",
+      enabled: spec?.enabled !== false,
+      error: null,
+      commitEligible: eligibility.commitEligible,
+      ineligibleReason: eligibility.ineligibleReason,
+      models: [],
+    });
   }
 
-  return [...byId.values()].sort((a, b) => {
-    const readyA = a.enabled && a.status === "ready" ? 0 : 1;
-    const readyB = b.enabled && b.status === "ready" ? 0 : 1;
-    if (readyA !== readyB) return readyA - readyB;
+  const entries = [...byId.values()].sort((a, b) => {
+    const rank = (item: AiProviderEntry) =>
+      item.commitEligible && item.enabled && item.status === "ready"
+        ? 0
+        : item.commitEligible && item.enabled
+          ? 1
+          : item.enabled && item.status === "ready"
+            ? 2
+            : 3;
+    const diff = rank(a) - rank(b);
+    if (diff !== 0) return diff;
     return a.label.localeCompare(b.label);
   });
+
+  return { entries, configMap };
 }
 
 async function readCatalog(ctx: HandlerContext, cwd?: string) {
@@ -262,7 +346,7 @@ async function readCatalog(ctx: HandlerContext, cwd?: string) {
     };
   }
   try {
-    const entries = await fetchSnapshotEntries(ctx.paseo, cwd);
+    const { entries } = await fetchSnapshotEntries(ctx.paseo, cwd);
     return {
       available: true,
       reason: entries.length === 0 ? "No Paseo AI providers are configured on this host" : null,
@@ -310,7 +394,7 @@ async function resolveModelSelection(
   cwd: string,
   requested: { providerId: string; modelId: string; thinkingOptionId: string },
 ): Promise<ResolvedModel> {
-  const entries = await fetchSnapshotEntries(paseo, cwd);
+  const { entries, configMap } = await fetchSnapshotEntries(paseo, cwd);
   const explicitProvider = requested.providerId.trim();
   const explicitModel = requested.modelId.trim();
   const explicitThinking = requested.thinkingOptionId.trim();
@@ -339,6 +423,7 @@ async function resolveModelSelection(
       if (!found) {
         throw new GitError("AI_PROVIDER_NOT_FOUND", `Paseo provider '${explicitProvider}' was not found on this host`);
       }
+      const eligibility = evaluateAdapterEligibility(explicitProvider, resolveAdapterFromMap(explicitProvider, configMap));
       providerEntry = {
         id: explicitProvider,
         label: explicitProvider,
@@ -346,16 +431,23 @@ async function resolveModelSelection(
         status: "ready",
         enabled: true,
         error: null,
+        commitEligible: eligibility.commitEligible,
+        ineligibleReason: eligibility.ineligibleReason,
         models,
       };
     } else if (!providerEntry.enabled) {
       throw new GitError("AI_PROVIDER_NOT_FOUND", `Paseo provider '${explicitProvider}' is disabled on this host`);
     }
+    if (!providerEntry.commitEligible) {
+      throw new GitError(
+        "AI_UNAVAILABLE",
+        providerEntry.ineligibleReason ??
+          `Provider '${explicitProvider}' does not satisfy GitFlux's tool-denial and hook-isolation requirements`,
+      );
+    }
   } else {
-    // Auto-select ONLY among enabled providers whose underlying adapter supports verified tool-denial.
-    const enabledEntries = entries.filter((entry) => entry.enabled);
-    const adapters = await Promise.all(enabledEntries.map(async (entry) => ({ entry, adapter: await resolveAdapterFamily(paseo, entry.id) })));
-    const verified = adapters.filter(({ adapter }) => VERIFIED_TOOL_FREE_ADAPTERS.has(adapter)).map(({ entry }) => entry);
+    // Auto-select ONLY among enabled providers whose underlying adapter satisfies verified isolation guarantees.
+    const verified = entries.filter((entry) => entry.enabled && entry.commitEligible);
     providerEntry =
       verified.find((entry) => entry.status === "ready" && entry.models.length > 0) ??
       verified.find((entry) => entry.models.length > 0) ??
@@ -363,7 +455,7 @@ async function resolveModelSelection(
     if (!providerEntry) {
       throw new GitError(
         "AI_UNAVAILABLE",
-        "No enabled Paseo provider with verified tool-free isolation (Claude or OpenCode, or a custom provider extending them) is ready on this host",
+        "No enabled Paseo provider with verified tool-free and hook-isolated commit support (Claude or a custom provider extending Claude) is ready on this host",
       );
     }
     providerId = providerEntry.id;
@@ -414,60 +506,8 @@ type PaseoAgentConfig = PaseoAgentCreateInput["config"];
 type PaseoAgentHandle = Awaited<ReturnType<PaseoApi["agents"]["create"]>>;
 type PaseoTimelinePayload = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>;
 
-const CLAUDE_DISALLOWED_TOOLS = [
-  "Bash",
-  "Edit",
-  "Write",
-  "MultiEdit",
-  "NotebookEdit",
-  "NotebookRead",
-  "Read",
-  "Glob",
-  "Grep",
-  "LS",
-  "WebFetch",
-  "WebSearch",
-  "Agent",
-  "Task",
-  "Skill",
-  "TodoWrite",
-  "ToolSearch",
-];
-
-/** Adapters with verified, schema-enforced tool-denial across built-in and MCP tools on Paseo 0.18.1. */
-const VERIFIED_TOOL_FREE_ADAPTERS = new Set(["claude", "opencode"]);
-
 interface ProviderModeInfo {
   id: string;
-}
-
-/** Resolves the underlying Paseo adapter family for built-in or derived custom providers (`extends`). */
-async function resolveAdapterFamily(paseo: PaseoApi, providerId: string): Promise<string> {
-  let current = providerId.trim();
-  const isKnown = (id: string) => {
-    const lower = id.toLowerCase();
-    return lower === "codex" || lower === "claude" || lower === "opencode";
-  };
-  if (isKnown(current)) return current.toLowerCase();
-  try {
-    const configApi = paseo.config;
-    if (configApi && typeof configApi.get === "function") {
-      const res = await configApi.get();
-      const cfg = res?.config as unknown as {
-        providerOverrides?: Record<string, { extends?: string }>;
-        providers?: Record<string, { extends?: string }>;
-      } | undefined;
-      for (let depth = 0; depth < 4; depth++) {
-        const extended = cfg?.providerOverrides?.[current]?.extends ?? cfg?.providers?.[current]?.extends;
-        if (typeof extended !== "string" || extended.trim() === "") break;
-        current = extended.trim();
-        if (isKnown(current)) return current.toLowerCase();
-      }
-    }
-  } catch {
-    // ignore config inspection errors
-  }
-  return current.toLowerCase();
 }
 
 async function listProviderModes(paseo: PaseoApi, providerId: string, cwd: string): Promise<ProviderModeInfo[]> {
@@ -483,9 +523,9 @@ async function listProviderModes(paseo: PaseoApi, providerId: string, cwd: strin
 }
 
 /**
- * Constructs a verified tool-denied agent configuration for the selected Paseo provider.
- * Refuses adapters whose effective tool/filesystem restrictions cannot be established on Paseo 0.18.1
- * (including Codex read-only mode, which still permits filesystem reads, and unknown adapters).
+ * Constructs a verified tool-denied, hook-isolated agent configuration for the selected Paseo provider.
+ * Refuses adapters whose tool/hook/secondary-model isolation cannot be established on Paseo 0.18.1
+ * (including Codex read-only mode, OpenCode native auto-titling, and unknown adapters).
  */
 async function buildRestrictedAgentConfig(
   paseo: PaseoApi,
@@ -493,10 +533,18 @@ async function buildRestrictedAgentConfig(
   resolved: ResolvedModel,
   systemPrompt: string,
 ): Promise<PaseoAgentConfig> {
-  const [adapter, modes] = await Promise.all([
-    resolveAdapterFamily(paseo, resolved.providerId),
+  const [configMap, modes] = await Promise.all([
+    readProviderConfigMap(paseo),
     listProviderModes(paseo, resolved.providerId, cwd),
   ]);
+  const adapter = resolveAdapterFromMap(resolved.providerId, configMap);
+  const eligibility = evaluateAdapterEligibility(resolved.providerId, adapter);
+  if (!eligibility.commitEligible) {
+    throw new GitError(
+      "AI_UNAVAILABLE",
+      eligibility.ineligibleReason ?? `Provider '${resolved.providerId}' is not eligible for isolated commit generation`,
+    );
+  }
 
   const base: PaseoAgentConfig = {
     provider: `${resolved.providerId}/${resolved.modelId}`,
@@ -506,79 +554,109 @@ async function buildRestrictedAgentConfig(
     mcpServers: {},
   };
 
-  if (adapter === "claude") {
-    const planMode = modes.find((mode) => mode.id === "plan");
-    const defaultMode = modes.find((mode) => mode.id === "default");
-    return {
-      ...base,
-      ...(planMode ? { modeId: planMode.id } : defaultMode ? { modeId: defaultMode.id } : {}),
-      options: {
-        allowedTools: [],
-        disallowedTools: CLAUDE_DISALLOWED_TOOLS,
-        extraArgs: { tools: "", "strict-mcp-config": null },
-        settings: {
-          permissions: {
-            deny: ["*", "mcp__*", ...CLAUDE_DISALLOWED_TOOLS],
-          },
-        },
-      },
-    };
-  }
-
-  if (adapter === "opencode") {
-    return {
-      ...base,
-      options: {
-        auto_accept: false,
-        permission: "deny",
-      },
-    };
-  }
-
-  throw new GitError(
-    "AI_UNAVAILABLE",
-    `Provider '${resolved.providerId}' (adapter '${adapter}') does not expose verified tool-denial controls on Paseo 0.18.1; select a Claude or OpenCode provider (or a custom provider extending one of them)`,
-  );
+  const planMode = modes.find((mode) => mode.id === "plan");
+  const defaultMode = modes.find((mode) => mode.id === "default");
+  return {
+    ...base,
+    ...(planMode ? { modeId: planMode.id } : defaultMode ? { modeId: defaultMode.id } : {}),
+    options: buildClaudeCommitProviderOptions(),
+  };
 }
 
 // --- owned isolated sandbox workspace (prevents workspaceAutoName prompt leaks & workspace accumulation) ---
 
 const SANDBOX_WORKSPACE_METADATA_KEY = "gitflux.aiSandbox";
-const sandboxWorkspaces = new WeakMap<object, { id?: string; pending?: Promise<string> }>();
+const sandboxWorkspaces = new WeakMap<
+  object,
+  { id?: string; dir?: string; pending?: Promise<string>; pendingDir?: string; epoch: number }
+>();
 
-function sandboxDirectoryPath(): string {
-  const seed = process.env.PASEO_HOME ?? homedir();
-  const suffix = createHash("sha256").update(seed).digest("hex").slice(0, 12);
-  return join(tmpdir(), `gitflux-ai-sandbox-${suffix}`);
+function defaultSandboxParentDir(): string {
+  return process.env.PASEO_HOME ? join(process.env.PASEO_HOME, "gitflux-ai") : join(homedir(), ".paseo", "gitflux-ai");
+}
+
+async function ensurePrivateDirectory(dirPath: string, label: string): Promise<void> {
+  let info;
+  try {
+    info = await lstat(dirPath);
+  } catch {
+    await mkdir(dirPath, { recursive: true, mode: 0o700 });
+    info = await lstat(dirPath);
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new GitError("AI_UNAVAILABLE", `GitFlux AI ${label} must be a regular directory (not a symlink)`);
+  }
+  if (process.platform !== "win32") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null && info.uid !== uid) {
+      throw new GitError("AI_UNAVAILABLE", `GitFlux AI ${label} is not owned by the current daemon user`);
+    }
+    if ((info.mode & 0o077) !== 0) {
+      await chmod(dirPath, 0o700);
+      const rechecked = await lstat(dirPath);
+      if (rechecked.isSymbolicLink() || !rechecked.isDirectory() || (rechecked.mode & 0o077) !== 0) {
+        throw new GitError("AI_UNAVAILABLE", `GitFlux AI ${label} permissions could not be restricted to 0700`);
+      }
+    }
+  }
+}
+
+/**
+ * Validates that the sandbox lives beneath a private host-owned parent directory, is a non-symlink 0700 directory
+ * owned by the current user, and contains zero files before launching any provider inside it.
+ */
+async function ensureVerifiedEmptySandboxDir(parentOverride?: string): Promise<string> {
+  const parentDir = parentOverride ?? defaultSandboxParentDir();
+  await ensurePrivateDirectory(parentDir, "sandbox parent directory");
+  const sandboxDir = join(parentDir, "sandbox");
+  await ensurePrivateDirectory(sandboxDir, "sandbox directory");
+  const entries = await readdir(sandboxDir);
+  if (entries.length > 0) {
+    throw new GitError(
+      "AI_UNAVAILABLE",
+      "GitFlux AI sandbox directory is not empty; clear unexpected files before generating commit messages",
+    );
+  }
+  return realpath(sandboxDir);
 }
 
 function clearCachedSandboxWorkspace(paseo: PaseoApi): void {
   const state = sandboxWorkspaces.get(paseo);
-  if (state) state.id = undefined;
+  if (state) {
+    state.id = undefined;
+    state.dir = undefined;
+    state.epoch += 1;
+  }
 }
 
 /**
- * Ensures one persistent, explicitly owned background workspace over an empty temp directory.
+ * Ensures one persistent, explicitly owned background workspace over a verified empty host-owned directory.
  * Creating this workspace with NO agent and NO prompt prevents Paseo's `workspaceAutoName.scheduleForDirectory`
  * from ever sending commit evidence to a secondary metadata-generation provider, and reusing one workspace
- * avoids accumulating host registry records across repeated generations.
+ * avoids accumulating host registry records across repeated generations. Shared provisioning has its own
+ * bounded deadline so a hung workspace.create never poisons subsequent callers.
  */
-async function ensureSandboxWorkspace(paseo: PaseoApi, signal: AbortSignal, makeAbortError: () => GitError): Promise<string> {
+async function ensureSandboxWorkspace(
+  paseo: PaseoApi,
+  signal: AbortSignal,
+  makeAbortError: () => GitError,
+  options: { parentDir?: string; provisionTimeoutMs: number },
+): Promise<string> {
   if (!paseo.workspaces || typeof paseo.workspaces.ref !== "function" || typeof paseo.workspaces.create !== "function") {
     throw new GitError("AI_UNAVAILABLE", "Paseo workspace isolation API is unavailable on this host");
   }
-  const sandboxDir = sandboxDirectoryPath();
-  await mkdir(sandboxDir, { recursive: true, mode: 0o700 });
+  const sandboxDir = await ensureVerifiedEmptySandboxDir(options.parentDir);
 
   let state = sandboxWorkspaces.get(paseo);
   if (!state) {
-    state = {};
+    state = { epoch: 0 };
     sandboxWorkspaces.set(paseo, state);
   }
-  if (state.id) return state.id;
-  if (state.pending) return raceAbort(state.pending, signal, makeAbortError);
+  if (state.id && state.dir === sandboxDir) return state.id;
+  if (state.pending && state.pendingDir === sandboxDir) return raceAbort(state.pending, signal, makeAbortError);
 
-  const provision = (async () => {
+  const provisionEpoch = state.epoch;
+  const work = (async () => {
     if (typeof paseo.workspaces.list === "function") {
       try {
         const listed = await paseo.workspaces.list({ includeBackground: true });
@@ -589,29 +667,62 @@ async function ensureSandboxWorkspace(paseo: PaseoApi, signal: AbortSignal, make
             ws.workspaceDirectory === sandboxDir,
         );
         if (existing?.id) {
-          state.id = existing.id;
+          if (state.epoch === provisionEpoch) {
+            state.id = existing.id;
+            state.dir = sandboxDir;
+          }
           return existing.id;
         }
       } catch {
         // fall through to creating the owned sandbox workspace
       }
     }
-    const created = await paseo.workspaces.create({
+    const createWs = paseo.workspaces.create({
       source: { kind: "directory", path: sandboxDir },
       background: true,
       title: "GitFlux AI Sandbox",
       metadata: { [SANDBOX_WORKSPACE_METADATA_KEY]: true },
     });
+    // Reconcile a late-settling workspace creation so future generations adopt it instead of duplicating.
+    createWs
+      .then((late) => {
+        if (late?.id && !state.id && state.epoch === provisionEpoch) {
+          state.id = late.id;
+          state.dir = sandboxDir;
+        }
+      })
+      .catch(() => {});
+    const created = await createWs;
     if (!created?.id) {
       throw new GitError("AI_UNAVAILABLE", "Paseo did not return an ID for the isolated GitFlux AI sandbox workspace");
     }
-    state.id = created.id;
+    if (state.epoch === provisionEpoch) {
+      state.id = created.id;
+      state.dir = sandboxDir;
+    }
     return created.id;
-  })().finally(() => {
-    if (state.pending === provision) state.pending = undefined;
+  })();
+  work.catch(() => {});
+
+  let provisionTimer: ReturnType<typeof setTimeout> | undefined;
+  const provision = Promise.race([
+    work,
+    new Promise<never>((_resolve, reject) => {
+      provisionTimer = setTimeout(() => {
+        reject(new GitError("TIMEOUT", "Timed out while provisioning the isolated GitFlux AI sandbox workspace"));
+      }, options.provisionTimeoutMs);
+      provisionTimer.unref?.();
+    }),
+  ]).finally(() => {
+    if (provisionTimer !== undefined) clearTimeout(provisionTimer);
+    if (state.pending === provision) {
+      state.pending = undefined;
+      state.pendingDir = undefined;
+    }
   });
 
   state.pending = provision;
+  state.pendingDir = sandboxDir;
   provision.catch(() => {});
   return raceAbort(provision, signal, makeAbortError);
 }
@@ -697,6 +808,7 @@ function hashGenerateInput(cwd: string, input: GenerateInput): string {
       JSON.stringify({
         cwd,
         scope: input.scope,
+        expectedResolvedScope: input.expectedResolvedScope ?? "",
         amend: input.amend,
         providerId: input.providerId ?? "",
         modelId: input.modelId ?? "",
@@ -717,6 +829,7 @@ interface GenerateInput {
   requestId: string;
   workspaceId?: string;
   scope: "auto" | "staged" | "all" | "unstaged";
+  expectedResolvedScope?: "staged" | "all" | "unstaged";
   amend: boolean;
   providerId?: string;
   modelId?: string;
@@ -817,6 +930,7 @@ async function executeGeneration(
     try {
       collected = await collectAiCommitContext(ctx, {
         scope: input.scope ?? saved.defaultScope,
+        expectedResolvedScope: input.expectedResolvedScope,
         amend: input.amend,
         includeUntrackedContent,
         timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, remainingMs()),
@@ -877,7 +991,11 @@ async function executeGeneration(
     );
     remainingMs();
 
-    const sandboxWorkspaceId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError);
+    const sandboxOpts = {
+      parentDir: ctx.deps.aiSandboxParentDir,
+      provisionTimeoutMs: Math.min(ctx.deps.aiSandboxProvisionTimeoutMs, remainingMs()),
+    };
+    const sandboxWorkspaceId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError, sandboxOpts);
     remainingMs();
 
     await emit({
@@ -903,9 +1021,15 @@ async function executeGeneration(
 
     const createPromise = createInWorkspace(sandboxWorkspaceId).catch(async (error) => {
       const msg = error instanceof Error ? error.message : String(error);
-      if (/workspace .* not found/i.test(msg) && !runController.signal.aborted) {
+      if (
+        /workspace\b.*(?:not found|has no available directory|archived|unavailable)/i.test(msg) &&
+        !runController.signal.aborted
+      ) {
         clearCachedSandboxWorkspace(paseo);
-        const recreatedId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError);
+        const recreatedId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError, {
+          parentDir: ctx.deps.aiSandboxParentDir,
+          provisionTimeoutMs: Math.min(ctx.deps.aiSandboxProvisionTimeoutMs, remainingMs()),
+        });
         return createInWorkspace(recreatedId);
       }
       throw error;

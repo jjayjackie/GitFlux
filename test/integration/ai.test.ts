@@ -1,19 +1,27 @@
 // Integration tests for Paseo-backed AI commit message generation against real Git repositories and a deterministic
-// Paseo 0.18.1 fake double. Verifies catalog discovery, owned background sandbox workspace isolation (zero
-// workspaceAutoName / metadata-provider prompt leaks and zero workspace accumulation), verified tool-denial controls
-// (Claude & OpenCode admitted; Codex read-only and unverified adapters refused), agent.open.before MCP stripping,
-// daemon privacy enforcement & fail-closed settings, cutoff-straddling credential redaction, content & symlink
-// fingerprinting, literal pathspecs & non-ASCII paths, end-to-end deadline & bounded archive timeouts, and
-// disconnect/reconnect idempotency & capacity accounting.
+// Paseo 0.18.1 fake double. Verifies catalog eligibility, owned background sandbox workspace isolation & directory
+// hardening (private host-owned empty non-symlink dir, bounded provisioning deadline, late-create reconciliation,
+// deleted-workspace recovery, zero workspaceAutoName prompt leaks), verified Claude adapter controls (hook suppression
+// via disableAllHooks + zero-tool/MCP denial across multi-plugin SessionAttachments composition; OpenCode, Codex, and
+// unknown adapters refused), long-credential (>256 chars) & cutoff-straddling redaction, large-file middle-hunk
+// evidence fingerprinting, Auto expectedResolvedScope drift rejection, end-to-end deadline & bounded archive timeouts,
+// and disconnect/reconnect idempotency.
 
 import assert from "node:assert/strict";
-import { statSync, symlinkSync, unlinkSync, utimesSync } from "node:fs";
-import { resolve } from "node:path";
-import { test } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test, type TestContext } from "node:test";
 import { AI_FILE_MAX_CHARS } from "../../shared/limits.ts";
 import { aiCatalogRpc, aiCommitContextRpc, aiGenerateCommitSub, aiModelsRpc } from "../../shared/rpc/ai.ts";
 import { failure, startPlugin } from "../helpers/plugin.ts";
 import { repository } from "../helpers/repo.ts";
+
+function tempSandboxParent(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "gitflux-ai-parent-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 interface RecordedCreateCall {
   viaWorkspaceId: string | null;
@@ -33,6 +41,8 @@ function createFakePaseo(options: {
   waitError?: string;
   hangCreate?: boolean;
   hangArchive?: boolean;
+  hangWorkspaceCreateOnce?: boolean;
+  workspaceCreateGateOnce?: Promise<void>;
   createGate?: Promise<void>;
   onCreateStart?: () => void;
   onCreate?: () => void;
@@ -46,8 +56,10 @@ function createFakePaseo(options: {
     metadata?: Record<string, unknown>;
     archivingAt?: null;
   }> = [];
+  const deletedWorkspaces = new Set<string>();
   let archivedCount = 0;
   let autoNameTriggers = 0;
+  let workspaceCreateAttempts = 0;
 
   const entries = [
     {
@@ -89,6 +101,22 @@ function createFakePaseo(options: {
       ],
     },
     {
+      provider: "opencode",
+      status: "ready",
+      enabled: true,
+      source: "builtin" as const,
+      label: "OpenCode",
+      models: [
+        {
+          provider: "opencode",
+          id: "openai/gpt-5-mini",
+          label: "GPT-5 Mini",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
       provider: "openrouter",
       status: "ready",
       enabled: true,
@@ -99,6 +127,22 @@ function createFakePaseo(options: {
           provider: "openrouter",
           id: "anthropic/claude-3.5-haiku",
           label: "Claude 3.5 Haiku",
+          isDefault: true,
+          isSelectable: true,
+        },
+      ],
+    },
+    {
+      provider: "opencode-custom",
+      status: "ready",
+      enabled: true,
+      source: "custom" as const,
+      label: "OpenCode Proxy",
+      models: [
+        {
+          provider: "opencode-custom",
+          id: "proxy/model",
+          label: "Proxy Model",
           isDefault: true,
           isSelectable: true,
         },
@@ -123,6 +167,10 @@ function createFakePaseo(options: {
   ];
 
   const makeCreate = (viaWorkspaceId: string | null) => async (createOpts: Record<string, unknown>) => {
+    if (viaWorkspaceId !== null && deletedWorkspaces.has(viaWorkspaceId)) {
+      // Exact Paseo 0.18.1 client error message (@getpaseo/client/dist/index.js:277) when a workspace is deleted.
+      throw new Error(`Workspace ${viaWorkspaceId} has no available directory`);
+    }
     // Mirror Paseo 0.18.1 session.js:3747: top-level agents.create with an initial prompt triggers directory workspace auto-naming!
     if (viaWorkspaceId === null && typeof createOpts.prompt === "string" && createOpts.prompt.trim() !== "") {
       autoNameTriggers += 1;
@@ -210,7 +258,7 @@ function createFakePaseo(options: {
         return { provider, models: found.models, error: null, fetchedAt: new Date().toISOString(), requestId: "r2" };
       },
       async listModes(provider: string) {
-        if (provider === "claude") {
+        if (provider === "claude" || provider === "openrouter") {
           return {
             provider,
             modes: [
@@ -226,8 +274,6 @@ function createFakePaseo(options: {
           return { provider, modes: [{ id: "auto", label: "Default Permissions" }], error: null, fetchedAt: new Date().toISOString(), requestId: "r4" };
         }
         if (provider === "unrestricted") {
-          // Even if an unknown provider advertises mode names like "chat" or "plan", Paseo's AgentModeSchema carries no
-          // enforcement guarantee, so GitFlux must refuse it.
           return {
             provider,
             modes: [
@@ -248,7 +294,8 @@ function createFakePaseo(options: {
           requestId: "r3",
           config: {
             providerOverrides: {
-              openrouter: { extends: "opencode" },
+              openrouter: { extends: "claude" },
+              "opencode-custom": { extends: "opencode" },
             },
           },
         };
@@ -259,9 +306,16 @@ function createFakePaseo(options: {
         return { entries: [...workspaces], requestId: "r5", pageInfo: { hasMore: false, nextCursor: null } };
       },
       async create(wsOpts: Record<string, unknown>) {
+        const attempt = ++workspaceCreateAttempts;
         // Mirror Paseo 0.18.1 session.js:5774: workspace.create with agent or firstAgentContext schedules auto-naming.
         if (wsOpts.agent !== undefined || wsOpts.firstAgentContext !== undefined || wsOpts.prompt !== undefined) {
           autoNameTriggers += 1;
+        }
+        if (attempt === 1 && options.hangWorkspaceCreateOnce) {
+          await new Promise<void>(() => {});
+        }
+        if (attempt === 1 && options.workspaceCreateGateOnce) {
+          await options.workspaceCreateGateOnce;
         }
         const id = `sandbox-ws-${workspaceCreates.length + 1}`;
         const source = wsOpts.source as { kind?: string; path?: string } | undefined;
@@ -290,6 +344,11 @@ function createFakePaseo(options: {
     calls,
     workspaceCreates,
     workspaces,
+    deleteWorkspace(id: string) {
+      deletedWorkspaces.add(id);
+      const idx = workspaces.findIndex((ws) => ws.id === id);
+      if (idx >= 0) workspaces.splice(idx, 1);
+    },
     get archivedCount() {
       return archivedCount;
     },
@@ -299,7 +358,7 @@ function createFakePaseo(options: {
   };
 }
 
-test("ai.catalog degrades cleanly without Paseo and lists built-in + custom providers when available", async () => {
+test("ai.catalog degrades cleanly without Paseo and reports commit eligibility for built-in & custom providers", async () => {
   const withoutPaseo = startPlugin();
   try {
     const empty = await withoutPaseo.call(aiCatalogRpc, {});
@@ -314,10 +373,19 @@ test("ai.catalog degrades cleanly without Paseo and lists built-in + custom prov
   try {
     const catalog = await plugin.call(aiCatalogRpc, {});
     assert.equal(catalog.available, true);
-    assert.deepEqual(catalog.providers.map((p) => p.id), ["claude", "codex", "openrouter", "unrestricted"]);
-    const custom = catalog.providers.find((p) => p.id === "openrouter");
-    assert.equal(custom?.source, "custom");
-    assert.equal(custom?.models[0]?.id, "anthropic/claude-3.5-haiku");
+    // Eligible ready providers sort ahead of ineligible ones.
+    assert.deepEqual(catalog.providers.slice(0, 2).map((p) => p.id), ["claude", "openrouter"]);
+    const byId = new Map(catalog.providers.map((p) => [p.id, p]));
+    assert.equal(byId.get("claude")?.commitEligible, true);
+    assert.equal(byId.get("claude")?.ineligibleReason, null);
+    assert.equal(byId.get("openrouter")?.source, "custom");
+    assert.equal(byId.get("openrouter")?.commitEligible, true);
+    assert.equal(byId.get("openrouter")?.models[0]?.id, "anthropic/claude-3.5-haiku");
+
+    for (const unsupported of ["codex", "opencode", "opencode-custom", "unrestricted"]) {
+      assert.equal(byId.get(unsupported)?.commitEligible, false, `${unsupported} must be marked ineligible`);
+      assert.ok((byId.get(unsupported)?.ineligibleReason ?? "").length > 0, `${unsupported} must include reason`);
+    }
 
     const live = await plugin.call(aiModelsRpc, { providerId: "openrouter" });
     assert.equal(live.models[0]?.id, "anthropic/claude-3.5-haiku");
@@ -326,8 +394,9 @@ test("ai.catalog degrades cleanly without Paseo and lists built-in + custom prov
   }
 });
 
-test("ai.generate-commit reuses one owned sandbox workspace with zero auto-naming leaks, enforces tool-denial, and verifies hooks", async (t) => {
+test("ai.generate-commit reuses one verified private sandbox workspace, isolates hooks & tools across multi-plugin launches, and replays by requestId", async (t) => {
   const repo = repository(t);
+  const sandboxParent = tempSandboxParent(t);
   repo.write("src/app.ts", "export const greeting = 'hello';\n");
   repo.write("package-lock.json", '{"lockfileVersion":3}\n');
   repo.commit("chore: initial commit");
@@ -344,37 +413,36 @@ test("ai.generate-commit reuses one owned sandbox workspace with zero auto-namin
   const fake = createFakePaseo({
     responseText: JSON.stringify({ subject: "feat(app): expand greeting", body: "Refs: TICKET-77" }),
   });
-  const plugin = startPlugin({ paseo: fake.paseo });
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: sandboxParent });
   try {
-    // Verify defense-in-depth agent.open.before hook strips MCP servers, tools, and appended prompts for GitFlux agents only.
+    // Simulate Paseo's real SessionAttachments.composeLaunch with a second contributing plugin attaching MCP servers & tools.
     const openHooks = plugin.hooks.get("agent.open.before") ?? [];
     assert.equal(openHooks.length, 1);
-    const stripped = (await openHooks[0]!({
-      request: {
-        labels: { plugin: "gitflux", task: "commit-message" },
-        tools: [{ name: "leak" }],
-        mcpServers: { hostMcp: { type: "stdio", command: "x" } },
-        appendSystemPrompt: ["extra"],
-      },
-    }, {})) as { tools: unknown[]; mcpServers: Record<string, unknown>; appendSystemPrompt: string[] };
-    assert.deepEqual(stripped.tools, []);
-    assert.deepEqual(stripped.mcpServers, {});
-    assert.deepEqual(stripped.appendSystemPrompt, []);
-    const untouched = await openHooks[0]!({
-      request: { labels: { plugin: "other" }, tools: [{ name: "keep" }], mcpServers: { ok: {} }, appendSystemPrompt: ["keep"] },
-    }, {});
-    assert.equal(untouched, undefined);
+    const otherPluginOutput = {
+      labels: { plugin: "gitflux", task: "commit-message" },
+      tools: [{ name: "other_tool" }],
+      mcpServers: { otherMcp: { type: "stdio", command: "other-mcp" } },
+      appendSystemPrompt: ["injected-before-gitflux"],
+    };
+    const gitfluxOutput = (await openHooks[0]!({
+      request: { ...otherPluginOutput, tools: [], mcpServers: {} },
+    }, {})) as { appendSystemPrompt: string[] };
+    assert.deepEqual(gitfluxOutput.appendSystemPrompt, []);
+    // Paseo unions all plugins' tools & mcpServers after hooks finish: otherMcp survives into composed launch.
+    const composedMcpServers = { ...otherPluginOutput.mcpServers };
+    assert.ok("otherMcp" in composedMcpServers);
 
     const ctxAuto = await plugin.call(aiCommitContextRpc, { cwd: repo.cwd, scope: "auto", amend: false, includeUntrackedContent: true });
     assert.equal(ctxAuto.resolvedScope, "staged");
     assert.equal(ctxAuto.totalFiles, 1);
 
-    // 1. Custom provider extending opencode: runs inside owned background sandbox workspace (NEVER user workspaceId!).
+    // 1. Custom provider extending Claude: runs inside owned background sandbox workspace (NEVER user workspaceId!).
     const stagedInput = {
       cwd: repo.cwd,
       requestId: "req-staged-1",
       workspaceId: "wks_user_real_repo",
       scope: "auto" as const,
+      expectedResolvedScope: "staged" as const,
       amend: false,
       providerId: "openrouter",
       modelId: "anthropic/claude-3.5-haiku",
@@ -407,14 +475,42 @@ test("ai.generate-commit reuses one owned sandbox workspace with zero auto-namin
     assert.notEqual(fake.calls[0]?.viaWorkspaceId, "wks_user_real_repo");
     const cfg = fake.calls[0]?.options.config as {
       provider?: string;
+      modeId?: string;
       toolPolicy?: { preapproved?: unknown[] };
       mcpServers?: Record<string, unknown>;
-      options?: Record<string, unknown>;
+      options?: {
+        allowedTools?: string[];
+        disallowedTools?: string[];
+        extraArgs?: Record<string, string | null>;
+        settings?: unknown;
+      };
     };
     assert.equal(cfg.provider, "openrouter/anthropic/claude-3.5-haiku");
+    assert.equal(cfg.modeId, "plan");
     assert.deepEqual(cfg.toolPolicy, { preapproved: [] });
     assert.deepEqual(cfg.mcpServers, {});
-    assert.deepEqual(cfg.options, { auto_accept: false, permission: "deny" });
+    assert.deepEqual(cfg.options?.allowedTools, []);
+    assert.ok((cfg.options?.disallowedTools ?? []).includes("mcp__*"));
+    assert.ok((cfg.options?.disallowedTools ?? []).includes("Bash"));
+    assert.ok((cfg.options?.disallowedTools ?? []).includes("Read"));
+    // Top-level settings is intentionally omitted so Claude SDK never overwrites extraArgs.settings,
+    // and Paseo's buildSettingsOptions folds extraArgs.settings cleanly when fastMode/ultracode apply.
+    assert.equal(cfg.options?.settings, undefined);
+    assert.equal(cfg.options?.extraArgs?.tools, "");
+    assert.equal(cfg.options?.extraArgs?.["strict-mcp-config"], null);
+    const inlineSettings = JSON.parse(String(cfg.options?.extraArgs?.settings ?? "{}")) as {
+      disableAllHooks?: boolean;
+      disableBundledSkills?: boolean;
+      enableAllProjectMcpServers?: boolean;
+      permissions?: { deny?: string[] };
+    };
+    assert.equal(inlineSettings.disableAllHooks, true, "UserPromptSubmit and all non-managed Claude hooks must be disabled");
+    assert.equal(inlineSettings.disableBundledSkills, true);
+    assert.equal(inlineSettings.enableAllProjectMcpServers, false);
+    // Denying "*" and "mcp__*" at the Claude adapter layer blocks tools from both Paseo and otherMcp!
+    assert.ok((inlineSettings.permissions?.deny ?? []).includes("*"));
+    assert.ok((inlineSettings.permissions?.deny ?? []).includes("mcp__*"));
+
     assert.equal(fake.calls[0]?.options.background, true);
     assert.equal(fake.calls[0]?.options.autoArchive, true);
     const promptText = String(fake.calls[0]?.options.prompt ?? "");
@@ -422,7 +518,7 @@ test("ai.generate-commit reuses one owned sandbox workspace with zero auto-namin
     assert.ok(!promptText.includes("ghp_123456789012345678901234567890"), "token must be redacted from diff");
     assert.equal(fake.archivedCount, 1);
 
-    // 2. Second generation reuses the SAME owned sandbox workspace and verifies Claude tool-denial options.
+    // 2. Second generation reuses the SAME owned sandbox workspace.
     const subAll = plugin.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
       requestId: "req-all-1",
@@ -441,22 +537,6 @@ test("ai.generate-commit reuses one owned sandbox workspace with zero auto-namin
     assert.equal(fake.workspaceCreates.length, 1, "repeated generations must reuse one sandbox workspace without accumulation");
     assert.equal(fake.autoNameTriggers, 0);
     assert.equal(fake.calls[1]?.viaWorkspaceId, createdWs.id);
-    const claudeCfg = fake.calls[1]?.options.config as {
-      modeId?: string;
-      options?: {
-        allowedTools?: string[];
-        disallowedTools?: string[];
-        extraArgs?: Record<string, string | null>;
-        settings?: { permissions?: { deny?: string[] } };
-      };
-    };
-    assert.equal(claudeCfg.modeId, "plan");
-    assert.deepEqual(claudeCfg.options?.allowedTools, []);
-    assert.ok((claudeCfg.options?.disallowedTools ?? []).includes("Read"));
-    assert.ok((claudeCfg.options?.disallowedTools ?? []).includes("Bash"));
-    assert.deepEqual(claudeCfg.options?.extraArgs, { tools: "", "strict-mcp-config": null });
-    assert.ok((claudeCfg.options?.settings?.permissions?.deny ?? []).includes("mcp__*"));
-    assert.ok((claudeCfg.options?.settings?.permissions?.deny ?? []).includes("*"));
     const allPrompt = String(fake.calls[1]?.options.prompt ?? "");
     assert.ok(!allPrompt.includes("super-secret-value"), ".env.local content must never reach LLM");
     assert.ok(!allPrompt.includes('"packages":{"a":{}}'), "lockfile diff body must be summarized, not pasted");
@@ -482,39 +562,60 @@ test("ai.generate-commit reuses one owned sandbox workspace with zero auto-namin
   }
 });
 
-test("ai.generate-commit refuses Codex read-only and unverified adapters, enforces host privacy, fail-closed settings, and pre-abort", async (t) => {
+test("ai.generate-commit refuses OpenCode, Codex, and unverified adapters, rejects scope drift, enforces privacy & fail-closed settings", async (t) => {
   const repo = repository(t);
+  const sandboxParent = tempSandboxParent(t);
   repo.write("a.txt", "v1\n");
   repo.commit("root");
   repo.write("a.txt", "v2\n");
   repo.write("untracked.txt", "PRIVATE_UNTRACKED_PAYLOAD\n");
 
   const fake = createFakePaseo();
-  const plugin = startPlugin({ paseo: fake.paseo });
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: sandboxParent });
   try {
-    // 1. Codex lacks tool-denial / filesystem read-denial on Paseo 0.18.1 -> refused with AI_UNAVAILABLE.
-    const subCodex = plugin.subscribe(aiGenerateCommitSub, {
+    // 1. OpenCode and custom providers extending OpenCode are refused (native auto-titling can leak diffs to small_model).
+    for (const [providerId, modelId] of [
+      ["opencode", "openai/gpt-5-mini"],
+      ["opencode-custom", "proxy/model"],
+      ["codex", "gpt-5-mini"],
+      ["unrestricted", "wild-model"],
+    ] as const) {
+      const sub = plugin.subscribe(aiGenerateCommitSub, {
+        cwd: repo.cwd,
+        requestId: `req-refused-${providerId}`,
+        scope: "all",
+        amend: false,
+        providerId,
+        modelId,
+      });
+      assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE", `${providerId} must be refused`);
+    }
+    assert.equal(fake.calls.length, 0, "no model endpoint may receive evidence for refused adapters");
+
+    // 2. expectedResolvedScope mismatch rejects with STALE_STATE BEFORE invoking any model!
+    // Currently nothing is staged -> auto resolves to "all", so expecting "staged" must reject.
+    const subExpectStaged = plugin.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
-      requestId: "req-codex-refused",
-      scope: "all",
+      requestId: "req-drift-staged",
+      scope: "auto",
+      expectedResolvedScope: "staged",
       amend: false,
-      providerId: "codex",
-      modelId: "gpt-5-mini",
     });
-    assert.equal((await failure(subCodex.done)).code, "AI_UNAVAILABLE");
+    assert.equal((await failure(subExpectStaged.done)).code, "STALE_STATE");
     assert.equal(fake.calls.length, 0);
 
-    // 2. Unknown adapter advertising "chat"/"plan" mode names has no verified enforcement -> refused with AI_UNAVAILABLE.
-    const subUnrestricted = plugin.subscribe(aiGenerateCommitSub, {
+    // Stage a.txt -> auto now resolves to "staged", so stale UI expecting "all" must reject before collecting/sending.
+    repo.git("add", "a.txt");
+    const subExpectAll = plugin.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
-      requestId: "req-unrestricted",
-      scope: "all",
+      requestId: "req-drift-all",
+      scope: "auto",
+      expectedResolvedScope: "all",
       amend: false,
-      providerId: "unrestricted",
-      modelId: "wild-model",
     });
-    assert.equal((await failure(subUnrestricted.done)).code, "AI_UNAVAILABLE");
+    assert.equal((await failure(subExpectAll.done)).code, "STALE_STATE");
     assert.equal(fake.calls.length, 0);
+    repo.git("reset");
 
     // 3. Host saved includeUntrackedContent=false overrides client requesting true (auto selects verified Claude).
     plugin.settings.get("ai")!.set({ includeUntrackedContent: false });
@@ -571,8 +672,9 @@ test("ai.generate-commit refuses Codex read-only and unverified adapters, enforc
   }
 });
 
-test("ai.generate-commit redacts sensitive dirs, renames, inline secrets, and credentials spanning the truncation cutoff", async (t) => {
+test("ai.generate-commit redacts sensitive dirs, renames, >256-char closed JSON/YAML secrets, and cutoff-straddling credentials", async (t) => {
   const repo = repository(t);
+  const sandboxParent = tempSandboxParent(t);
   repo.write("secrets/prod.yaml", 'db_password: "RENAMED_SECRET_VALUE_222"\n');
   repo.write("tracked-cutoff.txt", "header\n");
   repo.commit("chore: seed");
@@ -581,10 +683,13 @@ test("ai.generate-commit redacts sensitive dirs, renames, inline secrets, and cr
   const pad = `${"line of normal code context for commit message testing\n".repeat(72)}`;
   assert.ok(pad.length < AI_FILE_MAX_CHARS && pad.length > AI_FILE_MAX_CHARS - 250);
 
+  const longJsonSecret = `LONGJSONPREFIX_${"x".repeat(290)}_LONGJSONSUFFIX99`;
+  const longYamlSecret = `LONGYAMLPREFIX_${"y".repeat(290)}_LONGYAMLSUFFIX88`;
+
   repo.git("mv", "secrets/prod.yaml", "copied-notes.txt");
   repo.write("secrets/production.txt", "PROD_DIR_SECRET_111\n");
-  repo.write("config/app.json", '{\n  "apiKey": "sk-live-secret-9999999999999999",\n  "enabled": true\n}\n');
-  repo.write("config/settings.yaml", 'database_password: "yaml-super-secret-value-42"\n');
+  repo.write("config/app.json", `{\n  "apiKey": "sk-live-secret-9999999999999999",\n  "client_secret": "${longJsonSecret}",\n  "enabled": true\n}\n`);
+  repo.write("config/settings.yaml", `database_password: "yaml-super-secret-value-42"\nclient_secret: ${longYamlSecret}\n`);
   // Place credentials directly across the AI_FILE_MAX_CHARS cutoff in both a tracked file and an untracked file.
   repo.write(
     "tracked-cutoff.txt",
@@ -596,7 +701,7 @@ test("ai.generate-commit redacts sensitive dirs, renames, inline secrets, and cr
   );
 
   const fake = createFakePaseo();
-  const plugin = startPlugin({ paseo: fake.paseo });
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const sub = plugin.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -619,6 +724,10 @@ test("ai.generate-commit redacts sensitive dirs, renames, inline secrets, and cr
       "RENAMED_SECRET_VALUE_222",
       "sk-live-secret-9999999999999999",
       "yaml-super-secret-value-42",
+      "LONGJSONPREFIX_",
+      "LONGJSONSUFFIX99",
+      "LONGYAMLPREFIX_",
+      "LONGYAMLSUFFIX88",
       "CUTOFF_TRACKED_SECRET_PREFIX",
       "TRACKED_PEM_BODY_SECRET",
       "CUTOFF_UNTRACKED_SECRET_PREFIX",
@@ -632,23 +741,31 @@ test("ai.generate-commit redacts sensitive dirs, renames, inline secrets, and cr
   }
 });
 
-test("ai.commit-context fingerprints file content (even with preserved mtime) and symlink targets", async (t) => {
+test("ai.commit-context fingerprints middle-hunk edits in large (>64KiB) tracked files with preserved mtime and symlink targets", async (t) => {
   const repo = repository(t);
-  repo.write("same-size.txt", "seed\n");
-  repo.commit("chore: seed");
+  const headPad = `${"const headLine = 'unchanged prefix content for large file';\n".repeat(500)}`; // ~30 KiB
+  const tailPad = `${"const tailLine = 'unchanged suffix content for large file';\n".repeat(500)}`; // ~30 KiB
+  assert.ok(headPad.length > 25_000 && tailPad.length > 25_000);
+  repo.write("large-middle.ts", `${headPad}export const middleToken = "ORIGINAL_1";\n${tailPad}`);
+  repo.commit("chore: seed large file");
 
-  repo.write("same-size.txt", "aaaa\n");
-  const st = statSync(repo.path("same-size.txt"));
+  // First working-tree modification in the middle hunk (past head sample and before tail sample).
+  repo.write("large-middle.ts", `${headPad}export const middleToken = "VERSION_AA";\n${tailPad}`);
+  const st = statSync(repo.path("large-middle.ts"));
 
   const fake = createFakePaseo();
   const plugin = startPlugin({ paseo: fake.paseo });
   try {
     const before = await plugin.call(aiCommitContextRpc, { cwd: repo.cwd, scope: "all", amend: false, includeUntrackedContent: true });
-    // Overwrite with exact same byte length AND restore exact atime/mtime.
-    repo.write("same-size.txt", "bbbb\n");
-    utimesSync(repo.path("same-size.txt"), st.atime, st.mtime);
+    // Overwrite ONLY the middle hunk with exact same byte length AND restore exact atime/mtime.
+    repo.write("large-middle.ts", `${headPad}export const middleToken = "VERSION_BB";\n${tailPad}`);
+    utimesSync(repo.path("large-middle.ts"), st.atime, st.mtime);
     const after = await plugin.call(aiCommitContextRpc, { cwd: repo.cwd, scope: "all", amend: false, includeUntrackedContent: true });
-    assert.notEqual(after.fingerprint, before.fingerprint, "same-size edit with preserved mtime must change content fingerprint");
+    assert.notEqual(
+      after.fingerprint,
+      before.fingerprint,
+      "same-size middle-hunk edit with preserved mtime in a >64KiB tracked file must change fingerprint",
+    );
 
     if (process.platform !== "win32") {
       symlinkSync("target-one", repo.path("link-ref"));
@@ -663,15 +780,184 @@ test("ai.commit-context fingerprints file content (even with preserved mtime) an
   }
 });
 
+test("ai.generate-commit validates sandbox dir integrity and recovers from hung provisioning or deleted sandbox workspace", async (t) => {
+  const repo = repository(t);
+  repo.write("a.txt", "v1\n");
+  repo.commit("root");
+  repo.write("a.txt", "v2\n");
+
+  // 1. Non-empty sandbox directory (e.g. rogue .claude config) must be refused before spawning any agent.
+  const dirtyParent = tempSandboxParent(t);
+  mkdirSync(join(dirtyParent, "sandbox", ".claude"), { recursive: true });
+  writeFileSync(join(dirtyParent, "sandbox", ".claude", "settings.json"), "{}");
+  const fakeDirty = createFakePaseo();
+  const pDirty = startPlugin({ paseo: fakeDirty.paseo, aiSandboxParentDir: dirtyParent });
+  try {
+    const sub = pDirty.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-dirty-sandbox",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE");
+    assert.equal(fakeDirty.calls.length, 0);
+  } finally {
+    pDirty.stop();
+  }
+
+  // 2. Symlinked sandbox directory must be refused (POSIX).
+  if (process.platform !== "win32") {
+    const symlinkParent = tempSandboxParent(t);
+    const externalDir = tempSandboxParent(t);
+    symlinkSync(externalDir, join(symlinkParent, "sandbox"));
+    const fakeSym = createFakePaseo();
+    const pSym = startPlugin({ paseo: fakeSym.paseo, aiSandboxParentDir: symlinkParent });
+    try {
+      const sub = pSym.subscribe(aiGenerateCommitSub, {
+        cwd: repo.cwd,
+        requestId: "req-symlink-sandbox",
+        scope: "all",
+        amend: false,
+        providerId: "claude",
+        modelId: "claude-3.5-haiku",
+      });
+      assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE");
+      assert.equal(fakeSym.calls.length, 0);
+    } finally {
+      pSym.stop();
+    }
+  }
+
+  // 3. Hung workspaces.create() times out cleanly without poisoning state.pending; subsequent request succeeds!
+  const hungParent = tempSandboxParent(t);
+  const fakeHungWs = createFakePaseo({ hangWorkspaceCreateOnce: true });
+  const pHungWs = startPlugin({
+    paseo: fakeHungWs.paseo,
+    aiSandboxParentDir: hungParent,
+    aiSandboxProvisionTimeoutMs: 80,
+    aiGenerateTimeoutMs: 5_000,
+  });
+  try {
+    const sub1 = pHungWs.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-hung-ws-1",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(sub1.done)).code, "TIMEOUT");
+
+    const sub2 = pHungWs.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-hung-ws-2",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub2.done;
+    assert.equal(sub2.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeHungWs.workspaceCreates.length, 1);
+  } finally {
+    pHungWs.stop();
+  }
+
+  // 3b. Late-settling workspaces.create() after a provision timeout is reconciled so the next caller adopts it without duplicating.
+  const lateParent = tempSandboxParent(t);
+  let releaseWsCreate: () => void = () => {};
+  const wsGate = new Promise<void>((resolveGate) => {
+    releaseWsCreate = resolveGate;
+  });
+  const fakeLateWs = createFakePaseo({ workspaceCreateGateOnce: wsGate });
+  const pLateWs = startPlugin({
+    paseo: fakeLateWs.paseo,
+    aiSandboxParentDir: lateParent,
+    aiSandboxProvisionTimeoutMs: 60,
+    aiGenerateTimeoutMs: 5_000,
+  });
+  try {
+    const sub1 = pLateWs.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-late-ws-1",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(sub1.done)).code, "TIMEOUT");
+    releaseWsCreate();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const sub2 = pLateWs.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-late-ws-2",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub2.done;
+    assert.equal(sub2.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeLateWs.workspaceCreates.length, 1, "reconciled late workspace must be adopted without duplicate creation");
+  } finally {
+    pLateWs.stop();
+  }
+
+  // 4. Deleted cached sandbox workspace throwing "Workspace <id> has no available directory" recovers cleanly!
+  const recoveryParent = tempSandboxParent(t);
+  const fakeRecover = createFakePaseo();
+  const pRecover = startPlugin({ paseo: fakeRecover.paseo, aiSandboxParentDir: recoveryParent });
+  try {
+    const sub1 = pRecover.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-recover-1",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub1.done;
+    assert.equal(fakeRecover.workspaceCreates.length, 1);
+    const firstWsId = fakeRecover.workspaceCreates[0]!.id;
+
+    // Simulate external deletion of the cached sandbox workspace.
+    fakeRecover.deleteWorkspace(firstWsId);
+
+    const sub2 = pRecover.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-recover-2",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub2.done;
+    assert.equal(sub2.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeRecover.workspaceCreates.length, 2, "deleted sandbox workspace must be re-provisioned");
+    assert.equal(fakeRecover.calls.at(-1)?.viaWorkspaceId, fakeRecover.workspaceCreates[1]!.id);
+  } finally {
+    pRecover.stop();
+  }
+});
+
 test("ai.generate-commit enforces end-to-end deadline on hung create/archive and prevents reconnect idempotency conflicts", async (t) => {
   const repo = repository(t);
+  const sandboxParent = tempSandboxParent(t);
   repo.write("a.txt", "v1\n");
   repo.commit("root");
   repo.write("a.txt", "v2\n");
 
   // 1. Never-resolving agents.create() hits TIMEOUT at aiGenerateTimeoutMs and releases capacity.
   const fakeHungCreate = createFakePaseo({ hangCreate: true });
-  const pHungCreate = startPlugin({ paseo: fakeHungCreate.paseo, aiGenerateTimeoutMs: 120, aiArchiveTimeoutMs: 80 });
+  const pHungCreate = startPlugin({
+    paseo: fakeHungCreate.paseo,
+    aiSandboxParentDir: sandboxParent,
+    aiGenerateTimeoutMs: 120,
+    aiArchiveTimeoutMs: 80,
+  });
   try {
     const sub = pHungCreate.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -688,7 +974,12 @@ test("ai.generate-commit enforces end-to-end deadline on hung create/archive and
 
   // 2. Never-resolving handle.archive() still settles within aiArchiveTimeoutMs and releases capacity for subsequent calls.
   const fakeHungArchive = createFakePaseo({ hangArchive: true });
-  const pHungArchive = startPlugin({ paseo: fakeHungArchive.paseo, aiGenerateTimeoutMs: 5_000, aiArchiveTimeoutMs: 80 });
+  const pHungArchive = startPlugin({
+    paseo: fakeHungArchive.paseo,
+    aiSandboxParentDir: sandboxParent,
+    aiGenerateTimeoutMs: 5_000,
+    aiArchiveTimeoutMs: 80,
+  });
   try {
     const sub1 = pHungArchive.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -726,7 +1017,7 @@ test("ai.generate-commit enforces end-to-end deadline on hung create/archive and
     markStarted = resolveStart;
   });
   const fakePending = createFakePaseo({ createGate, onCreateStart: markStarted });
-  const pPending = startPlugin({ paseo: fakePending.paseo });
+  const pPending = startPlugin({ paseo: fakePending.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const reqInput = {
       cwd: repo.cwd,
@@ -755,6 +1046,7 @@ test("ai.generate-commit enforces end-to-end deadline on hung create/archive and
 
 test("ai.generate-commit handles non-ASCII paths, literal pathspecs, recreated staged-deletes, oversized diffs, and strict empty staged scope", async (t) => {
   const repo = repository(t);
+  const sandboxParent = tempSandboxParent(t);
   repo.write("reborn.txt", "original tracked line\n");
   repo.write("huge.txt", "seed\n");
   repo.write("src/[id].ts", "export const routeParam = 'old';\n");
@@ -768,7 +1060,7 @@ test("ai.generate-commit handles non-ASCII paths, literal pathspecs, recreated s
   repo.write("huge.txt", `${"x".repeat(120)}\n`.repeat(2_000));
 
   const fake = createFakePaseo();
-  const plugin = startPlugin({ paseo: fake.paseo });
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const sub = plugin.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -807,13 +1099,14 @@ test("ai.generate-commit handles non-ASCII paths, literal pathspecs, recreated s
 
 test("ai.generate-commit refuses unknown explicit provider, permission prompts, handles cancellation and timeline fallback", async (t) => {
   const repo = repository(t);
+  const sandboxParent = tempSandboxParent(t);
   repo.write("a.txt", "v1\n");
   repo.commit("root");
   repo.write("a.txt", "v2\n");
 
   // 1. Unknown explicit provider -> AI_PROVIDER_NOT_FOUND
   const fakeUnknown = createFakePaseo();
-  const pUnknown = startPlugin({ paseo: fakeUnknown.paseo });
+  const pUnknown = startPlugin({ paseo: fakeUnknown.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const sub = pUnknown.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -831,7 +1124,7 @@ test("ai.generate-commit refuses unknown explicit provider, permission prompts, 
 
   // 2. Permission status -> AI_GENERATION_FAILED + handle archived
   const fakePerm = createFakePaseo({ waitStatus: "permission" });
-  const pPerm = startPlugin({ paseo: fakePerm.paseo });
+  const pPerm = startPlugin({ paseo: fakePerm.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const sub = pPerm.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -851,7 +1144,7 @@ test("ai.generate-commit refuses unknown explicit provider, permission prompts, 
     markCreated = resolveCreate;
   });
   const fakeSlow = createFakePaseo({ delayMs: 2_000, onCreate: markCreated });
-  const pSlow = startPlugin({ paseo: fakeSlow.paseo });
+  const pSlow = startPlugin({ paseo: fakeSlow.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const sub = pSlow.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,
@@ -871,7 +1164,7 @@ test("ai.generate-commit refuses unknown explicit provider, permission prompts, 
   const fakeTimeline = createFakePaseo({
     timelineFallbackText: JSON.stringify({ subject: "fix: recover from timeline", body: "" }),
   });
-  const pTimeline = startPlugin({ paseo: fakeTimeline.paseo });
+  const pTimeline = startPlugin({ paseo: fakeTimeline.paseo, aiSandboxParentDir: sandboxParent });
   try {
     const sub = pTimeline.subscribe(aiGenerateCommitSub, {
       cwd: repo.cwd,

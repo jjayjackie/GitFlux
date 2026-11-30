@@ -30,7 +30,7 @@ import type { PluginRpcContract, PluginSubscriptionContract } from "@getpaseo/pl
 import type { PluginHandlerContext, PluginServerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import { encodeGitError, gitErrorFrom, type GitErrorInfo } from "../../shared/errors.ts";
-import { AI_ARCHIVE_TIMEOUT_MS, AI_GENERATE_TIMEOUT_MS, LOCK_WAIT_MS } from "../../shared/limits.ts";
+import { AI_ARCHIVE_TIMEOUT_MS, AI_GENERATE_TIMEOUT_MS, AI_SANDBOX_PROVISION_TIMEOUT_MS, LOCK_WAIT_MS } from "../../shared/limits.ts";
 import { DEFAULT_AI_COMMIT_SETTINGS, type AiCommitSettings, type SafetyPolicy } from "../../shared/settings.ts";
 import { GitError, capDetail } from "./errors.ts";
 import { DEFAULT_DEADLINES, bindTools, type Deadlines, type GitKind, type GitTools } from "./exec.ts";
@@ -65,6 +65,10 @@ export interface ServerDeps {
   aiGenerateTimeoutMs: number;
   /** Bound on AI agent archive cleanup. Only tests shorten it. */
   aiArchiveTimeoutMs: number;
+  /** Bound on shared AI sandbox workspace provisioning. Only tests shorten it. */
+  aiSandboxProvisionTimeoutMs: number;
+  /** Optional parent directory for the isolated AI sandbox directory (tests override for isolation). */
+  aiSandboxParentDir?: string;
 }
 
 export interface DepsOverrides {
@@ -74,6 +78,8 @@ export interface DepsOverrides {
   lockWaitMs?: number;
   aiGenerateTimeoutMs?: number;
   aiArchiveTimeoutMs?: number;
+  aiSandboxProvisionTimeoutMs?: number;
+  aiSandboxParentDir?: string;
 }
 
 export function createDeps(overrides: DepsOverrides = {}): ServerDeps {
@@ -84,6 +90,8 @@ export function createDeps(overrides: DepsOverrides = {}): ServerDeps {
     lockWaitMs: overrides.lockWaitMs ?? LOCK_WAIT_MS,
     aiGenerateTimeoutMs: overrides.aiGenerateTimeoutMs ?? AI_GENERATE_TIMEOUT_MS,
     aiArchiveTimeoutMs: overrides.aiArchiveTimeoutMs ?? AI_ARCHIVE_TIMEOUT_MS,
+    aiSandboxProvisionTimeoutMs: overrides.aiSandboxProvisionTimeoutMs ?? AI_SANDBOX_PROVISION_TIMEOUT_MS,
+    ...(overrides.aiSandboxParentDir !== undefined ? { aiSandboxParentDir: overrides.aiSandboxParentDir } : {}),
   };
 }
 

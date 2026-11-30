@@ -172,3 +172,6 @@ export const AI_GENERATE_TIMEOUT_MS = 90_000;
 
 /** Bound on final agent archival cleanup so a stalled archive RPC cannot wedge capacity. */
 export const AI_ARCHIVE_TIMEOUT_MS = 5_000;
+
+/** Bound on shared sandbox workspace provisioning so one hung create cannot poison subsequent generations. */
+export const AI_SANDBOX_PROVISION_TIMEOUT_MS = 10_000;
