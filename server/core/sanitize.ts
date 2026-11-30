@@ -362,7 +362,12 @@ function detectPublicYamlBlockIndent(body: string, initialFlowDepth: number): nu
   return YAML_BLOCK_HEADER_RE.test(body.slice(valStart)) ? keyIndent : null;
 }
 
-const SECRET_ASSIGNMENT_STICKY_RE = new RegExp(SECRET_ASSIGNMENT_PREFIX, "iy");
+const CODE_SECRET_ASSIGNMENT_STICKY_RE = new RegExp(
+  `((?:"\\b${SECRET_FIELD_NAME}\\b"|'\\b${SECRET_FIELD_NAME}\\b'|\\b${SECRET_FIELD_NAME}\\b)[ \\t]*[:=][ \\t]*)`,
+  "iy",
+);
+
+const CONDITIONAL_KEYWORDS = new Set(["if", "while", "for", "with"]);
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
@@ -718,15 +723,19 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
     braceDepth: number;
     /** True when the entire template literal belongs to a secret value (or nested inside a secret interpolation). */
     maskAllText: boolean;
-    /** Active embedded YAML/config credential state inside this template's literal text. */
-    secretMode: "none" | "yaml-plain" | "yaml-block";
+    /** Active embedded YAML/config/quoted credential state inside this template's literal text. */
+    secretMode: "none" | "yaml-plain" | "yaml-block" | "quoted";
     secretKeyIndent: number;
+    secretQuote: QuoteDelimiter | null;
   }
 
   let inBlockComment = false;
   let secretQuote: QuoteDelimiter | null = null;
   let prevTokenKind: "expr-end" | "other" = "other";
   let templateStack: TemplateFrame[] = [];
+  let parenStack: boolean[] = [];
+  let pendingCondParen = false;
+  let prevWasDot = false;
   let activeMarker = "";
 
   const resetLexState = (): void => {
@@ -734,6 +743,9 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
     secretQuote = null;
     prevTokenKind = "other";
     templateStack = [];
+    parenStack = [];
+    pendingCondParen = false;
+    prevWasDot = false;
     activeMarker = "";
   };
 
@@ -849,6 +861,36 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
           } else {
             out.push(MASK);
           }
+        } else if (topFrame.secretMode === "quoted" && topFrame.secretQuote !== null) {
+          const closeIdx = findClosingQuoteIndex(chunk, 0, topFrame.secretQuote);
+          if (closeIdx === -1) {
+            if (chunk.trim() === "") {
+              out.push(chunk);
+            } else if (atLineStart) {
+              out.push(`${indentInfo(chunk).ws}${MASK}`);
+            } else {
+              out.push(MASK);
+            }
+          } else {
+            const q = topFrame.secretQuote;
+            const beforeClose = chunk.slice(0, closeIdx);
+            if (atLineStart) {
+              out.push(`${indentInfo(beforeClose).ws}${MASK}${q}`);
+            } else {
+              out.push(`${MASK}${q}`);
+            }
+            topFrame.secretMode = "none";
+            topFrame.secretQuote = null;
+            const tail = chunk.slice(closeIdx + q.length);
+            if (tail.length > 0) {
+              const tailRes = scanLineAssignments(tail, 0, false);
+              out.push(tailRes.text);
+              if (tailRes.enteredQuote !== null && endedBy !== "backtick") {
+                topFrame.secretMode = "quoted";
+                topFrame.secretQuote = tailRes.enteredQuote;
+              }
+            }
+          }
         } else if (topFrame.secretMode !== "none") {
           if (topFrame.secretMode === "yaml-plain" && atLineStart && chunk.trimStart().startsWith("#")) {
             out.push(redactCommentSegment(chunk, 0, chunk.length));
@@ -864,7 +906,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
           if (ym) {
             const keyIndent = atLineStart ? yamlKeyIndent(chunk) : 0;
             const nextIsIndented =
-              atLineStart && endedBy !== "backtick" && hasIndentedTemplateContinuation(lineIdx, keyIndent, marker);
+              endedBy !== "backtick" && hasIndentedTemplateContinuation(lineIdx, keyIndent, marker);
             const { pos: valStart } = skipYamlNodeProperties(chunk, ym[0].length, nextIsIndented && endedBy === "eol");
             const rest = chunk.slice(valStart);
             if (endedBy === "eol" && YAML_BLOCK_HEADER_RE.test(rest)) {
@@ -882,7 +924,12 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
               topFrame.secretMode = "yaml-plain";
               topFrame.secretKeyIndent = keyIndent;
             } else if (readQuoteAt(chunk, valStart) !== null) {
-              out.push(scanLineAssignments(chunk, 0, false).text);
+              const res = scanLineAssignments(chunk, 0, false);
+              out.push(res.text);
+              if (res.enteredQuote !== null && endedBy !== "backtick") {
+                topFrame.secretMode = "quoted";
+                topFrame.secretQuote = res.enteredQuote;
+              }
             } else {
               let commentIdx = -1;
               for (let p = valStart; p < chunk.length; p++) {
@@ -894,8 +941,10 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
               const valRaw = commentIdx !== -1 ? chunk.slice(valStart, commentIdx) : rest;
               const commentOut = commentIdx !== -1 ? redactCommentSegment(chunk, commentIdx, chunk.length) : "";
               const trimmed = valRaw.trim();
-              if (nextIsIndented && !/^\*{3,}$/.test(trimmed)) {
-                out.push(`${chunk.slice(0, valStart)}${MASK}${commentOut}`);
+              if (nextIsIndented) {
+                const trailWs = valRaw.length - valRaw.trimEnd().length;
+                const trail = commentIdx !== -1 && trailWs > 0 ? valRaw.slice(valRaw.length - trailWs) : "";
+                out.push(`${chunk.slice(0, valStart)}${MASK}${trail}${commentOut}`);
                 topFrame.secretMode = "yaml-plain";
                 topFrame.secretKeyIndent = keyIndent;
               } else if (!SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed) && trimmed.length >= 4) {
@@ -907,7 +956,12 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
               }
             }
           } else {
-            out.push(scanLineAssignments(chunk, 0, false).text);
+            const res = scanLineAssignments(chunk, 0, false);
+            out.push(res.text);
+            if (res.enteredQuote !== null && endedBy !== "backtick") {
+              topFrame.secretMode = "quoted";
+              topFrame.secretQuote = res.enteredQuote;
+            }
           }
         }
 
@@ -967,6 +1021,12 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         break;
       }
 
+      // Non-whitespace/non-comment token begins: snapshot and clear lookbehind flags.
+      const condParen = pendingCondParen;
+      const afterDot = prevWasDot;
+      pendingCondParen = false;
+      prevWasDot = false;
+
       // `/` outside comments: regex literal when `prevTokenKind === "other"`, division when `prevTokenKind === "expr-end"`.
       if (ch === "/") {
         if (prevTokenKind === "other" && !noClosingSlashOnLine) {
@@ -996,10 +1056,12 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
       }
 
       // Credential assignment (`api_key = "..."`, `"client_secret": '...'`, `token = \`...\``) at word/quote boundary.
+      // Backticks are excluded from key quotes here so template literals like `` `password: ${...}` `` always open a
+      // TemplateFrame instead of being consumed as a quoted key.
       const prevCh = i > 0 ? body[i - 1]! : "";
-      if ((ch === '"' || ch === "'" || ch === "`" || /[A-Za-z_]/.test(ch)) && !/[A-Za-z0-9_$]/.test(prevCh)) {
-        SECRET_ASSIGNMENT_STICKY_RE.lastIndex = i;
-        const m = SECRET_ASSIGNMENT_STICKY_RE.exec(body);
+      if ((ch === '"' || ch === "'" || /[A-Za-z_]/.test(ch)) && !/[A-Za-z0-9_$]/.test(prevCh)) {
+        CODE_SECRET_ASSIGNMENT_STICKY_RE.lastIndex = i;
+        const m = CODE_SECRET_ASSIGNMENT_STICKY_RE.exec(body);
         if (m) {
           const afterOp = i + m[0].length;
           const valQuote = readQuoteAt(body, afterOp);
@@ -1023,7 +1085,13 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
               // Push a secret template frame for multiline OR interpolated template credentials so nested templates
               // inside `${...}` never prematurely terminate masking of the outer secret template.
               out.push(body.slice(i, valStart));
-              templateStack.push({ braceDepth: 0, maskAllText: true, secretMode: "none", secretKeyIndent: 0 });
+              templateStack.push({
+                braceDepth: 0,
+                maskAllText: true,
+                secretMode: "none",
+                secretKeyIndent: 0,
+                secretQuote: null,
+              });
               justOpenedTemplate = true;
               i = valStart;
               continue;
@@ -1053,17 +1121,18 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         }
       }
 
-      // Ordinary single/double-quoted string literal.
+      // Ordinary single/double-quoted (or Python triple-quoted) string literal.
       if (ch === '"' || ch === "'") {
-        const closeIdx = findClosingQuoteIndex(body, i + 1, ch);
+        const q = readQuoteAt(body, i) ?? ch;
+        const closeIdx = findClosingQuoteIndex(body, i + q.length, q);
         if (closeIdx === -1) {
           out.push(body.slice(i));
           i = body.length;
           prevTokenKind = "expr-end";
           break;
         }
-        out.push(body.slice(i, closeIdx + 1));
-        i = closeIdx + 1;
+        out.push(body.slice(i, closeIdx + q.length));
+        i = closeIdx + q.length;
         prevTokenKind = "expr-end";
         continue;
       }
@@ -1073,9 +1142,32 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         const enclosing = templateStack.length > 0 ? templateStack[templateStack.length - 1]! : null;
         const inheritSecretMask = enclosing !== null && (enclosing.maskAllText || enclosing.secretMode !== "none");
         out.push("`");
-        templateStack.push({ braceDepth: 0, maskAllText: inheritSecretMask, secretMode: "none", secretKeyIndent: 0 });
+        templateStack.push({
+          braceDepth: 0,
+          maskAllText: inheritSecretMask,
+          secretMode: "none",
+          secretKeyIndent: 0,
+          secretQuote: null,
+        });
         justOpenedTemplate = true;
         i += 1;
+        continue;
+      }
+
+      // Parentheses: track whether `(...)` belongs to `if`/`while`/`for`/`with` so `if (ok) /re/` vs `(a + b) / c`
+      // are both classified accurately.
+      if (ch === "(") {
+        parenStack.push(condParen);
+        out.push("(");
+        i += 1;
+        prevTokenKind = "other";
+        continue;
+      }
+      if (ch === ")") {
+        const wasCond = parenStack.length > 0 ? parenStack.pop()! : false;
+        out.push(")");
+        i += 1;
+        prevTokenKind = wasCond ? "other" : "expr-end";
         continue;
       }
 
@@ -1106,6 +1198,7 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         const word = body.slice(i, j);
         out.push(word);
         i = j;
+        pendingCondParen = !afterDot && CONDITIONAL_KEYWORDS.has(word);
         prevTokenKind = REGEX_PRECEDING_KEYWORDS.has(word) ? "other" : "expr-end";
         continue;
       }
@@ -1120,10 +1213,11 @@ function redactCodeLines(rawLines: readonly string[], isDiff: boolean): string[]
         continue;
       }
 
-      // Closing parens/brackets end expressions; all other punctuation expects an expression next.
+      // Closing brackets end expressions; `.` marks member access; all other punctuation expects an expression next.
+      if (ch === ".") prevWasDot = true;
       out.push(ch);
       i += 1;
-      prevTokenKind = ch === ")" || ch === "]" ? "expr-end" : "other";
+      prevTokenKind = ch === "]" ? "expr-end" : "other";
     }
 
     const rebuilt = out.join("");

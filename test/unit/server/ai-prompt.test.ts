@@ -893,6 +893,44 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(Date.now() - tRb < 1_000, "thousands of regex-brace interpolations on one line must stay strictly O(line.length)");
   assert.equal(manyRbOut.includes("part_0_secret"), false);
   assert.equal(manyRbOut.includes("part_2499_secret"), false);
+  assert.equal(redactContent(manyRbOut, { mode: "code" }), manyRbOut, "manyRegexBraceInterps must be idempotent");
+
+  // Quoted secrets inside template literals (multiline and across `${...}` interpolation), plain string `"password: "`
+  // not triggering runaway quote redaction, conditional-paren regex `if (ok) /`/g` vs `(a + b) / c` / `obj.if(x) / 2`,
+  // and opening-backtick YAML plain continuation.
+  const tplQuotedAndCond = [
+    'const label = "password: " + getLabel();',
+    'const keepAfterLabel = "KEEP_AFTER_LABEL";',
+    "const cfg1 = `",
+    '  password: "TPL_ML_QUOTE_LINE1_SECRET',
+    '  TPL_ML_QUOTE_LINE2_SECRET"',
+    "  public_after_mlq: KEEP_AFTER_MLQ",
+    "`;",
+    'const msg = `header api_key: "PREFIX_${getPart()}SUFFIX_IN_QUOTE" trailing_public`;',
+    "const cfg2 = `password: example",
+    "  OPEN_BT_CONTINUATION_SECRET",
+    "`;",
+    "if (ok) /`/g.test(s); // password: AFTER_IF_REGEX_SECRET",
+    "const div1 = (a + b) / c; // password: AFTER_PAREN_DIV_SECRET",
+    "const div2 = obj.if(x) / 2; // password: AFTER_METHOD_IF_DIV_SECRET",
+  ].join("\n");
+  const tplQcOut = redactContent(tplQuotedAndCond, { mode: "code" });
+  for (const leaked of [
+    "TPL_ML_QUOTE_LINE1_SECRET",
+    "TPL_ML_QUOTE_LINE2_SECRET",
+    "PREFIX_",
+    "SUFFIX_IN_QUOTE",
+    "OPEN_BT_CONTINUATION_SECRET",
+    "AFTER_IF_REGEX_SECRET",
+    "AFTER_PAREN_DIV_SECRET",
+    "AFTER_METHOD_IF_DIV_SECRET",
+  ]) {
+    assert.equal(tplQcOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${tplQcOut}`);
+  }
+  assert.ok(tplQcOut.includes('const keepAfterLabel = "KEEP_AFTER_LABEL";'), tplQcOut);
+  assert.ok(tplQcOut.includes("public_after_mlq: KEEP_AFTER_MLQ"), tplQcOut);
+  assert.ok(tplQcOut.includes("trailing_public`"), tplQcOut);
+  assert.equal(redactContent(tplQcOut, { mode: "code" }), tplQcOut, "tplQuotedAndCond redaction must be idempotent");
 });
 
 test("inspectDirectoryOnly verifies directories without opening replacement files or symlinks", async (t) => {
