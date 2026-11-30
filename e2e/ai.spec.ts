@@ -28,6 +28,10 @@ async function openAi(page: Page, host: string, extra: Record<string, string> = 
   await expect(page.getByTestId("ag-ai-bar")).toBeVisible();
 }
 
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 test("ai: generates from staged changes, switches scope to all, and guards manual drafts", async ({ page }) => {
   const problems = watchProblems(page);
   await openAi(page, "e2e-ai-scopes");
