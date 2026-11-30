@@ -39,8 +39,8 @@ Text is Paseo's, in its font and smoothed as Paseo smooths it. Code in the diff 
 - **A panel, and nothing outside it.** The plugin API offers no popover or overlay, only a modal that covers the window. Dialogs are that modal; hints, menus and cards are drawn inside the panel, over its own content.
 - **No editor.** There is no gutter to mark changes in, no merge editor, no editor to write a commit message in. The diff, and the conflict view that stands in for a merge editor, are drawn by the plugin in the panel's detail column.
 - **No terminal.** Git runs without one, so a password, passphrase or host-key prompt cannot be answered: the daemon's user needs an SSH agent or a credential helper.
-- **Settings per host.** Paseo 0.14 keeps plugin settings per host, so view preferences are shared by everyone on that host.
-- **No status bar and no badge.** The repository list carries the branch and its sync state that VS Code puts in the status bar.
+- **Settings per host.** Plugin settings (`safety`, `view`, `ai`) are stored per host, so view and AI preferences are shared by everyone on that host.
+- **Workspace row badge.** Paseo 0.18.1 lets plugins render a compact status badge beside each workspace row (via `addWorkspaceRowBadgeItem`); the full repository list still carries per-repo ahead/behind and operation details inside the panel.
 - **Phones.** In the compact layout rows are taller, and the repository list takes at most a quarter of the panel.
 - **Agents run in the same app.** Restarting Paseo, or disabling and enabling the plugin, interrupts them.
 

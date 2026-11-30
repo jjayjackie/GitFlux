@@ -66,7 +66,7 @@ export function SwitchBranchDialog({ open, onClose, cwd, onPick }: DialogProps &
       open={open}
       onClose={onClose}
       title={t("branch.switcher.title")}
-      icon="GitBranch"
+      icon={codicon.gitBranch}
       scrollable={false}
       testID="ag-switch-branch"
       footer={<Button label={t("common.cancel")} onPress={onClose} testID="ag-switch-branch-cancel" />}

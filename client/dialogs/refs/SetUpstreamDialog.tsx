@@ -45,7 +45,7 @@ export function SetUpstreamDialog({ open, onClose, cwd, name, upstream }: Dialog
       open={open}
       onClose={onClose}
       title={t("branch.upstreamDialog.title", { name })}
-      icon="GitBranch"
+      icon={codicon.gitBranch}
       submitLabel={t("branch.upstreamDialog.submit")}
       canSubmit={pick !== null && pick !== upstream && !set.disabled}
       onSubmit={() => (pick === null ? false : set.runAsync({ name, upstream: pick }))}

@@ -99,7 +99,10 @@ test("untracked files go to the Trash where there is one; elsewhere the call say
   const repo = repository(t);
   repo.write("scratch.txt", "scratch\n");
   const result = await plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "scratch.txt", status: "?" }], trash: true, confirm: true });
-  if (process.platform !== "darwin") assert.deepEqual(result, { trashFailed: true }); // no Trash is known here
+  if (process.platform !== "darwin") {
+    assert.equal(result.trashFailed, true); // no Trash is known here
+    assert.deepEqual(result.remainingUntracked, ["scratch.txt"]);
+  }
   // Either way the answer is true to the file: in the Trash and gone, or failed and left as it was.
   assert.equal(existsSync(repo.path("scratch.txt")), result.trashFailed);
   // Deleting for good removes it.
@@ -127,4 +130,74 @@ test("paths that leave the repository are refused before git runs", async (t) =>
     const { code } = await failure(plugin.call(changesStageRpc, { cwd: repo.cwd, files: [{ path, status: "M" }] }));
     assert.ok(code === "INVALID_ARGUMENT" || code === "PATH_OUTSIDE_REPOSITORY", `${path}: ${code}`);
   }
+});
+
+test("discard refuses STALE_STATE when confirmed file state, tracked descendants, or ignore rules changed", async (t) => {
+  const repo = repository(t);
+  repo.write("base.txt", "base\n");
+  repo.commit("root");
+
+  // 1. Confirmed as untracked ("?"), but staged and edited before execution -> STALE_STATE, edit preserved.
+  repo.write("fresh.txt", "staged version\n");
+  repo.git("add", "fresh.txt");
+  repo.write("fresh.txt", "dirty worktree edit\n");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "fresh.txt", status: "?" }], trash: false, confirm: true }))).code, "STALE_STATE");
+  assert.equal(lf(repo.read("fresh.txt")), "dirty worktree edit\n");
+
+  // 2. Confirmed as untracked ("?"), but now a directory containing a tracked child -> STALE_STATE, child untouched.
+  repo.write("dir/tracked.txt", "keep me\n");
+  repo.git("add", "dir/tracked.txt");
+  repo.commit("track dir child");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "dir", status: "?" }], trash: true, confirm: true }))).code, "STALE_STATE");
+  assert.equal(existsSync(repo.path("dir/tracked.txt")), true);
+
+  // 3. Confirmed as untracked ("?"), but now matched by .gitignore -> STALE_STATE, file untouched.
+  repo.write(".gitignore", "ignored.log\n");
+  repo.write("ignored.log", "do not delete\n");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "ignored.log", status: "?" }], trash: true, confirm: true }))).code, "STALE_STATE");
+  assert.equal(existsSync(repo.path("ignored.log")), true);
+
+  // 4. Confirmed as tracked ("M"), but no longer tracked -> STALE_STATE, file untouched.
+  repo.write("only-untracked.txt", "untracked\n");
+  assert.equal((await failure(plugin.call(changesDiscardRpc, { cwd: repo.cwd, files: [{ path: "only-untracked.txt", status: "M" }], trash: false, confirm: true }))).code, "STALE_STATE");
+  assert.equal(existsSync(repo.path("only-untracked.txt")), true);
+
+  // 5. Stale rename where one endpoint (`new-name.txt`) is tracked, while the other (`old-name`) became a directory
+  //    with tracked modified children -> STALE_STATE, and child edits must survive untouched.
+  repo.write("new-name.txt", "tracked v1\n");
+  repo.write("old-name/child.txt", "committed child\n");
+  repo.commit("seed rename collision");
+  repo.write("new-name.txt", "dirty new-name\n");
+  repo.write("old-name/child.txt", "dirty child edits to preserve\n");
+  assert.equal(
+    (
+      await failure(
+        plugin.call(changesDiscardRpc, {
+          cwd: repo.cwd,
+          files: [{ path: "new-name.txt", from: "old-name", status: "R" }],
+          trash: false,
+          confirm: true,
+        }),
+      )
+    ).code,
+    "STALE_STATE",
+  );
+  assert.equal(lf(repo.read("old-name/child.txt")), "dirty child edits to preserve\n");
+  assert.equal(lf(repo.read("new-name.txt")), "dirty new-name\n");
+});
+
+test("legacy refs/advanced-git/snapshots/ entries remain listed and restorable", async (t) => {
+  const repo = repository(t);
+  repo.write("a.txt", "base\n");
+  repo.commit("root");
+  repo.write("a.txt", "legacy edit\n");
+  const hash = repo.git("stash", "create", "gitflux snapshot reason=git.changes.discard branch=main");
+  const legacyRef = "refs/advanced-git/snapshots/1700000001000-0";
+  repo.git("update-ref", legacyRef, hash);
+  repo.git("checkout", "--", "a.txt");
+
+  const { snapshots } = await plugin.call(safetySnapshotsRpc, { cwd: repo.cwd });
+  assert.ok(snapshots.some((entry) => entry.ref === legacyRef));
+  assert.deepEqual(await plugin.call(safetyRestoreRpc, { cwd: repo.cwd, ref: legacyRef }), { conflicted: false });
+  assert.equal(lf(repo.read("a.txt")), "legacy edit\n");
 });

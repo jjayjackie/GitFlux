@@ -78,6 +78,8 @@ test("graph: commits are listed, and a commit opens its details", async ({ page 
   await expect(page.getByTestId("ag-commit-detail")).toBeVisible();
   await expect(page.getByTestId("ag-commit-subject")).not.toBeEmpty();
   await expect(page.getByTestId("ag-commit-files")).toBeVisible();
+  await expect(page.getByTestId("ag-diff-body")).toBeVisible();
+  await page.mouse.move(0, 0);
   await page.screenshot({ path: join(SCREENSHOTS, "flow-commit.png") });
   expect(problems).toEqual([]);
 });
@@ -156,6 +158,7 @@ test("a merge stopped on a conflict: the banner, the conflicted file and the con
   await expect(page.getByTestId("ag-conflict")).toBeVisible();
   await expect(page.getByTestId("ag-conflict-ours-label")).toBeVisible();
   await expect(page.getByTestId("ag-conflict-theirs-label")).toBeVisible();
+  await page.mouse.move(0, 0);
   await page.screenshot({ path: join(SCREENSHOTS, "flow-conflict.png") });
   expect(problems).toEqual([]);
 });

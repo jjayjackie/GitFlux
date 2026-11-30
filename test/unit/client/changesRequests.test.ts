@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { clearCommitRequests, PENDING_MS, registerComposer, requestCommit } from "../../../client/views/changes/commitRequests.ts";
+import {
+  clearCommitRequests,
+  PENDING_MS,
+  registerAiGenerator,
+  registerComposer,
+  requestAiGenerate,
+  requestCommit,
+} from "../../../client/views/changes/commitRequests.ts";
 import { clearDrafts, draftKey, getDraft, KEPT_MAX, keptDraft, setDraft, subscribeDrafts } from "../../../client/views/changes/drafts.ts";
 
 test("a mounted composer takes the commit request; the newest one first", () => {
@@ -33,6 +40,21 @@ test("a request with no composer waits for one, briefly, and only for its host a
   requestCommit("h1", "/repo", 2_000);
   registerComposer("h1", "/repo", () => taken++, 2_000 + PENDING_MS)();
   assert.equal(taken, 1);
+});
+
+test("AI generate requests route to a mounted AI bar or wait briefly for it to mount", () => {
+  clearCommitRequests();
+  assert.equal(requestAiGenerate("h1", "/repo", 1_000), false);
+  let other = 0;
+  registerAiGenerator("h2", "/repo", () => other++, 1_100)();
+  assert.equal(other, 0);
+  let taken = 0;
+  const remove = registerAiGenerator("h1", "/repo", () => taken++, 1_200);
+  assert.equal(taken, 1);
+  assert.equal(requestAiGenerate("h1", "/repo", 1_300), true);
+  assert.equal(taken, 2);
+  remove();
+  clearCommitRequests("h1");
 });
 
 test("drafts are kept per host and repository, and say when they change", () => {

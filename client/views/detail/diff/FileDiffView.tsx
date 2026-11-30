@@ -6,7 +6,7 @@
 // Adapted from upstream's paseo-source-control: client/Diff.tsx (Diff, compared) onto git.diff.file, the kit, the host's view
 // preferences and the translations. Words follow VS Code's where it has them.
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import { gitErrorFrom } from "../../../../shared/errors.ts";
 import { changesDiscardRpc, changesStageRpc, changesUnstageRpc } from "../../../../shared/rpc/changes.ts";
@@ -21,6 +21,7 @@ import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { useCommand, useDetail } from "../../../state/selection.ts";
 import { useViewExtra } from "../../../state/view.ts";
 import {
+  Badge,
   Banner,
   Button,
   codicon,
@@ -107,8 +108,17 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
   const query = useGitQuery(
     diffFileRpc,
     hunks || gone ? null : { cwd, source, file, highlight: prefs.syntaxHighlight, whitespace: prefs.diffWhitespace },
-    { staleTime: fixed ? Infinity : 0, refetchInterval: fixed ? false : WORKING_REFRESH_MS, keepPrevious: true },
+    { staleTime: fixed ? Infinity : 2_500, refetchInterval: false, keepPrevious: true },
   );
+  // Refresh working diffs in step with the shared repoStatus poll instead of running a separate blind timer.
+  const lastStatusTick = useRef(status.dataUpdatedAt);
+  const refetchDiff = query.refetch;
+  useEffect(() => {
+    if (!working || hunks || gone || status.dataUpdatedAt === 0) return;
+    if (lastStatusTick.current === status.dataUpdatedAt) return;
+    lastStatusTick.current = status.dataUpdatedAt;
+    void refetchDiff();
+  }, [working, hunks, gone, status.dataUpdatedAt, refetchDiff]);
   // While new options load, the answer for the old ones stays: only if it was this file's.
   const shown = useRef<{ id: string; data: FileDiff } | null>(null);
   if (query.data && !query.isPlaceholderData) shown.current = { id: fileId, data: query.data };
@@ -143,7 +153,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
 
   const body = (() => {
     if (gone || stale) return <NoLongerChanged source={source} file={file} status={status.data} embedded={embedded} />;
-    if (hunks) return <HunkView cwd={cwd} file={file} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} navigator={navigator} onPosition={onPosition} />;
+    if (hunks) return <HunkView cwd={cwd} file={file} staged={source.kind === "staged"} fontSize={prefs.codeFontSize} wrap={prefs.diffWrap} refreshTick={status.dataUpdatedAt} navigator={navigator} onPosition={onPosition} />;
     if (query.error) return <ErrorNotice error={query.error} onRetry={() => void query.refetch()} testID="ag-diff-error" />;
     if (!data || !width) return <Loading />;
     if (data.kind === "binary")
@@ -204,12 +214,16 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
           minHeight: th.row + 6,
           paddingHorizontal: th.space.md,
           paddingVertical: th.space.xs,
+          backgroundColor: th.c.surface1,
           borderBottomWidth: 1,
           borderColor: th.c.border,
         }}
       >
         {embedded && <PathLabel file={file} />}
         <Segmented label={t("diff.layout")} value={layout} options={options} onChange={choose} testID="ag-diff-layout" />
+        {!hunks && prefs.diffMode === "split" && narrow && (
+          <Badge text={t("diff.inlineNarrow")} tone="muted" hint={t("diff.splitTooNarrow")} testID="ag-diff-inline-narrow" />
+        )}
         <IconButton icon="WrapText" label={t("diff.wrap")} toggled={prefs.diffWrap} onPress={() => void setPref("diffWrap", !prefs.diffWrap)} testID="ag-diff-wrap" />
         {!hunks && (
           <IconButton

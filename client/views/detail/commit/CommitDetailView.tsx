@@ -37,8 +37,8 @@ import { FileDiffView } from "../diff/FileDiffView.tsx";
 import { useFileMenu } from "./fileMenu.ts";
 import { useSplitSize } from "./split.ts";
 
-/** The actions drawn as buttons; the rest go under "⋯". */
-const BUTTONS: readonly string[] = [COMMIT_ACTION.cherryPick, COMMIT_ACTION.revert, COMMIT_ACTION.createBranch, COMMIT_ACTION.createTag, COMMIT_ACTION.reset];
+/** The common non-destructive actions drawn as buttons; rarer and destructive ones go under "⋯". */
+const BUTTONS: readonly string[] = [COMMIT_ACTION.cherryPick, COMMIT_ACTION.revert, COMMIT_ACTION.createBranch];
 
 const SIGNATURE_LABELS = {
   good: "detail.commitPane.signature.good",
@@ -64,7 +64,7 @@ export function tidyMenu(items: readonly MenuItem[]): MenuItem[] {
 export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const th = useTheme();
   const { t } = useT();
-  const detail = useGitQuery(historyShowRpc, { cwd, hash }, { staleTime: Infinity });
+  const detail = useGitQuery(historyShowRpc, { cwd, hash }, { staleTime: 30_000 });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [infoSize, setInfoSize] = useSplitSize("detail.commitInfo");
   const [filesSize, setFilesSize] = useSplitSize("detail.commitFiles");
@@ -115,7 +115,7 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
             second={diff}
             size={filesSize}
             onSize={setFilesSize}
-            defaultRatio={0.35}
+            defaultRatio={0.32}
             min={th.row * 3}
             minOther={th.row * 4}
             label={t("detail.commitPane.resizeFiles")}
@@ -125,7 +125,7 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
         }
         size={infoSize}
         onSize={setInfoSize}
-        defaultRatio={0.3}
+        defaultRatio={0.28}
         min={th.row * 3}
         minOther={th.row * 6}
         label={t("detail.commitPane.resizeInfo")}
@@ -163,11 +163,20 @@ function Header({ cwd, data }: { cwd: string; data: CommitDetail }) {
           </T>
         )}
       </View>
-      <View style={{ gap: th.space.xs }}>
+      <View
+        style={{
+          gap: th.space.xs,
+          padding: th.space.sm + 2,
+          borderRadius: th.radius.md,
+          borderWidth: 1,
+          borderColor: th.c.border,
+          backgroundColor: th.c.surface1,
+        }}
+      >
         <PersonLine label={t("detail.commitPane.author")} person={data.author} />
         {!sameCommitter && <PersonLine label={t("detail.commitPane.committer")} person={data.committer} />}
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.sm }}>
-          <T size={th.small + 1} tone="muted">
+          <T size={th.small + 1} tone="muted" style={{ minWidth: 68 }}>
             {t("detail.commitPane.hash")}
           </T>
           <T size={th.small + 1} mono selectable testID="ag-commit-hash">
@@ -176,7 +185,7 @@ function Header({ cwd, data }: { cwd: string; data: CommitDetail }) {
           <IconButton icon={codicon.copy} label={t("graph.menu.copyHash")} onPress={() => copy(data.hash, t("graph.copiedHash"))} testID="ag-commit-copy-hash" />
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.sm }}>
-          <T size={th.small + 1} tone="muted">
+          <T size={th.small + 1} tone="muted" style={{ minWidth: 68 }}>
             {data.parents.length > 1 ? t("detail.commitPane.parents") : t("detail.commitPane.parent")}
           </T>
           {data.parents.length === 0 ? (
@@ -220,7 +229,7 @@ function PersonLine({ label, person }: { label: string; person: Person }) {
   const formatTime = useFormatTime();
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: th.space.sm }}>
-      <T size={th.small + 1} tone="muted">
+      <T size={th.small + 1} tone="muted" style={{ minWidth: 68 }}>
         {label}
       </T>
       <T size={th.small + 1} selectable>

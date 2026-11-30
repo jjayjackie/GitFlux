@@ -84,15 +84,136 @@ async function unstage(ctx: HandlerContext, files: readonly FileChange[]): Promi
   await onPaths(ctx.git, born ? ["--literal-pathspecs", "restore", "--staged"] : ["--literal-pathspecs", "rm", "--cached", "--quiet"], pathsOf(ctx, files));
 }
 
-async function discard(ctx: HandlerContext, files: readonly FileChange[], trash: boolean): Promise<{ trashFailed: boolean }> {
-  const untracked = pathsOf(
-    ctx,
-    files.filter((file) => file.status === "?"),
-  );
-  const tracked = pathsOf(
-    ctx,
-    files.filter((file) => file.status !== "?"),
-  );
+/** Queries git under the write lock for tracked paths at or below each requested path. */
+async function trackedEntriesUnder(ctx: HandlerContext, paths: readonly string[]): Promise<Set<string>> {
+  const tracked = new Set<string>();
+  for (const chunk of chunkPaths(paths)) {
+    const out = await ctx.read(["--literal-pathspecs", "ls-files", "-z", "--", ...chunk]);
+    for (const entry of out.split("\0")) {
+      if (entry !== "") tracked.add(entry);
+    }
+  }
+  return tracked;
+}
+
+/** Queries git under the write lock for paths currently matched by ignore rules. */
+async function ignoredPaths(ctx: HandlerContext, paths: readonly string[]): Promise<Set<string>> {
+  const ignored = new Set<string>();
+  if (paths.length === 0) return ignored;
+  // `git check-ignore -z` requires `--stdin`, reading NUL-delimited literal pathnames without pathspec expansion.
+  const { stdout } = await ctx.git(["check-ignore", "-z", "--stdin"], {
+    kind: "read",
+    accept: [0, 1],
+    stdin: `${paths.join("\0")}\0`,
+  });
+  for (const entry of stdout.split("\0")) {
+    if (entry !== "") ignored.add(entry.replace(/\/+$/, ""));
+  }
+  return ignored;
+}
+
+const stripTrailingSlash = (path: string) => path.replace(/\/+$/, "");
+
+/** Indexes every strict directory ancestor of every tracked path once in O(N * depth) for O(1) descendant checks. */
+function buildTrackedAncestors(tracked: ReadonlySet<string>): Set<string> {
+  const ancestors = new Set<string>();
+  for (const entry of tracked) {
+    let slash = entry.indexOf("/");
+    while (slash !== -1) {
+      ancestors.add(entry.slice(0, slash));
+      slash = entry.indexOf("/", slash + 1);
+    }
+  }
+  return ancestors;
+}
+
+async function isExistingDirectory(ctx: HandlerContext, repoPath: string): Promise<boolean> {
+  try {
+    const absolute = await resolveInside(ctx.cwd, repoPath, { real: true, followLast: false });
+    return (await lstat(absolute)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function existingPaths(ctx: HandlerContext, paths: readonly string[]): Promise<string[]> {
+  const remaining: string[] = [];
+  for (const path of paths) {
+    try {
+      const absolute = await resolveInside(ctx.cwd, path, { real: true, followLast: false });
+      await lstat(absolute);
+      remaining.push(path);
+    } catch {
+      // already gone or outside
+    }
+  }
+  return remaining;
+}
+
+async function discard(
+  ctx: HandlerContext,
+  files: readonly FileChange[],
+  trash: boolean,
+): Promise<{ trashFailed: boolean; remainingUntracked?: string[] }> {
+  const allPaths = [...new Set(pathsOf(ctx, files))];
+  // Verify current index membership, tracked descendants, ignore status, and file type under the repository write lock
+  // against the originally confirmed intent before mutating anything.
+  const indexEntries = await trackedEntriesUnder(ctx, allPaths);
+  const trackedAncestors = buildTrackedAncestors(indexEntries);
+
+  const tracked: string[] = [];
+  const untracked: string[] = [];
+  const trackedSeen = new Set<string>();
+  const untrackedSeen = new Set<string>();
+
+  for (const file of files) {
+    const confirmedUntracked = file.status === "?";
+    if (confirmedUntracked) {
+      const normalized = stripTrailingSlash(file.path);
+      if (indexEntries.has(normalized) || trackedAncestors.has(normalized)) {
+        throw new GitError("STALE_STATE", `${file.path} is now tracked or contains tracked files; refresh before discarding`);
+      }
+      const confirmedDir = file.path.endsWith("/");
+      if (!confirmedDir && (await isExistingDirectory(ctx, file.path))) {
+        throw new GitError("STALE_STATE", `${file.path} changed from a file to a directory; refresh before discarding`);
+      }
+      if (!untrackedSeen.has(file.path)) {
+        untrackedSeen.add(file.path);
+        untracked.push(file.path);
+      }
+    } else {
+      const endpoints = file.from ? [file.from, file.path] : [file.path];
+      const trackedEndpoints: string[] = [];
+      for (const endpoint of endpoints) {
+        const normalized = stripTrailingSlash(endpoint);
+        if (trackedAncestors.has(normalized) || (await isExistingDirectory(ctx, endpoint))) {
+          throw new GitError("STALE_STATE", `${endpoint} is now a directory or contains tracked files; refresh before discarding`);
+        }
+        if (indexEntries.has(normalized)) {
+          trackedEndpoints.push(endpoint);
+        }
+      }
+      if (trackedEndpoints.length === 0) {
+        throw new GitError("STALE_STATE", `${file.path} is no longer tracked in the index; refresh before discarding`);
+      }
+      for (const path of trackedEndpoints) {
+        if (!trackedSeen.has(path)) {
+          trackedSeen.add(path);
+          tracked.push(path);
+        }
+      }
+    }
+  }
+
+  if (untracked.length > 0) {
+    const ignored = await ignoredPaths(ctx, untracked);
+    for (const path of untracked) {
+      if (ignored.has(stripTrailingSlash(path))) {
+        throw new GitError("STALE_STATE", `${path} is now ignored by Git; refresh before discarding`);
+      }
+    }
+  }
+
   if (tracked.length) {
     await ctx.snapshot(); // tracked changes are recorded first (safetySnapshots)
     await onPaths(ctx.git, ["--literal-pathspecs", "restore", "--worktree"], tracked);
@@ -107,9 +228,11 @@ async function discard(ctx: HandlerContext, files: readonly FileChange[], trash:
   try {
     await toTrash(ctx, untracked);
   } catch (error) {
-    // As in VS Code, the panel then asks whether to delete them for good.
+    // As in VS Code, the panel then asks whether to delete the verified remaining untracked files for good.
+    // Always include remainingUntracked (even when empty) so the client never resurrects the original deletion list.
     console.warn(`[gitflux] could not move to the Trash: ${redact(error instanceof Error ? error.message : String(error))}`);
-    return { trashFailed: true };
+    const remainingUntracked = await existingPaths(ctx, untracked);
+    return { trashFailed: true, remainingUntracked };
   }
   return { trashFailed: false };
 }

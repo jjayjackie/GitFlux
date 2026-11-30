@@ -19,7 +19,7 @@ import { createStore, host, invoke, offline, record } from "./runtime.ts";
 
 export { useAgent, useWorkspace } from "@paseo-sdk-dist/client/client-state.js";
 export { usePaseo } from "@paseo-sdk-dist/client/paseo-context.js";
-export { useRpc } from "@paseo-sdk-dist/client/rpc-context.js";
+export { useRpc, useSubscription } from "@paseo-sdk-dist/client/rpc-context.js";
 export { useTabState } from "@paseo-sdk-dist/client/tab.js";
 export { defineTranslations, useTranslation } from "@paseo-sdk-dist/client/translations.js";
 

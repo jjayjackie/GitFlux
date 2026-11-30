@@ -1,0 +1,670 @@
+// AI commit message bar and non-destructive preview card inside CommitComposer.
+//
+// Shows:
+//   - Scope selector pill (`Auto` / `Staged` / `All` / `Unstaged`) with live file count so the user always knows
+//     whether generation reads staged changes or working-tree changes
+//   - Generate / Cancel button backed by Paseo 0.18.1's streaming `useSubscription` (`git.ai.generate-commit`)
+//   - Quick settings button opening AiSettingsDialog (Paseo provider/model, custom model ID, prompt injection)
+//   - Preview card showing the generated subject/body, model tag, truncation/sensitive-omitted badges, stale indicator
+//     if the working tree changed since generation, and explicit Apply / Regenerate / Dismiss actions.
+
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, View } from "react-native";
+import { gitErrorFrom } from "../../../shared/errors.ts";
+import { aiCommitContextRpc, aiGenerateCommitSub } from "../../../shared/rpc/ai.ts";
+import type { AiGenerateEvent, AiGenerateProgressPhase, AiResolvedScope } from "../../../shared/rpc/ai.ts";
+import type { Status } from "../../../shared/schemas.ts";
+import type { AiCommitScope } from "../../../shared/settings.ts";
+import { useT } from "../../i18n/messages.ts";
+import { chordFor, formatChord } from "../../shortcuts.ts";
+import { useAiSettings } from "../../state/aiPrefs.ts";
+import { useHost } from "../../state/host.ts";
+import { useGitQuery, useInvalidateRepo } from "../../state/rpc.ts";
+import { useScope } from "../../state/selection.ts";
+import { useViewExtra } from "../../state/view.ts";
+import { Badge } from "../../ui/Badge.tsx";
+import { Button } from "../../ui/Button.tsx";
+import * as codicon from "../../ui/codicons.ts";
+import { useDialogs } from "../../ui/Dialog.tsx";
+import { ErrorNotice } from "../../ui/ErrorNotice.tsx";
+import { useMenu } from "../../ui/floating/Menu.tsx";
+import type { MenuItem } from "../../ui/floating/Menu.tsx";
+import { useHint } from "../../ui/floating/Tooltip.tsx";
+import { Glyph } from "../../ui/Glyph.tsx";
+import { IconButton } from "../../ui/IconButton.tsx";
+import { T } from "../../ui/Text.tsx";
+import { useTheme } from "../../ui/theme.ts";
+import { isMac, isWeb } from "../../web.ts";
+import { resolveUiScope, scopeFileCount, shortModelLabel, statusChangeSignature } from "./aiScope.ts";
+import type { EffectiveUiScope } from "./aiScope.ts";
+import { AiSettingsDialog } from "./AiSettingsDialog.tsx";
+import { registerAiGenerator } from "./commitRequests.ts";
+import { getDraft, getDraftRevision } from "./drafts.ts";
+
+type GenerateInput = {
+  cwd: string;
+  requestId: string;
+  workspaceId?: string;
+  scope: AiCommitScope;
+  expectedResolvedScope?: EffectiveUiScope;
+  amend: boolean;
+  providerId?: string;
+  modelId?: string;
+  thinkingOptionId?: string;
+  style?: "conventional" | "concise" | "detailed";
+  language?: "follow-ui" | "en" | "zh-CN";
+  uiLocale?: string;
+  customPrompt?: string;
+  draftMessage?: string;
+  includeUntrackedContent?: boolean;
+};
+
+type AiSuggestion = Extract<AiGenerateEvent, { type: "result" }> & {
+  statusSignature: string;
+  receivedAt: number;
+};
+
+const SCOPES: readonly AiCommitScope[] = ["auto", "staged", "all", "unstaged"];
+
+function newRequestId(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return uuid;
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface AiCommitBarProps {
+  cwd: string;
+  status: Status;
+  draft: string;
+  onApplyMessage: (message: string, expectedDraftRevision?: number) => void;
+  busy?: boolean;
+}
+
+export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }: AiCommitBarProps) {
+  const th = useTheme();
+  const { t, tx, locale } = useT();
+  const host = useHost();
+  const invalidateRepo = useInvalidateRepo();
+  const { workspaceId } = useScope();
+  const dialogs = useDialogs();
+  const menu = useMenu();
+  const { ai, ready } = useAiSettings();
+  const scopeAnchor = useRef<View>(null);
+
+  const [scopeOverride, setScopeOverride] = useViewExtra<AiCommitScope | "default">("ai.scope", "default", ["default", ...SCOPES]);
+  const activeScope: AiCommitScope = scopeOverride === "default" ? ai.defaultScope : scopeOverride;
+
+  const [activeRequest, setActiveRequest] = useState<GenerateInput | null>(null);
+  const [phase, setPhase] = useState<AiGenerateProgressPhase>("collecting");
+  const [liveModel, setLiveModel] = useState<string>("");
+  const [suggestion, setSuggestion] = useState<AiSuggestion | null>(null);
+  const [verifiedStale, setVerifiedStale] = useState(false);
+  const [aiError, setAiError] = useState<unknown>(null);
+  const [checkingApply, setCheckingApply] = useState(false);
+  const callCommitContext = useRpc(aiCommitContextRpc);
+  const lastApplied = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const applyTokenRef = useRef(0);
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
+  const latestTemplateRef = useRef(status.template);
+  latestTemplateRef.current = status.template;
+  const activeSuggestionRef = useRef(suggestion);
+  activeSuggestionRef.current = suggestion;
+  const currentCwdRef = useRef(cwd);
+  currentCwdRef.current = cwd;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      applyTokenRef.current += 1;
+    };
+  }, []);
+
+  // Clear stale error/suggestion and invalidate any in-flight Apply when switching repository.
+  useEffect(() => {
+    applyTokenRef.current += 1;
+    setActiveRequest(null);
+    setSuggestion(null);
+    setVerifiedStale(false);
+    setAiError(null);
+    lastApplied.current = null;
+  }, [cwd]);
+
+  // When AI is enabled and git status was truncated at STATUS_LIMIT with no staged files in the prefix, perform a
+  // lightweight scope-only index/count probe (`scopeOnly: true`, no diff collection or file hashing). Never run
+  // background probes when AI is disabled, never trust cached probe data while refetching or after an error, and
+  // always send both requested & displayed scopes so the daemon rejects any index drift with STALE_STATE.
+  const needsTruncatedProbe =
+    ai.enabled && (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
+
+  const truncatedProbe = useGitQuery(
+    aiCommitContextRpc,
+    ai.enabled && needsTruncatedProbe && ready
+      ? {
+          cwd,
+          scope: activeScope,
+          amend: false,
+          includeUntrackedContent: ai.includeUntrackedContent,
+          scopeOnly: true,
+        }
+      : null,
+    { staleTime: 5_000 },
+  );
+
+  const probeFresh = !needsTruncatedProbe || (truncatedProbe.data !== undefined && !truncatedProbe.isError && !truncatedProbe.isFetching);
+  const probeScope: EffectiveUiScope | null = useMemo(() => {
+    if (!needsTruncatedProbe || !probeFresh || !truncatedProbe.data) return null;
+    return truncatedProbe.data.resolvedScope === "amend" ? "staged" : truncatedProbe.data.resolvedScope;
+  }, [needsTruncatedProbe, probeFresh, truncatedProbe.data]);
+
+  const checkingScope = host.online && ready && needsTruncatedProbe && truncatedProbe.isFetching;
+  const probeFailed = needsTruncatedProbe && !truncatedProbe.isFetching && (truncatedProbe.isError || !truncatedProbe.data);
+
+  const resolvedUiScope = useMemo(
+    () => probeScope ?? resolveUiScope(activeScope, status),
+    [probeScope, activeScope, status],
+  );
+  const targetCount = useMemo(
+    () => (needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.totalFiles : scopeFileCount(resolvedUiScope, status)),
+    [needsTruncatedProbe, probeFresh, truncatedProbe.data, resolvedUiScope, status],
+  );
+  const currentSignature = useMemo(() => statusChangeSignature(status), [status]);
+  const currentSignatureRef = useRef(currentSignature);
+  currentSignatureRef.current = currentSignature;
+
+  const liveContext = useGitQuery(
+    aiCommitContextRpc,
+    ai.enabled && suggestion !== null && ready
+      ? {
+          cwd,
+          scope: suggestion.resolvedScope === "amend" ? "staged" : suggestion.resolvedScope,
+          amend: suggestion.resolvedScope === "amend",
+          includeUntrackedContent: ai.includeUntrackedContent,
+          scopeOnly: false,
+        }
+      : null,
+    { staleTime: 5_000 },
+  );
+
+  const stagedCount = status.staged.length;
+  const unstagedCount = status.changes.length;
+  const allCount = useMemo(() => scopeFileCount("all", status), [status]);
+
+  const running = activeRequest !== null;
+  const disabledReason = !host.online
+    ? t("host.offlineAction", { host: host.label })
+    : !ready
+      ? t("commit.ai.loadingSettings")
+      : busy
+        ? t("host.busyOther")
+        : checkingScope
+          ? t("commit.ai.checkingScope")
+          : !probeFailed && targetCount === 0
+            ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
+            : null;
+  const canGenerate = !running && disabledReason === null;
+
+  const startGenerate = useCallback(() => {
+    if (!canGenerate) return;
+    setAiError(null);
+    setPhase("collecting");
+    setLiveModel(shortModelLabel(ai.providerId, ai.modelId));
+    setActiveRequest({
+      cwd,
+      requestId: newRequestId(),
+      workspaceId,
+      // Send both the requested scope (`auto`/`staged`/`all`/`unstaged`) and the displayed effective scope (when fresh)
+      // so the daemon enforces Auto's staged-first rule and rejects any index drift with STALE_STATE before collecting
+      // outbound diffs or calling a model.
+      scope: activeScope,
+      ...(probeFailed ? {} : { expectedResolvedScope: resolvedUiScope }),
+      amend: false,
+      providerId: ai.providerId || undefined,
+      modelId: ai.modelId || undefined,
+      thinkingOptionId: ai.thinkingOptionId || undefined,
+      style: ai.style,
+      language: ai.language,
+      uiLocale: locale,
+      customPrompt: ai.customPrompt || undefined,
+      draftMessage: draft.trim() ? draft : undefined,
+      includeUntrackedContent: ai.includeUntrackedContent,
+    });
+  }, [canGenerate, cwd, workspaceId, activeScope, probeFailed, resolvedUiScope, ai, locale, draft]);
+
+  const cancelGenerate = useCallback(() => {
+    setActiveRequest(null);
+  }, []);
+
+  const triggerRef = useRef<() => void>(() => {});
+  triggerRef.current = () => {
+    if (!ai.enabled) return;
+    if (running) cancelGenerate();
+    else startGenerate();
+  };
+  useEffect(() => {
+    if (!ai.enabled || !ready) return;
+    return registerAiGenerator(host.id, cwd, () => triggerRef.current());
+  }, [ai.enabled, ready, host.id, cwd]);
+
+  const handleEvent = useCallback(
+    (event: AiGenerateEvent) => {
+      if (event.type === "progress") {
+        setPhase(event.phase);
+        if (event.provider || event.model) {
+          setLiveModel(shortModelLabel(event.provider ?? "", event.model ?? ""));
+        }
+      } else {
+        applyTokenRef.current += 1;
+        setSuggestion({ ...event, statusSignature: currentSignature, receivedAt: Date.now() });
+        setVerifiedStale(false);
+        setActiveRequest(null);
+        setAiError(null);
+      }
+    },
+    [currentSignature],
+  );
+
+  const handleError = useCallback(
+    (error: Error) => {
+      setAiError(error);
+      setActiveRequest(null);
+      if (gitErrorFrom(error).code === "STALE_STATE") {
+        void invalidateRepo(cwd);
+      }
+    },
+    [cwd, invalidateRepo],
+  );
+
+  const handleClosed = useCallback(() => {
+    setActiveRequest(null);
+  }, []);
+
+  const applySuggestion = async () => {
+    const target = activeSuggestionRef.current;
+    const targetCwd = currentCwdRef.current;
+    if (!target || checkingApply) return;
+    const token = ++applyTokenRef.current;
+    const isStillValid = () =>
+      mountedRef.current &&
+      applyTokenRef.current === token &&
+      activeSuggestionRef.current === target &&
+      currentCwdRef.current === targetCwd;
+
+    setCheckingApply(true);
+    let stale = target.statusSignature !== currentSignatureRef.current;
+    let verifyFailed = false;
+    try {
+      if (!stale) {
+        if (!host.online || !ready) {
+          verifyFailed = true;
+        } else {
+          // Always issue a distinct post-click RPC rather than `liveContext.refetch()`, which TanStack Query can
+          // satisfy with an earlier in-flight promise started before the user clicked Apply.
+          const latest = await callCommitContext({
+            cwd: targetCwd,
+            scope: target.resolvedScope === "amend" ? "staged" : target.resolvedScope,
+            amend: target.resolvedScope === "amend",
+            includeUntrackedContent: ai.includeUntrackedContent,
+            scopeOnly: false,
+          });
+          if (!isStillValid()) return;
+          if (!latest.fingerprint || !target.fingerprint) {
+            verifyFailed = true;
+          } else if (latest.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
+            stale = true;
+            setVerifiedStale(true);
+          }
+        }
+      }
+    } catch {
+      if (!isStillValid()) return;
+      verifyFailed = true;
+    } finally {
+      if (mountedRef.current) setCheckingApply(false);
+    }
+    if (!isStillValid()) return;
+    if (verifyFailed || stale) {
+      const ok = await dialogs.confirm({
+        title: verifyFailed ? t("commit.ai.staleUnknown.title") : t("commit.ai.staleApply.title"),
+        body: verifyFailed ? t("commit.ai.staleUnknown.body") : t("commit.ai.staleApply.body"),
+        confirmLabel: verifyFailed ? t("commit.ai.staleUnknown.confirm") : t("commit.ai.staleApply.confirm"),
+        testID: "ag-ai-stale-confirm",
+      });
+      if (!ok || !isStillValid()) return;
+    }
+    // Read the live shared draft store and revision after every async validation/dialog await so text typed while
+    // checks were in flight or after navigating away and returning is never silently overwritten.
+    const draftRevBeforeReplace = getDraftRevision(host.id, targetCwd);
+    const liveDraft = getDraft(host.id, targetCwd) ?? latestDraftRef.current;
+    const currentDraft = liveDraft.trim();
+    const currentTemplate = latestTemplateRef.current.trim();
+    const isUntouched =
+      currentDraft === "" ||
+      currentDraft === currentTemplate ||
+      (lastApplied.current !== null && currentDraft === lastApplied.current.trim());
+    if (!isUntouched) {
+      const ok = await dialogs.confirm({
+        title: t("commit.ai.replace.title"),
+        body: t("commit.ai.replace.body"),
+        confirmLabel: t("commit.ai.replace.confirm"),
+        testID: "ag-ai-replace-confirm",
+      });
+      if (!ok || !isStillValid()) return;
+    }
+    if (getDraftRevision(host.id, targetCwd) !== draftRevBeforeReplace) return;
+    lastApplied.current = target.message;
+    onApplyMessage(target.message, draftRevBeforeReplace);
+    setSuggestion(null);
+    setVerifiedStale(false);
+  };
+
+  const effectiveStagedCount = needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.stagedCount : stagedCount;
+  const effectiveAutoCount =
+    needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.totalFiles : stagedCount > 0 ? stagedCount : allCount;
+
+  const scopeMenuItems = (): MenuItem[] => [
+    {
+      id: "auto",
+      label: t("commit.ai.scopeMenu.auto", { count: effectiveAutoCount }),
+      checked: activeScope === "auto",
+      onPress: () => setScopeOverride("auto"),
+      testID: "ag-ai-scope-auto",
+    },
+    {
+      id: "staged",
+      label: t("commit.ai.scopeMenu.staged", { count: effectiveStagedCount }),
+      checked: activeScope === "staged",
+      onPress: () => setScopeOverride("staged"),
+      testID: "ag-ai-scope-staged",
+    },
+    {
+      id: "all",
+      label: t("commit.ai.scopeMenu.all", { count: allCount }),
+      checked: activeScope === "all",
+      onPress: () => setScopeOverride("all"),
+      testID: "ag-ai-scope-all",
+    },
+    {
+      id: "unstaged",
+      label: t("commit.ai.scopeMenu.unstaged", { count: unstagedCount }),
+      checked: activeScope === "unstaged",
+      onPress: () => setScopeOverride("unstaged"),
+      testID: "ag-ai-scope-unstaged",
+    },
+  ];
+
+  const configuredTag = shortModelLabel(ai.providerId, ai.modelId);
+  const shortcutChord = chordFor("generate-commit-message");
+  const chordText = isWeb && shortcutChord ? formatChord(shortcutChord, isMac()) : null;
+  const generateHint = disabledReason
+    ? disabledReason
+    : configuredTag
+      ? chordText
+        ? t("commit.ai.generateHintModelChord", { model: configuredTag, chord: chordText })
+        : t("commit.ai.generateHintModel", { model: configuredTag })
+      : chordText
+        ? t("commit.ai.generateHintChord", { chord: chordText })
+        : t("commit.ai.generateHint");
+
+  const scopePillText = checkingScope
+    ? t("commit.ai.scopePill.checking")
+    : probeFailed || (needsTruncatedProbe && !probeFresh)
+      ? activeScope === "staged"
+        ? t("commit.ai.scopePill.stagedUnknown")
+        : t("commit.ai.scopePill.auto")
+      : tx(`commit.ai.scopePill.${resolvedUiScope}`, { count: targetCount });
+  const scopeHint = useHint(t("commit.ai.scopeHint"));
+
+  if (!ai.enabled) return null;
+
+  const fingerprintStale =
+    suggestion !== null &&
+    liveContext.data !== undefined &&
+    liveContext.dataUpdatedAt >= suggestion.receivedAt &&
+    liveContext.data.fingerprint !== suggestion.fingerprint;
+  const isStale = suggestion !== null && (verifiedStale || suggestion.statusSignature !== currentSignature || fingerprintStale);
+
+  return (
+    <View style={{ gap: th.space.xs }} testID="ag-ai-bar">
+      {activeRequest !== null && (
+        <AiGenerateRunner
+          input={activeRequest}
+          onEvent={handleEvent}
+          onError={handleError}
+          onClosed={handleClosed}
+        />
+      )}
+
+      {/* Compact action strip: Scope pill + Generate/Cancel + AI settings */}
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.xs }}>
+        <View ref={scopeAnchor}>
+          <Pressable
+            {...scopeHint}
+            accessibilityRole="button"
+            accessibilityLabel={scopePillText}
+            disabled={running}
+            onPress={() => menu.open(scopeAnchor.current, scopeMenuItems)}
+            testID="ag-ai-scope"
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              height: th.row,
+              paddingHorizontal: th.space.sm,
+              borderRadius: th.radius.sm,
+              borderWidth: 1,
+              borderColor: th.c.border,
+              backgroundColor: th.c.surface1,
+              opacity: running ? 0.55 : pressed ? 0.75 : 1,
+            })}
+          >
+            <T size={th.small + 1} tone="muted" lines={1}>
+              {scopePillText}
+            </T>
+            <Glyph icon={codicon.chevronDown} size={th.icon - 4} color={th.c.foregroundMuted} />
+          </Pressable>
+        </View>
+
+        <View style={{ flex: 1, minWidth: 0 }} />
+
+        {running ? (
+          <View
+            testID="ag-ai-progress"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: th.space.xs,
+              height: th.row,
+              paddingLeft: th.space.sm,
+              paddingRight: 2,
+              borderRadius: th.radius.sm,
+              borderWidth: 1,
+              borderColor: th.c.accent,
+              backgroundColor: th.c.surface1,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
+          >
+            <ActivityIndicator size="small" color={th.c.accent} />
+            <T size={th.small + 1} color={th.c.accent} lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
+              {liveModel ? t("commit.ai.phaseWithModel", { phase: tx(`commit.ai.phase.${phase}`), model: liveModel }) : tx(`commit.ai.phase.${phase}`)}
+            </T>
+            <IconButton
+              icon="X"
+              label={t("commit.ai.cancel")}
+              size={th.icon - 4}
+              onPress={cancelGenerate}
+              testID="ag-ai-cancel"
+            />
+          </View>
+        ) : (
+          <Button
+            small
+            icon="Sparkles"
+            label={t("commit.ai.generate")}
+            hint={generateHint}
+            disabled={!canGenerate}
+            reason={disabledReason}
+            onPress={startGenerate}
+            testID="ag-ai-generate"
+          />
+        )}
+
+        <IconButton
+          icon="Settings"
+          label={t("commit.ai.settings")}
+          size={th.icon - 2}
+          disabled={running}
+          onPress={() => dialogs.open(AiSettingsDialog, { cwd })}
+          testID="ag-ai-settings"
+        />
+      </View>
+
+      {/* Non-destructive AI suggestion card */}
+      {suggestion !== null && (
+        <View
+          testID="ag-ai-suggestion"
+          style={{
+            padding: th.space.sm,
+            gap: th.space.xs,
+            borderRadius: th.radius.md,
+            borderWidth: 1,
+            borderColor: th.c.accent,
+            backgroundColor: th.c.surface1,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.xs }}>
+            <Glyph icon="Sparkles" size={th.icon - 4} color={th.c.accent} />
+            <Badge
+              text={shortModelLabel(suggestion.provider, suggestion.model)}
+              tone="accent"
+              testID="ag-ai-suggestion-model"
+            />
+            <Badge
+              text={scopeBadgeText(tx, suggestion.resolvedScope, suggestion.totalFiles)}
+              tone="muted"
+              testID="ag-ai-suggestion-scope"
+            />
+            {suggestion.truncated && <Badge text={t("commit.ai.truncated")} tone="warning" />}
+            {suggestion.sensitiveSkipped > 0 && (
+              <Badge text={t("commit.ai.sensitiveSkipped", { count: suggestion.sensitiveSkipped })} tone="warning" />
+            )}
+            <View style={{ flex: 1 }} />
+            <IconButton
+              icon="X"
+              label={t("common.dismiss")}
+              size={th.icon - 4}
+              onPress={() => {
+                applyTokenRef.current += 1;
+                setSuggestion(null);
+              }}
+              testID="ag-ai-dismiss"
+            />
+          </View>
+
+          <View
+            style={{
+              padding: th.space.sm,
+              borderRadius: th.radius.sm,
+              backgroundColor: th.c.surface0,
+              borderWidth: 1,
+              borderColor: th.c.border,
+              gap: 4,
+            }}
+          >
+            <T weight="600" selectable testID="ag-ai-suggestion-subject">
+              {suggestion.subject}
+            </T>
+            {suggestion.body !== "" && (
+              <T size={th.small + 1} tone="muted" selectable testID="ag-ai-suggestion-body">
+                {suggestion.body}
+              </T>
+            )}
+          </View>
+
+          {isStale && (
+            <T size={th.small} tone="warning" testID="ag-ai-suggestion-stale">
+              {t("commit.ai.staleWarning")}
+            </T>
+          )}
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, justifyContent: "flex-end" }}>
+            <Button
+              small
+              icon="RefreshCw"
+              label={t("commit.ai.regenerate")}
+              disabled={!canGenerate}
+              reason={disabledReason}
+              onPress={startGenerate}
+              testID="ag-ai-regenerate"
+            />
+            <Button
+              small
+              variant="primary"
+              icon={codicon.check}
+              label={t("commit.ai.apply")}
+              busy={checkingApply}
+              disabled={checkingApply}
+              onPress={() => void applySuggestion()}
+              testID="ag-ai-apply"
+            />
+          </View>
+        </View>
+      )}
+
+      {/* Inline AI error */}
+      {aiError !== null && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "flex-start",
+            borderWidth: 1,
+            borderColor: th.c.statusDanger,
+            borderRadius: th.radius.sm,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <ErrorNotice error={aiError} compact testID="ag-ai-error" />
+          </View>
+          <IconButton icon="X" label={t("common.dismiss")} onPress={() => setAiError(null)} testID="ag-ai-error-dismiss" />
+        </View>
+      )}
+    </View>
+  );
+}
+
+function scopeBadgeText(tx: (key: string, options?: Record<string, unknown>) => string, scope: AiResolvedScope, count: number): string {
+  return tx(`commit.ai.scopeBadge.${scope}`, { count });
+}
+
+/** Mounted only while an AI generation is active; unmounting immediately cancels the Paseo subscription. */
+function AiGenerateRunner({
+  input,
+  onEvent,
+  onError,
+  onClosed,
+}: {
+  input: GenerateInput;
+  onEvent: (event: AiGenerateEvent) => void;
+  onError: (error: Error) => void;
+  onClosed: () => void;
+}) {
+  const receivedResult = useRef(false);
+  const state = useSubscription(aiGenerateCommitSub, input, (event) => {
+    if (event.type === "result") receivedResult.current = true;
+    onEvent(event);
+  });
+
+  useEffect(() => {
+    if (state.status === "error") {
+      onError(state.error);
+    } else if (state.status === "closed" && !receivedResult.current) {
+      onClosed();
+    }
+  }, [state, onError, onClosed]);
+
+  return null;
+}

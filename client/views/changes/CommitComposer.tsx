@@ -33,10 +33,11 @@ import { IconButton } from "../../ui/IconButton.tsx";
 import { TextField } from "../../ui/TextField.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { isMac, isWeb } from "../../web.ts";
+import { AiCommitBar } from "./AiCommitBar.tsx";
 import { registerComposer } from "./commitRequests.ts";
 import { commitAvailability, composerState, continueAvailability, primaryAction, smartNeedsStaging, SUBJECT_HARD, SUBJECT_SOFT, subjectHint } from "./composer.ts";
 import type { Availability, CommitKind } from "./composer.ts";
-import { draftKey, getDraft, keptDraft, setDraft, subscribeDrafts } from "./drafts.ts";
+import { draftKey, getDraft, getDraftRevision, keptDraft, setDraft, subscribeDrafts } from "./drafts.ts";
 import { operationKey } from "./useOperation.ts";
 import type { OperationControl } from "./useOperation.ts";
 
@@ -197,6 +198,9 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
 
   const primaryLabel = primary === "continue" && opKey !== null ? tx(`commit.continue.${opKey}`) : signoff === "on" ? t("commit.commitSignedOff") : t("commit.commit");
   const primaryHint = primary === "continue" ? t("commit.continueHint") : where !== null ? t("commit.commitHintBranch", { branch: where }) : t("commit.commitHint");
+  const primaryBusy = create.pending || operation.pending;
+  const primaryDisabled = !primaryAvailability.enabled || busyReason !== null;
+  const arrowMuted = primaryDisabled && !primaryBusy;
   return (
     <View style={{ padding: th.space.sm, gap: th.space.sm }} testID="ag-commit-composer">
       <TextField
@@ -216,22 +220,52 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
         hint={subject ? tx(subject.level === "tooLong" ? "commit.subjectTooLong" : "commit.subjectLong", { length: subject.length, limit: subject.level === "tooLong" ? SUBJECT_HARD : SUBJECT_SOFT }) : undefined}
         testID="ag-commit-message"
       />
-      <View style={{ flexDirection: "row", alignItems: "stretch", gap: 1 }}>
+      <AiCommitBar
+        cwd={cwd}
+        status={status}
+        draft={message}
+        busy={primaryBusy}
+        onApplyMessage={(next, expectedRevision) => {
+          if (expectedRevision !== undefined && getDraftRevision(host.id, cwd) !== expectedRevision) return;
+          if (error !== null) setError(null);
+          write(next);
+          input.current?.focus();
+        }}
+      />
+      <View style={{ flexDirection: "row", alignItems: "stretch", gap: arrowMuted ? 0 : 1 }}>
         <Button
           variant="primary"
           icon={codicon.check}
           label={primaryLabel}
           hint={primaryHint}
-          busy={create.pending || operation.pending}
-          disabled={!primaryAvailability.enabled || busyReason !== null}
+          busy={primaryBusy}
+          disabled={primaryDisabled}
           reason={busyReason ?? blockedWords(primaryAvailability)}
           onPress={() => void runPrimary()}
           block
           style={{ flex: 1, borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
           testID="ag-commit-button"
         />
-        <View ref={arrow} style={{ justifyContent: "center", paddingHorizontal: th.space.xs, backgroundColor: th.c.accent, borderTopRightRadius: th.radius.md, borderBottomRightRadius: th.radius.md }}>
-          <IconButton icon={codicon.chevronDown} color={th.c.accentForeground} label={t("commit.moreActions")} onPress={() => menu.open(arrow.current, items)} testID="ag-commit-menu" />
+        <View
+          ref={arrow}
+          style={{
+            justifyContent: "center",
+            paddingHorizontal: th.space.xs,
+            backgroundColor: arrowMuted ? th.c.surface2 : th.c.accent,
+            borderWidth: arrowMuted ? 1 : 0,
+            borderLeftWidth: 0,
+            borderColor: th.c.border,
+            borderTopRightRadius: th.radius.md,
+            borderBottomRightRadius: th.radius.md,
+          }}
+        >
+          <IconButton
+            icon={codicon.chevronDown}
+            color={arrowMuted ? th.c.foregroundMuted : th.c.accentForeground}
+            label={t("commit.moreActions")}
+            onPress={() => menu.open(arrow.current, items)}
+            testID="ag-commit-menu"
+          />
         </View>
       </View>
       {error !== null && (

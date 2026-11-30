@@ -22,7 +22,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, openSync, readSync, closeSync } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import stripJsonComments from "strip-json-comments";
@@ -37,7 +37,7 @@ import { redact } from "./core/sanitize.ts";
 import { realOrSelf, repoDirs, samePathText, within, withinReal } from "./core/validate.ts";
 
 export function register(server: Registrar, deps: ServerDeps): void {
-  handle(server, deps, repoDiscoverRpc, { kind: "read", cwd: "workspace" }, (input, ctx) => discover(ctx, input.includeParent));
+  handle(server, deps, repoDiscoverRpc, { kind: "read", cwd: "workspace" }, (input, ctx) => discover(ctx, input.includeParent, Boolean(input.refresh)));
   handle(server, deps, repoStatusRpc, { kind: "read" }, (_input, ctx) => status(ctx));
 }
 
@@ -164,13 +164,19 @@ export function parseStatus(out: string): ParsedStatus {
  * than STATUS_LIMIT files are listed: a folder of untracked files can hold hundreds of thousands, and listing them all
  * chokes the panel. `cut` tells whether files were left out.
  */
-export async function readPorcelain(tools: GitTools, untracked: "all" | "normal"): Promise<{ records: string[]; cut: boolean }> {
+export async function readPorcelain(
+  tools: GitTools,
+  untracked: "all" | "normal",
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<{ records: string[]; cut: boolean }> {
   const records: string[] = [];
   let files = 0;
   let renamed = false; // the next record is the old path of a rename, which ends its entry
   let cut = false;
   await tools.stream(["status", "--porcelain=v2", "--branch", "--show-stash", "-z", `--untracked-files=${untracked}`], {
     delimiter: "\0",
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal,
     onRecord: (record) => {
       if (renamed) {
         renamed = false;
@@ -307,7 +313,19 @@ async function hugeFolders(tools: GitTools): Promise<string[]> {
   return there.filter((name) => !ignored.includes(name));
 }
 
-async function status(ctx: HandlerContext): Promise<Status> {
+const inFlightStatus = new Map<string, Promise<Status>>();
+
+function status(ctx: HandlerContext): Promise<Status> {
+  const existing = inFlightStatus.get(ctx.cwd);
+  if (existing) return existing;
+  const pending = readStatusNow(ctx).finally(() => {
+    if (inFlightStatus.get(ctx.cwd) === pending) inFlightStatus.delete(ctx.cwd);
+  });
+  inFlightStatus.set(ctx.cwd, pending);
+  return pending;
+}
+
+async function readStatusNow(ctx: HandlerContext): Promise<Status> {
   const [{ records, cut }, refsOut, dirs] = await Promise.all([
     readPorcelain(ctx, "all"),
     ctx.read(["for-each-ref", "--format=%(objectname) %(refname)"]),
@@ -645,32 +663,100 @@ function nearestHolder(root: string, roots: readonly string[]): string | null {
   return best;
 }
 
-async function discover(ctx: HandlerContext, includeParent: boolean) {
+interface TopologyCacheEntry {
+  expiresAt: number;
+  settingsKey: string;
+  folderMtime: number;
+  wanted: string[];
+  truncated: boolean;
+  offeredRoot: string | null;
+}
+
+const TOPOLOGY_CACHE_MS = 60_000;
+const TOPOLOGY_CACHE_MAX = 32;
+const topologyCache = new Map<string, TopologyCacheEntry>();
+let topologyGeneration = 0;
+const inFlightDiscover = new Map<string, Promise<{ repositories: Repository[]; parent: Repository | null; truncated: boolean }>>();
+
+/** Drops cached folder-scan topology (called after worktree/submodule mutations or manual refresh). */
+export function invalidateDiscoveryTopology(): void {
+  topologyGeneration += 1;
+  topologyCache.clear();
+}
+
+function discover(ctx: HandlerContext, includeParent: boolean, forceRefresh = false) {
+  const key = `${ctx.cwd}\u0000${includeParent ? "1" : "0"}`;
+  if (forceRefresh) {
+    invalidateDiscoveryTopology();
+    return discoverNow(ctx, includeParent, true);
+  }
+  const existing = inFlightDiscover.get(key);
+  if (existing) return existing;
+  const pending = discoverNow(ctx, includeParent, false).finally(() => {
+    if (inFlightDiscover.get(key) === pending) inFlightDiscover.delete(key);
+  });
+  inFlightDiscover.set(key, pending);
+  return pending;
+}
+
+async function discoverNow(ctx: HandlerContext, includeParent: boolean, forceRefresh: boolean) {
+  const generation = topologyGeneration;
   const folder = await realOrSelf(ctx.cwd);
   const settings = await readSettings(folder);
-  const detection = settings["git.autoRepositoryDetection"];
-  const parents = settings["git.openRepositoryInParentFolders"];
-  const inside = (root: string) => withinReal(folder, root);
+  const settingsKey = JSON.stringify(settings);
+  const folderMtime = await stat(folder)
+    .then((info) => Math.trunc(info.mtimeMs))
+    .catch(() => -1);
+  const cacheKey = `${folder}\u0000${includeParent ? "1" : "0"}`;
+  const now = Date.now();
+  const cached = forceRefresh ? undefined : topologyCache.get(cacheKey);
 
-  // The roots to list, in order: the folder's own (or the one above it, under "always"), then those below.
-  const initial: string[] = [];
-  let truncated = false;
-  const above = enclosing(folder);
-  const aboveReal = above === null ? null : await realOrSelf(above);
-  if (aboveReal !== null && (samePathText(aboveReal, folder) || (includeParent && parents === "always"))) initial.push(aboveReal);
-  if (detection === true || detection === "subFolders") {
-    const set = settings["git.repositoryScanMaxDepth"];
-    const depth = set === undefined ? SCAN_MAX_DEPTH : set < 0 ? Number.POSITIVE_INFINITY : set;
-    const scanned = await scan(folder, depth, settings["git.repositoryScanIgnoredFolders"]);
-    truncated ||= scanned.truncated;
-    for (const root of scanned.found) initial.push(await realOrSelf(root));
-    for (const path of settings["git.scanRepositories"]) {
-      const root = enclosing(resolve(folder, path));
-      if (root !== null) initial.push(await realOrSelf(root));
+  let wanted: string[];
+  let truncated: boolean;
+  let offeredRoot: string | null;
+
+  if (cached && cached.expiresAt > now && cached.settingsKey === settingsKey && cached.folderMtime === folderMtime) {
+    wanted = cached.wanted;
+    truncated = cached.truncated;
+    offeredRoot = cached.offeredRoot;
+  } else {
+    const detection = settings["git.autoRepositoryDetection"];
+    const parents = settings["git.openRepositoryInParentFolders"];
+    const inside = (root: string) => withinReal(folder, root);
+
+    // The roots to list, in order: the folder's own (or the one above it, under "always"), then those below.
+    const initial: string[] = [];
+    truncated = false;
+    const above = enclosing(folder);
+    const aboveReal = above === null ? null : await realOrSelf(above);
+    if (aboveReal !== null && (samePathText(aboveReal, folder) || (includeParent && parents === "always"))) initial.push(aboveReal);
+    if (detection === true || detection === "subFolders") {
+      const set = settings["git.repositoryScanMaxDepth"];
+      const depth = set === undefined ? SCAN_MAX_DEPTH : set < 0 ? Number.POSITIVE_INFINITY : set;
+      const scanned = await scan(folder, depth, settings["git.repositoryScanIgnoredFolders"]);
+      truncated ||= scanned.truncated;
+      for (const root of scanned.found) initial.push(await realOrSelf(root));
+      for (const path of settings["git.scanRepositories"]) {
+        const root = enclosing(resolve(folder, path));
+        if (root !== null) initial.push(await realOrSelf(root));
+      }
+    }
+    const ignored = settings["git.ignoredRepositories"].map((path) => resolve(folder, path));
+    wanted = initial.filter((root) => !ignored.some((path) => samePathText(path, root)) && (inside(root) || parents === "always"));
+    offeredRoot =
+      aboveReal !== null && !samePathText(aboveReal, folder) && includeParent && parents === "prompt" && !wanted.some((root) => samePathText(root, aboveReal))
+        ? aboveReal
+        : null;
+
+    // Only populate the topology cache if no invalidation occurred while this scan was in flight.
+    if (generation === topologyGeneration) {
+      if (topologyCache.size >= TOPOLOGY_CACHE_MAX) {
+        const oldest = topologyCache.keys().next();
+        if (!oldest.done) topologyCache.delete(oldest.value);
+      }
+      topologyCache.set(cacheKey, { expiresAt: now + TOPOLOGY_CACHE_MS, settingsKey, folderMtime, wanted, truncated, offeredRoot });
     }
   }
-  const ignored = settings["git.ignoredRepositories"].map((path) => resolve(folder, path));
-  const wanted = initial.filter((root) => !ignored.some((path) => samePathText(path, root)) && (inside(root) || parents === "always"));
 
   // Read them, then what they lead to (submodules, worktrees), until nothing new turns up or the bound is reached.
   const entries = new Map<string, Found>();
@@ -703,9 +789,9 @@ async function discover(ctx: HandlerContext, includeParent: boolean) {
     }
   }
 
-  const offeredRoot = aboveReal !== null && !samePathText(aboveReal, folder) && includeParent && parents === "prompt" && !has(aboveReal) ? aboveReal : null;
-  const offered = offeredRoot === null ? null : await describe(ctx, offeredRoot);
-  const known = [...entries.keys(), ...(offeredRoot === null ? [] : [offeredRoot])];
+  const offeredFinalRoot = offeredRoot !== null && !has(offeredRoot) ? offeredRoot : null;
+  const offered = offeredFinalRoot === null ? null : await describe(ctx, offeredFinalRoot);
+  const known = [...entries.keys(), ...(offeredFinalRoot === null ? [] : [offeredFinalRoot])];
   const repositories = [...entries.values()].map(({ repository, superproject }) => ({
     ...repository,
     parent: superproject ?? repository.parent ?? nearestHolder(repository.root, known),

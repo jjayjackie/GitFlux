@@ -1,6 +1,7 @@
 // git.diff.file for every source, binary and too-large files, whitespace, and syntax tokens.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 import { diffFileRpc, type FileDiff } from "../../shared/rpc/diff.ts";
 import { DIFF_MAX_BYTES } from "../../shared/limits.ts";
@@ -123,4 +124,45 @@ test("with highlight, both sides come with one token line per line, and the lang
   repo.write("notes.unknownext", "text\n");
   const unknown = await diff(repo, { kind: "changes" }, { path: "notes.unknownext", status: "?" }, { highlight: true });
   assert.deepEqual(unknown, { kind: "file", lines: ["text", ""], truncated: false });
+});
+
+test("staged diff reads exact resolved blob OIDs and reflects index updates immediately", async (t) => {
+  const repo = repository(t);
+  repo.write("item.ts", "export const v = 1;\n");
+  repo.commit("first");
+
+  const file: FileChange = { path: "item.ts", status: "M" };
+  repo.write("item.ts", "export const v = 2;\n");
+  repo.git("add", "item.ts");
+  assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 2;\n"]);
+  // Second read hits the OID-keyed cache cleanly.
+  assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 2;\n"]);
+
+  // Updating the index produces a new staged OID and never returns the stale cached diff.
+  repo.write("item.ts", "export const v = 3;\n");
+  repo.git("add", "item.ts");
+  assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 3;\n"]);
+});
+
+test("commit diff cache separates renames whose paths contain colons", async (t) => {
+  const repo = repository(t);
+  // Build commits directly in Git's object database so colon-containing paths are tested on Windows too.
+  const gitInput = (args: string[], input: string) =>
+    execFileSync("git", args, { cwd: repo.cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"] }).trim();
+  const blob = (content: string) => gitInput(["hash-object", "-w", "--stdin"], content);
+
+  const alpha1 = blob("alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n");
+  const alpha2 = blob("alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n");
+  const beta1 = blob("beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n");
+  const beta2 = blob("beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n");
+
+  const tree1 = gitInput(["mktree"], `100644 blob ${beta1}\tbase\n100644 blob ${alpha1}\told:base\n`);
+  const commit1 = gitInput(["commit-tree", tree1, "-m", "seed"], "");
+  const tree2 = gitInput(["mktree"], `100644 blob ${alpha2}\tnew\n100644 blob ${beta2}\tnew:old\n`);
+  const commit2 = gitInput(["commit-tree", tree2, "-p", commit1, "-m", "two renames with colons"], "");
+
+  const first = await diff(repo, { kind: "commit", hash: commit2 }, { path: "new", from: "old:base", status: "R" }, { highlight: false });
+  const second = await diff(repo, { kind: "commit", hash: commit2 }, { path: "new:old", from: "base", status: "R" }, { highlight: false });
+  assert.deepEqual(sidesOf(first), ["alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-5\n", "alpha-1\nalpha-2\nalpha-3\nalpha-4\nalpha-edited\n"]);
+  assert.deepEqual(sidesOf(second), ["beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-5\n", "beta-1\nbeta-2\nbeta-3\nbeta-4\nbeta-edited\n"]);
 });

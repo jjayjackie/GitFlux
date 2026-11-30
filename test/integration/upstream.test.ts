@@ -343,7 +343,10 @@ test("a file deleted by them and modified by us can be deleted, as VS Code's Del
 test("an untracked file the Trash cannot take is left, and said so", async (t) => {
   const { cwd } = repository(t);
   // A file that is not there fails the Trash without putting anything in it; where there is no Trash, the same.
-  assert.deepEqual(await plugin.call(changesDiscardRpc, { cwd, files: [{ path: "gone.txt", status: "?" }], trash: true, confirm: true }), { trashFailed: true });
+  assert.deepEqual(await plugin.call(changesDiscardRpc, { cwd, files: [{ path: "gone.txt", status: "?" }], trash: true, confirm: true }), {
+    trashFailed: true,
+    remainingUntracked: [],
+  });
 });
 
 test("as in VS Code, a changed line marks the words that changed in it", async (t) => {

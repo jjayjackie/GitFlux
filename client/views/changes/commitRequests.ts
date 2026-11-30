@@ -12,45 +12,82 @@ export const PENDING_MS = 5_000;
 
 const composers = new Map<string, (() => void)[]>();
 const pending = new Map<string, number>();
+const aiGenerators = new Map<string, (() => void)[]>();
+const pendingAi = new Map<string, number>();
 
 const scope = (hostId: string, cwd: string) => `${hostId}\u0000${cwd}`;
 
-/** A composer of `cwd` takes commit requests while mounted; returns the remover. A request waiting for one is handed over. */
-export function registerComposer(hostId: string, cwd: string, take: () => void, now = Date.now()): () => void {
+function registerTarget(
+  targets: Map<string, (() => void)[]>,
+  waiting: Map<string, number>,
+  hostId: string,
+  cwd: string,
+  take: () => void,
+  now: number,
+): () => void {
   const key = scope(hostId, cwd);
-  composers.set(key, [...(composers.get(key) ?? []), take]);
-  const asked = pending.get(key);
+  targets.set(key, [...(targets.get(key) ?? []), take]);
+  const asked = waiting.get(key);
   if (asked !== undefined) {
-    pending.delete(key);
+    waiting.delete(key);
     if (now - asked < PENDING_MS) take();
   }
   return () => {
-    const rest = (composers.get(key) ?? []).filter((other) => other !== take);
-    if (rest.length === 0) composers.delete(key);
-    else composers.set(key, rest);
+    const rest = (targets.get(key) ?? []).filter((other) => other !== take);
+    if (rest.length === 0) targets.delete(key);
+    else targets.set(key, rest);
   };
 }
 
-/** Asks the most recently mounted composer of `cwd` to commit. False when none is mounted: the request then waits. */
-export function requestCommit(hostId: string, cwd: string, now = Date.now()): boolean {
+function dispatchTarget(
+  targets: Map<string, (() => void)[]>,
+  waiting: Map<string, number>,
+  hostId: string,
+  cwd: string,
+  now: number,
+): boolean {
   const key = scope(hostId, cwd);
-  const list = composers.get(key);
+  const list = targets.get(key);
   if (list && list.length > 0) {
     list[list.length - 1]();
     return true;
   }
-  pending.set(key, now);
+  waiting.set(key, now);
   return false;
 }
 
-/** Forgets one host's composers and waiting requests, or everything. */
+/** A composer of `cwd` takes commit requests while mounted; returns the remover. A request waiting for one is handed over. */
+export function registerComposer(hostId: string, cwd: string, take: () => void, now = Date.now()): () => void {
+  return registerTarget(composers, pending, hostId, cwd, take, now);
+}
+
+/** Asks the most recently mounted composer of `cwd` to commit. False when none is mounted: the request then waits. */
+export function requestCommit(hostId: string, cwd: string, now = Date.now()): boolean {
+  return dispatchTarget(composers, pending, hostId, cwd, now);
+}
+
+/** An AI commit bar of `cwd` takes generate requests while mounted; returns the remover. A waiting request is handed over. */
+export function registerAiGenerator(hostId: string, cwd: string, take: () => void, now = Date.now()): () => void {
+  return registerTarget(aiGenerators, pendingAi, hostId, cwd, take, now);
+}
+
+/** Asks the most recently mounted AI commit bar of `cwd` to generate (or cancel if running). False when unmounted. */
+export function requestAiGenerate(hostId: string, cwd: string, now = Date.now()): boolean {
+  return dispatchTarget(aiGenerators, pendingAi, hostId, cwd, now);
+}
+
+/** Forgets one host's composers, AI generators and waiting requests, or everything. */
 export function clearCommitRequests(hostId?: string): void {
   if (hostId === undefined) {
     composers.clear();
     pending.clear();
+    aiGenerators.clear();
+    pendingAi.clear();
     return;
   }
   const prefix = `${hostId}\u0000`;
   for (const key of [...composers.keys()]) if (key.startsWith(prefix)) composers.delete(key);
   for (const key of [...pending.keys()]) if (key.startsWith(prefix)) pending.delete(key);
+  for (const key of [...aiGenerators.keys()]) if (key.startsWith(prefix)) aiGenerators.delete(key);
+  for (const key of [...pendingAi.keys()]) if (key.startsWith(prefix)) pendingAi.delete(key);
 }

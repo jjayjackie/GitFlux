@@ -7,7 +7,7 @@
 //   <Button variant="ghost" icon="ChevronLeft" label={t("common.back")} onPress={back} />
 
 import { ActivityIndicator, Pressable, View } from "react-native";
-import type { StyleProp, ViewStyle } from "react-native";
+import type { PressableStateCallbackType, StyleProp, ViewStyle } from "react-native";
 import { useHint } from "./floating/Tooltip.tsx";
 import { Glyph } from "./Glyph.tsx";
 import type { IconSource } from "./Glyph.tsx";
@@ -37,9 +37,26 @@ export interface ButtonProps {
 export function Button({ label, onPress, variant = "secondary", icon, hint, disabled, reason, busy, block, small, style, testID }: ButtonProps) {
   const th = useTheme();
   const inactive = disabled === true || busy === true;
+  const mutedSolid = disabled === true && !busy && (variant === "primary" || variant === "danger");
   const hover = useHint(disabled && reason ? reason : hint);
-  const fill = variant === "primary" ? th.c.accent : variant === "danger" ? th.c.statusDanger : undefined;
-  const ink = variant === "primary" ? th.c.accentForeground : variant === "danger" ? th.c.accentForeground : variant === "ghost" ? th.c.accent : th.c.foreground;
+  const baseFill = mutedSolid
+    ? th.c.surface2
+    : variant === "primary"
+      ? th.c.accent
+      : variant === "danger"
+        ? th.c.statusDanger
+        : variant === "secondary"
+          ? th.c.surface1
+          : undefined;
+  const ink = mutedSolid
+    ? th.c.foregroundMuted
+    : variant === "primary"
+      ? th.c.accentForeground
+      : variant === "danger"
+        ? th.c.accentForeground
+        : variant === "ghost"
+          ? th.c.accent
+          : th.c.foreground;
   const height = small ? th.row : th.row + 8;
   return (
     <Pressable
@@ -52,7 +69,7 @@ export function Button({ label, onPress, variant = "secondary", icon, hint, disa
       aria-disabled={inactive}
       testID={testID}
       onPress={inactive ? undefined : onPress}
-      style={({ pressed }) => [
+      style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => [
         {
           height,
           minWidth: small ? 0 : 64,
@@ -62,10 +79,10 @@ export function Button({ label, onPress, variant = "secondary", icon, hint, disa
           alignItems: "center",
           justifyContent: "center",
           gap: th.space.sm,
-          backgroundColor: fill,
-          borderWidth: variant === "secondary" ? 1 : 0,
+          backgroundColor: !inactive && hovered && (variant === "secondary" || variant === "ghost") ? th.hover : baseFill,
+          borderWidth: variant === "secondary" || mutedSolid ? 1 : 0,
           borderColor: th.c.border,
-          opacity: disabled ? 0.45 : pressed ? 0.75 : 1,
+          opacity: disabled ? (mutedSolid ? 0.8 : 0.45) : pressed ? 0.78 : 1,
         },
         block ? { alignSelf: "stretch" } : { alignSelf: "flex-start" },
         style,

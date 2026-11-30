@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GIT_ERROR_CODES } from "../../../shared/errors.ts";
-import { safetyPolicySchema, SAFETY_SWITCHES, viewPreferencesSchema } from "../../../shared/settings.ts";
+import { aiCommitSettingsSchema, safetyPolicySchema, SAFETY_SWITCHES, viewPreferencesSchema } from "../../../shared/settings.ts";
 import { BUSY_LABELS } from "../../../client/state/busyStore.ts";
 
 type Resource = { [key: string]: string | Resource };
@@ -74,6 +74,13 @@ test("every view setting has a label and a hint", () => {
   for (const field of Object.keys(viewPreferencesSchema.shape)) {
     assert.ok(en.has(`settings.view.${field}.label`), `settings.view.${field}.label`);
     assert.ok(en.has(`settings.view.${field}.hint`), `settings.view.${field}.hint`);
+  }
+});
+
+test("every AI setting has a label and a hint", () => {
+  for (const field of Object.keys(aiCommitSettingsSchema.shape)) {
+    assert.ok(en.has(`settings.ai.${field}.label`), `settings.ai.${field}.label`);
+    assert.ok(en.has(`settings.ai.${field}.hint`), `settings.ai.${field}.hint`);
   }
 });
 

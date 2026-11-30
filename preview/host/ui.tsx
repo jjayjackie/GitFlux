@@ -6,7 +6,7 @@
 import { findSvgIconProblem, type PluginIconProps } from "@getpaseo/plugin";
 import type { PluginIcon } from "@getpaseo/plugin/client";
 import * as Lucide from "lucide-react";
-import { createElement, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode, type Ref } from "react";
+import { createElement, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
 import { createStore, record, theme } from "./runtime.ts";
@@ -34,8 +34,11 @@ export function isKnownIcon(icon: unknown): string | null {
 
 /** Inline SVG at the size asked for; `currentColor` takes the colour asked for. */
 function SvgIcon({ svg, size, color }: { svg: string; size: number; color: string }) {
-  const sized = svg.trim().replace(/<svg\b([^>]*)>/i, (_match, attributes: string) => `<svg${attributes.replace(/\s(width|height)="[^"]*"/g, "")} width="${size}" height="${size}">`);
-  return <span style={{ display: "inline-flex", width: size, height: size, color, flexShrink: 0 }} dangerouslySetInnerHTML={{ __html: sized }} />;
+  const html = useMemo(() => {
+    const sized = svg.trim().replace(/<svg\b([^>]*)>/i, (_match, attributes: string) => `<svg${attributes.replace(/\s(width|height)="[^"]*"/g, "")} width="${size}" height="${size}">`);
+    return { __html: sized };
+  }, [svg, size]);
+  return <span style={{ display: "inline-flex", width: size, height: size, color, flexShrink: 0, pointerEvents: "none" }} dangerouslySetInnerHTML={html} />;
 }
 
 type IconProps = Partial<PluginIconProps> & ({ name: string; icon?: never } | { icon: PluginIcon; name?: never });
@@ -362,5 +365,42 @@ export function SettingsAction({ actionLabel, onPress, disabled, ...row }: RowPr
         <Text style={{ color: colors.foreground }}>{actionLabel}</Text>
       </Pressable>
     </SettingsRow>
+  );
+}
+
+// --- workspace row badge (Paseo 0.18+) -----------------------------------------------------------------------------
+
+export type WorkspaceRowBadgeTone = "muted" | "success" | "warning" | "danger" | "info";
+
+export function WorkspaceRowBadge({
+  icon,
+  label,
+  tone = "muted",
+  accessibilityLabel,
+}: {
+  icon?: PluginIcon;
+  label?: string;
+  tone?: WorkspaceRowBadgeTone;
+  accessibilityLabel?: string;
+}) {
+  const color =
+    tone === "success"
+      ? colors.statusSuccess
+      : tone === "warning"
+        ? colors.statusWarning
+        : tone === "danger"
+          ? colors.statusDanger
+          : tone === "info"
+            ? colors.accent
+            : colors.foregroundMuted;
+  return (
+    <View
+      testID="preview-workspace-row-badge"
+      accessibilityLabel={accessibilityLabel ?? label}
+      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+    >
+      {icon ? <Icon icon={icon} size={12} color={color} /> : null}
+      {label ? <Text style={{ fontSize: 11, color }}>{label}</Text> : null}
+    </View>
   );
 }

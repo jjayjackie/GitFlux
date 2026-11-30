@@ -19,6 +19,7 @@ export interface Shortcut {
 
 export const SHORTCUTS: readonly Shortcut[] = [
   { chord: "Mod+Enter", command: { type: "commit" }, description: "shortcuts.commit", allowInInput: true },
+  { chord: "Alt+G", command: { type: "generate-commit-message" }, description: "shortcuts.generateCommit", allowInInput: true },
   { chord: "Alt+F", command: { type: "fetch" }, description: "shortcuts.fetch" },
   { chord: "Alt+P", command: { type: "pull" }, description: "shortcuts.pull" },
   { chord: "Alt+Shift+P", command: { type: "push" }, description: "shortcuts.push" },

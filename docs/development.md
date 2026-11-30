@@ -27,7 +27,7 @@ gh run watch            # or: gh run view --log-failed
 | lint | ESLint (no literal UI text, import boundaries, no `enum`/`namespace`), and that every translation key exists with the same keys and placeholders in `en.json` and `zh-CN.json` |
 | unit | `node --test` over `test/unit/**` (parsers, models, layout maths, safety rules) |
 | integration | `node --test` over `test/integration/**` on Ubuntu and Windows (not macOS: GitHub's macOS runners are too scarce): every RPC against throwaway repositories, with local bare repositories as remotes |
-| plugin-load | a real headless Paseo daemon (0.14.0 and latest) installs, compiles and runs the plugin; with two daemons, that installation and state are per host |
+| plugin-load | a real headless Paseo daemon (0.18.1 and latest) installs, compiles and runs the plugin; with two daemons, that installation and state are per host |
 | e2e | Playwright drives the real panel in the browser preview against a fixture repository: layout widths, themes, both languages, the fallback language, offline host, and the flows; screenshots are uploaded as an artifact |
 | package | builds the two release archives and `SHA256SUMS` (artifact `gitflux-<version>-<sha>`) |
 | ci-ok | the required check: every job above passed |
@@ -41,18 +41,18 @@ global or system Git configuration (`scripts/git-env.mjs`); nothing touches a re
 ## The preview
 
 `preview/` renders the real client entry under React Native Web with stand-ins for the Paseo host, and answers its
-RPCs with the real daemon half, so the e2e tests act on real Git. Its address parameters: `cwd`, `theme`, `lang`,
-`compact`, `width`, `host`, `offline`, `location`, `screen`, `palette`, `chrome`.
+RPCs and streaming subscriptions with the real daemon half, so the e2e tests act on real Git. Its address parameters: `cwd`, `theme`, `lang`,
+`compact`, `width`, `host`, `offline`, `location`, `screen`, `palette`, `chrome`, `aiFixture`.
 
 ## Layout
 
 ```text
 index.client.tsx      registers the panel (workspace and Explorer), the settings screen, the Command Center items
-index.server.ts       registers the two settings documents and every RPC handler
+index.server.ts       registers the three settings documents and every RPC handler
 shared/               what both halves import: RPC contracts (shared/rpc/*), schemas, error codes, limits, settings
 server/core/          the guarded core: running git, deadlines, locks, validation, the safety policy, snapshots
 server/<domain>.ts    one file per RPC domain (repo, changes, conflict, operation, commit, history, branch, rebase,
-                      remote, tag, stash, worktree, submodule, diff, safety); highlight.ts tokenises diffs
+                      remote, tag, stash, worktree, submodule, diff, safety, ai); highlight.ts tokenises diffs
 client/ui/            the component kit, on Paseo's theme
 client/state/         queries and mutations per host, selection, the command bus, busy state, preferences, time
 client/layout/        the panel, the three-column shell, its narrow and medium forms

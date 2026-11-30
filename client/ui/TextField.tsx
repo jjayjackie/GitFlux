@@ -9,7 +9,7 @@
 // shortcuts (client/shortcuts.ts allows it while typing).
 
 import { TextInput } from "@getpaseo/plugin/client/ui";
-import { forwardRef } from "react";
+import { forwardRef, useState } from "react";
 import type { ForwardedRef } from "react";
 import { Platform, View } from "react-native";
 import type { StyleProp, TextInput as NativeTextInput, ViewStyle } from "react-native";
@@ -48,6 +48,7 @@ function TextFieldBase(
   ref: ForwardedRef<NativeTextInput>,
 ) {
   const th = useTheme();
+  const [focused, setFocused] = useState(false);
   const line = Math.round(th.text * 1.4);
   return (
     <View style={[{ gap: th.space.xs }, style]}>
@@ -71,8 +72,14 @@ function TextFieldBase(
         autoCapitalize={plain ? "none" : "sentences"}
         autoCorrect={!plain}
         spellCheck={!plain}
-        onFocus={onFocus}
-        onBlur={onBlur}
+        onFocus={() => {
+          setFocused(true);
+          onFocus?.();
+        }}
+        onBlur={() => {
+          setFocused(false);
+          onBlur?.();
+        }}
         style={[
           {
             color: th.c.foreground,
@@ -81,7 +88,7 @@ function TextFieldBase(
             paddingVertical: th.space.sm,
             borderRadius: th.radius.md,
             borderWidth: 1,
-            borderColor: error ? th.c.statusDanger : th.c.border,
+            borderColor: error ? th.c.statusDanger : focused ? th.c.accent : th.c.border,
             backgroundColor: th.c.surface2,
             opacity: disabled ? 0.6 : 1,
           },

@@ -29,6 +29,7 @@ export interface WebKeyEvent {
   stopPropagation(): void;
 }
 interface WebMouseEvent {
+  button?: number;
   clientX: number;
   clientY: number;
   shiftKey?: boolean;
@@ -43,14 +44,20 @@ interface WebWheelEvent {
 interface WebElement {
   addEventListener(type: string, listener: (event: never) => void, options?: boolean | { passive?: boolean }): void;
   removeEventListener(type: string, listener: (event: never) => void, options?: boolean): void;
+  parentElement?: WebElement | null;
+  contains?(other: unknown): boolean;
   tagName?: string;
   isContentEditable?: boolean;
   getAttribute?(name: string): string | null;
   querySelector?(selector: string): { click(): void } | null;
   focus?(): void;
 }
+interface WebDocument {
+  elementsFromPoint?(x: number, y: number): WebElement[];
+}
 interface WebGlobals {
   navigator?: { userAgent?: string; platform?: string };
+  document?: WebDocument;
   getSelection?(): { removeAllRanges?(): void } | null;
   addEventListener?: WebElement["addEventListener"];
   removeEventListener?: WebElement["removeEventListener"];
@@ -139,19 +146,86 @@ export function onWindowKeyDown(handler: (event: WebKeyEvent) => boolean): () =>
   return () => globals.removeEventListener?.("keydown", listener as (event: never) => void, true);
 }
 
+type ContextMenuOpener = (point: { x: number; y: number }) => boolean | void;
+const contextMenuTargets = new WeakMap<WebElement, ContextMenuOpener>();
+
 /**
  * Opens a context menu on right-click (or the keyboard's menu key) over `element`, instead of the browser's: `open`
- * gets the pointer's position in the window. Shift+right-click keeps the browser's menu. Returns the remover; a no-op
- * on native, where useContextMenu falls back to a long press.
+ * gets the pointer's position in the window and returns false if no menu opened (e.g. disabled row). Shift+right-click
+ * keeps the browser's menu. Returns the remover; a no-op on native, where useContextMenu falls back to a long press.
  */
-export function bindContextMenu(element: unknown, open: (point: { x: number; y: number }) => void): () => void {
+export function bindContextMenu(element: unknown, open: ContextMenuOpener): () => void {
+  const target = asElement(element);
+  if (!target) return () => {};
+  contextMenuTargets.set(target, open);
+  const listener = (event: WebMouseEvent) => {
+    if (event.shiftKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    open({ x: event.clientX, y: event.clientY });
+  };
+  target.addEventListener("contextmenu", listener as (event: never) => void);
+  return () => {
+    if (contextMenuTargets.get(target) === open) contextMenuTargets.delete(target);
+    target.removeEventListener("contextmenu", listener as (event: never) => void);
+  };
+}
+
+/**
+ * Handles primary clicks and right-clicks on a floating backdrop while a menu or pinned hover card is open:
+ * - Primary click (`click`, button 0) dismisses the overlay without firing on right-click (`button === 2`),
+ *   preventing `Pressable.onPress` from unmounting the backdrop before `contextmenu` fires on Windows/Linux
+ *   or dismissing a freshly switched menu on macOS `mouseup`.
+ * - Right-click (`contextmenu`) prevents the host/browser native menu, hit-tests underneath the backdrop inside
+ *   `root` for another `bindContextMenu` target to open seamlessly in one click, and otherwise dismisses.
+ */
+export function bindBackdropContextMenu(backdrop: unknown, root: unknown, onDismiss: () => void): () => void {
+  const target = asElement(backdrop);
+  if (!target) return () => {};
+  const rootElement = asElement(root);
+  const onClick = (event: WebMouseEvent) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    event.stopPropagation();
+    onDismiss();
+  };
+  const onContextMenu = (event: WebMouseEvent) => {
+    if (event.shiftKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const point = { x: event.clientX, y: event.clientY };
+    const stack = web().document?.elementsFromPoint?.(point.x, point.y) ?? [];
+    const backdropIndex = stack.indexOf(target);
+    const hit = backdropIndex >= 0 ? stack[backdropIndex + 1] : stack[0];
+    let node: WebElement | null | undefined = hit;
+    while (node && node !== target) {
+      if (rootElement && typeof rootElement.contains === "function" && !rootElement.contains(node)) {
+        break;
+      }
+      const opener = contextMenuTargets.get(node);
+      if (opener && opener(point) !== false) {
+        return;
+      }
+      if (node === rootElement) break;
+      node = node.parentElement;
+    }
+    onDismiss();
+  };
+  target.addEventListener("click", onClick as (event: never) => void);
+  target.addEventListener("contextmenu", onContextMenu as (event: never) => void);
+  return () => {
+    target.removeEventListener("click", onClick as (event: never) => void);
+    target.removeEventListener("contextmenu", onContextMenu as (event: never) => void);
+  };
+}
+
+/** Suppresses the host/browser native context menu over a floating menu surface (Shift+right-click still allowed). */
+export function suppressContextMenu(element: unknown): () => void {
   const target = asElement(element);
   if (!target) return () => {};
   const listener = (event: WebMouseEvent) => {
     if (event.shiftKey) return;
     event.preventDefault();
     event.stopPropagation();
-    open({ x: event.clientX, y: event.clientY });
   };
   target.addEventListener("contextmenu", listener as (event: never) => void);
   return () => target.removeEventListener("contextmenu", listener as (event: never) => void);

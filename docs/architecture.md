@@ -23,7 +23,7 @@ Upstream code is reused wherever it fits: keep its file headers and third-party 
    whatever the daemon host's Git already has (credential helper, ssh-agent, `~/.ssh`). Nothing that may contain a
    secret is logged or returned unredacted (see §6).
 5. **Destructive operations are denied by default** and need both a host setting and a per-call confirmation (see §5).
-6. **Only verified SDK APIs.** Target `@getpaseo/plugin` 0.14.0 typings (the minimum supported host, pinned in
+6. **Only verified SDK APIs.** Target `@getpaseo/plugin` 0.18.1 typings (the minimum supported host, pinned in
    `package.json`). If an API is not in those typings, it does not exist for this plugin. The SDK source is the
    authority; never invent an interface.
 7. **Every user-visible string is translated** (see §8). No literal UI text in components.
@@ -44,17 +44,17 @@ Upstream code is reused wherever it fits: keep its file headers and third-party 
 | Plugin id | `gitflux` |
 | Display name | `GitFlux`, in every language (the zh-CN listing uses it too) |
 | Icon | `assets/icon.png`, a 512 × 512 PNG named by the manifest `icon` and packaged through `files` |
-| Contribution icon | `client/icon.ts`: the app icon's three nodes as inline SVG on Lucide's grid, for the panel, the settings screen and the "Open" Command Center item |
-| `requirements.paseo` | `>=0.14.0` |
-| Panels | `gitflux` (locations `workspace` and `explorer`) |
-| Settings documents | `safety` and `view`, both scope `host` (SDK 0.14 has no device scope; per-tab layout lives in `useTabState`) |
+| Contribution icon | `client/icon.ts`: the app icon's three nodes as inline SVG on Lucide's grid, for the panel, workspace row badge, settings screen and branch Command Center items |
+| `requirements.paseo` | `>=0.18.1` |
+| Panels & badges | `gitflux` workspace panel (locations `workspace` and `explorer`) and `gitflux-status` workspace row badge |
+| Settings documents | `safety`, `view`, and `ai`, all scope `host` (per-tab layout lives in `useTabState`) |
 | Query-key prefix | `"gitflux"` |
 | Runtime dependencies (daemon half only) | `vscode-diff`, `strip-json-comments`, `prismjs` |
 
 Up to 0.2.0 the plugin was `advanced-git`, shown as "Advanced Git" (高级 Git in zh-CN). The rename changed every
 identifier above together with the snapshot namespace (`refs/gitflux/`), the rebase folder (`<git dir>/gitflux/`) and
-the error wire tag. Nothing reads or migrates the old names: Paseo installs GitFlux as a new plugin, and snapshots under
-`refs/advanced-git/snapshots/` stay in their repositories, unlisted.
+the error wire tag. Paseo installs GitFlux as a new plugin, while existing snapshots under
+`refs/advanced-git/snapshots/` remain readable and restorable alongside `refs/gitflux/snapshots/`.
 
 ## 3. Layout and ownership
 
@@ -66,7 +66,7 @@ shared/                  compiled into both halves: no Node, no React
   errors.ts              error codes, encode/decode of the wire form
   schemas.ts             common zod schemas (hash, ref name, file change, commit, repository…)
   limits.ts              every numeric bound, named
-  settings.ts            the two settings documents
+  settings.ts            the three settings documents (safety, view, ai)
   rpc/<domain>.ts        RPC contracts, one file per domain (§4)
   rpc/index.ts           re-exports
 server/                  daemon half: Node APIs
@@ -84,6 +84,11 @@ server/                  daemon half: Node APIs
   sequencer.ts           what operation is under way, files in conflict, labels (conflict, operation, rebase)
   blame.ts               blame --porcelain parsing and the blame handler
   highlight.ts           syntax tokens for diffs (prismjs)
+  ai.ts                  AI commit catalog, model lookup, context probe and streaming generation
+  aiCollector.ts         bounded staged / working-tree diff collection, sensitive-file screening and content fingerprinting
+  aiPrompt.ts            isolated diff-evidence prompt builder and structured commit-message parser
+  aiProviderOptions.ts   per-adapter read-only / restricted Paseo launch options across built-in, plugin and custom providers
+  aiClaudeOptions.ts     Claude hook- and tool-isolation option builders
 client/                  app half: React Native only, no DOM outside web.ts
   i18n/locales/en.json   every string, English (canonical keys)
   i18n/locales/zh-CN.json  every string, 简体中文
@@ -92,7 +97,7 @@ client/                  app half: React Native only, no DOM outside web.ts
   state/                 query keys, rpc hooks, per-host stores, view state
   layout/                the responsive three-column shell
   views/nav/             left column: repositories, branches, remotes, tags, stashes, worktrees, submodules
-  views/changes/         centre top: commit composer, staged / unstaged / conflicts
+  views/changes/         centre top: commit composer, AI commit bar & settings dialog, staged / unstaged / conflicts
   views/graph/           centre bottom: commit graph, search and filters
   views/toolbar/         centre top bar: repository, branch, fetch / pull / push / sync, auto-fetch
   views/files/           the changed-files tree used by changes, commit, stash and comparison
@@ -103,9 +108,9 @@ client/                  app half: React Native only, no DOM outside web.ts
                          (RefMenu.tsx provides it around the shell)
   dialogs/history/       reset, cherry-pick, revert, interactive rebase, safety snapshots
   commands.ts            Command Center items
-  icon.ts                GitFlux's glyph as inline SVG (`currentColor`), for the panel, the settings screen and "Open"
-  settings/              the settings screen
-  web.ts                 the only file that touches browser APIs (keyboard shortcuts, context-menu events)
+  icon.ts                GitFlux's glyph as inline SVG (`currentColor`), for the panel, workspace row badge, settings screen and branch Command Center items
+  settings/              the settings screen and unsaved-draft rebase / conflict helpers (draftState.ts)
+  web.ts                 the only file that touches browser APIs (keyboard shortcuts, context-menu switching and backdrop retargeting)
 test/
   helpers/               throwaway repositories, fake remotes
   unit/                  pure logic (parsers, lanes, i18n parity, error codes, sanitizer…)
@@ -154,6 +159,7 @@ client invalidates.
 | `submodule` | `git.submodule.list`, `.update`, `.sync` |
 | `diff` | `git.diff.file` (line changes from `vscode-diff`, optional syntax tokens) |
 | `safety` | `git.safety.snapshots`, `git.safety.restore` |
+| `ai` | `git.ai.catalog`, `git.ai.models`, `git.ai.commit-context`; subscription `git.ai.generate-commit` |
 
 ### Errors
 
@@ -167,7 +173,7 @@ Codes: `GIT_NOT_FOUND`, `NOT_A_REPOSITORY`, `INVALID_ARGUMENT`, `PATH_OUTSIDE_RE
 `REMOTE_REJECTED`, `NON_FAST_FORWARD`, `NO_UPSTREAM`, `NO_REMOTE`, `MERGE_CONFLICT`, `WOULD_OVERWRITE_CHANGES`,
 `UNMERGED_BRANCH`, `REF_EXISTS`, `REF_NOT_FOUND`, `NOTHING_TO_COMMIT`, `IDENTITY_MISSING`, `OPERATION_IN_PROGRESS`,
 `NO_OPERATION`, `FORBIDDEN_BY_POLICY`, `PROTECTED_BRANCH`, `CONFIRMATION_REQUIRED`, `STALE_STATE`, `HOOK_FAILED`,
-`UNKNOWN`.
+`AI_UNAVAILABLE`, `AI_PROVIDER_NOT_FOUND`, `AI_GENERATION_FAILED`, `AI_CANCELLED`, `UNKNOWN`.
 
 ## 5. Safety model
 
@@ -213,7 +219,8 @@ Paseo installs a plugin per daemon, and the selected host supplies the bundle, t
   (then workspace id). The panel's tree is keyed by `host.id`, so switching hosts remounts it with nothing carried
   over. `useRpc` is the only transport; `getPaseoClient` is not used to reach other hosts.
 - **Server.** In-memory caches are keyed by repository root and hold nothing that outlives the process. No listeners,
-  no telemetry, no files written outside the repository except temp files (created `0600`, removed in `finally`).
+  no telemetry, no files written outside the repository except temp files (created `0600`, removed in `finally`) and
+  ephemeral isolated Paseo sandbox directories under `os.tmpdir()` cleaned up after AI commit runs.
 - **Disconnection.** Queries retry with backoff on transport failures and refetch when the host comes back
   (`useHosts()` status). Mutations are never retried automatically: after a drop mid-operation the client says the
   outcome is unknown and re-reads the repository. While the host is offline, a banner says so and mutating controls
@@ -240,7 +247,7 @@ command-line length chunks, max buffer per command. Past a bound the result says
 ## 8. Internationalisation
 
 - Official API only: `defineTranslations`, `useTranslation`, `messages.message(key)` for host-rendered labels and
-  `client.i18n.t` in callbacks (shipped in Paseo 0.13; present in the 0.14.0 typings this plugin targets).
+  `client.i18n.t` in callbacks (shipped in Paseo 0.13; present in the 0.18.1 typings this plugin targets).
 - `client/i18n/locales/en.json` is canonical; `zh-CN.json` mirrors every key. Any other language falls back to English
   (the SDK's behaviour). The app's language wins, including "System".
 - Keys are nested by area (`nav.branches.title`, `dialog.reset.hard.warning`, `error.AUTH_FAILED.title`). Plurals use
@@ -261,7 +268,7 @@ One panel, three columns, drawn with React Native primitives and the host's them
 │  Repositories│  Fetch  Pull  Push  Sync  ⋯   │  Diff │ Commit │ History      │
 │  Branches    ├───────────────────────────────┤                              │
 │  Remotes     │ Changes                       │  split / unified, syntax     │
-│  Tags        │  commit box · staged ·        │  colours, hunk actions,      │
+│  Tags        │  commit box · AI bar · staged │  colours, hunk actions,      │
 │  Stashes     │  unstaged · conflicts         │  commit metadata and files,  │
 │  Worktrees   ├───────────────────────────────┤  file history, blame         │
 │  Submodules  │ Graph  [search / filters]     │                              │

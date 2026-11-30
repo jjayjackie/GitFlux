@@ -8,12 +8,12 @@
 // Then anywhere below: useHint(text), useMenu(), useContextMenu(items), useHoverCard(render), usePanelRoot().
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import type { StyleProp, ViewStyle } from "react-native";
 import { useT } from "../../i18n/messages.ts";
 import { formatChord } from "../../shortcuts.ts";
-import { focusElement, isMac, onWindowKeyDown } from "../../web.ts";
+import { bindBackdropContextMenu, focusElement, isMac, isWeb, onWindowKeyDown, suppressContextMenu } from "../../web.ts";
 import * as codicon from "../codicons.ts";
 import { Glyph } from "../Glyph.tsx";
 import { T } from "../Text.tsx";
@@ -39,6 +39,7 @@ interface Card {
   room: number;
 }
 interface Menu {
+  id: number;
   place: Place;
   items: MenuItem[];
 }
@@ -84,6 +85,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
   const root = useRef<View>(null);
   const [hint, setHint] = useState<(Place & { text: string }) | null>(null);
   const [shown, show] = useState<Menu | Card | null>(null);
+  const menuSeq = useRef(0);
   const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
   // React tells of the pointer coming onto the card before the row hears it leave, so the card remembers it.
   const onCard = useRef(false);
@@ -106,7 +108,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
       unhint: () => setHint(null),
       menu: (anchor, items) => {
         setHint(null);
-        locate(anchor, (place) => show({ place, items }));
+        locate(anchor, (place) => show({ id: ++menuSeq.current, place, items }));
       },
       closeMenu: () => show((current) => (current && "items" in current ? null : current)),
       // A card does not take the place of an open menu, and only a pinned card stays when the pointer leaves it.
@@ -143,7 +145,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
         {children}
         {shown && "card" in shown && (
           <>
-            {shown.pinned && <Pressable accessible={false} onPress={() => show(null)} style={FILL} />}
+            {shown.pinned && <FloatingBackdrop rootRef={root} onDismiss={() => show(null)} />}
             {/* Not a Pressable: its hover ends when the pointer comes onto a button inside it. */}
             <View
               onPointerEnter={() => {
@@ -164,9 +166,9 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
         )}
         {shown && "items" in shown && (
           <>
-            {/* Anything outside the menu closes it. */}
-            <Pressable accessible={false} onPress={closeMenu} style={FILL} />
-            <MenuSurface place={shown.place} items={shown.items} onClose={closeMenu} />
+            {/* Anything outside the menu closes it; right-clicking another row smoothly switches the menu to it. */}
+            <FloatingBackdrop rootRef={root} onDismiss={closeMenu} />
+            <MenuSurface key={shown.id} place={shown.place} items={shown.items} onClose={closeMenu} />
           </>
         )}
         {hint && (
@@ -188,6 +190,14 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
   );
 }
 
+function FloatingBackdrop({ rootRef, onDismiss }: { rootRef: RefObject<View | null>; onDismiss: () => void }) {
+  const backdropRef = useRef<View>(null);
+  const latestDismiss = useRef(onDismiss);
+  latestDismiss.current = onDismiss;
+  useEffect(() => bindBackdropContextMenu(backdropRef.current, rootRef.current, () => latestDismiss.current()), [rootRef]);
+  return <Pressable ref={backdropRef} accessible={false} onPress={isWeb ? undefined : () => latestDismiss.current()} style={FILL} />;
+}
+
 /** A menu's height before it is drawn: rows, separators, the lines that say why an entry is disabled. */
 function estimate(items: MenuItem[], th: Theme, back: boolean) {
   let height = 8 + (back ? th.row + 4 : 0);
@@ -200,6 +210,8 @@ const enabled = (item: MenuItem): item is MenuAction => !isSeparator(item) && !i
 function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[]; onClose: () => void }) {
   const th = useTheme();
   const { t } = useT();
+  const surfaceRef = useRef<View>(null);
+  useEffect(() => suppressContextMenu(surfaceRef.current), []);
   // Submenus open in place of their parent; Back (or ArrowLeft, or Escape) returns to it.
   const [stack, setStack] = useState<MenuItem[][]>([items]);
   const [active, setActive] = useState<number | null>(null);
@@ -278,6 +290,7 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
   const marks = current.some((item) => !isSeparator(item) && (item.icon !== undefined || item.checked !== undefined));
   return (
     <View
+      ref={surfaceRef}
       accessibilityRole="menu"
       testID="ag-menu"
       style={[

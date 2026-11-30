@@ -10,6 +10,7 @@ import { useT } from "../../i18n/messages.ts";
 import { useGitMutation } from "../../state/rpc.ts";
 import { Banner } from "../../ui/Banner.tsx";
 import { Checkbox } from "../../ui/Checkbox.tsx";
+import * as codicon from "../../ui/codicons.ts";
 import { FormDialog } from "../../ui/Dialog.tsx";
 import type { DialogProps } from "../../ui/Dialog.tsx";
 import { T } from "../../ui/Text.tsx";
@@ -48,7 +49,7 @@ export function RebaseDialog({ open, onClose, cwd, onto, current }: DialogProps 
       open={open}
       onClose={onClose}
       title={t("branch.rebaseDialog.title", { onto })}
-      icon="GitBranch"
+      icon={codicon.gitBranch}
       submitLabel={t("branch.rebaseDialog.submit")}
       danger={published}
       canSubmit={!rebase.disabled && (!published || acknowledged)}

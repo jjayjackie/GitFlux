@@ -46,8 +46,9 @@ export function DetailView({ cwd }: DetailViewProps) {
           flexDirection: "row",
           alignItems: "center",
           gap: th.space.sm,
-          minHeight: th.row + 6,
+          minHeight: th.row + 8,
           paddingHorizontal: th.space.md,
+          backgroundColor: th.c.surface1,
           borderBottomWidth: 1,
           borderColor: th.c.border,
         }}
@@ -138,14 +139,25 @@ function Title({ detail }: { detail: Exclude<DetailTarget, { kind: "none" }> }) 
 function Heading({ main, rest, tag }: { main: string; rest?: string; tag?: string }) {
   const th = useTheme();
   return (
-    <View style={{ flexDirection: "row", alignItems: "baseline", gap: th.space.sm, minWidth: 0 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm, minWidth: 0 }}>
       <T weight="600" lines={1} selectable style={{ flexShrink: 1 }}>
         {main}
       </T>
       {tag !== undefined && tag !== "" && (
-        <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 0, maxWidth: "50%" }}>
-          {tag}
-        </T>
+        <View
+          style={{
+            flexShrink: 0,
+            maxWidth: "50%",
+            paddingHorizontal: th.space.sm,
+            paddingVertical: 1,
+            borderRadius: th.radius.sm,
+            backgroundColor: th.c.surface2,
+          }}
+        >
+          <T size={th.small} tone="muted" lines={1}>
+            {tag}
+          </T>
+        </View>
       )}
       {rest !== undefined && rest !== "" && (
         <T size={th.small} tone="muted" lines={1} selectable style={{ flexShrink: 1000, minWidth: 0 }}>

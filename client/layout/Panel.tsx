@@ -9,14 +9,16 @@
 // Views never edit this file: they fill their slot component's body.
 
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useWorkspace } from "@getpaseo/plugin/client";
+import { useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Loading } from "@getpaseo/plugin/client/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
 import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
+import { keys } from "../state/keys.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
 import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
 import { deliver } from "../state/selectionStore.ts";
@@ -40,7 +42,7 @@ import { Shell } from "./Shell.tsx";
 import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
 
 /** How often the workspace's repositories are listed again (their branches and sync state change under the panel). */
-const DISCOVERY_REFRESH_MS = 10_000;
+const DISCOVERY_REFRESH_MS = 30_000;
 
 export function Panel({ theme, layout, host, workspaceId, tab }: PluginWorkspacePanelProps) {
   const value = useMemo(() => ({ theme, layout, host: { id: host.id, label: host.label } }), [theme, layout, host.id, host.label]);
@@ -102,6 +104,8 @@ function Repositories({ directory }: { directory: string }) {
   const [chosen, choose] = useSelectedRepository();
   const [detail, setDetail] = useDetail();
   const invalidateRepo = useInvalidateRepo();
+  const queryClient = useQueryClient();
+  const callDiscover = useRpc(repoDiscoverRpc);
   const discovery = useGitQuery(repoDiscoverRpc, { cwd: directory, includeParent: true }, { refetchInterval: DISCOVERY_REFRESH_MS, keepPrevious: true });
 
   const data = discovery.data;
@@ -110,8 +114,27 @@ function Repositories({ directory }: { directory: string }) {
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
 
   useCommand(["refresh"], () => {
-    if (selected) void invalidateRepo(selected.root);
-    void discovery.refetch();
+    const discoveryKey = keys.repositories(host.id, directory, { includeParent: true });
+    let refreshedDiscovery = false;
+    let nextSelectedRoot = selected?.root ?? null;
+    void (async () => {
+      try {
+        const fresh = await callDiscover({ cwd: directory, includeParent: true, refresh: true });
+        await queryClient.cancelQueries({ queryKey: discoveryKey, exact: true });
+        refreshedDiscovery = true;
+        queryClient.setQueryData(discoveryKey, fresh);
+        const freshList = view.includeParent && fresh.parent ? [...fresh.repositories, fresh.parent] : fresh.repositories;
+        nextSelectedRoot = (freshList.find((repository) => repository.root === wanted) ?? freshList[0])?.root ?? null;
+      } catch {
+        // fall through to invalidation / refetch
+      } finally {
+        if (nextSelectedRoot) {
+          void invalidateRepo(nextSelectedRoot, refreshedDiscovery ? { skipDiscoveryDirectory: directory } : undefined);
+        } else if (!refreshedDiscovery) {
+          void discovery.refetch();
+        }
+      }
+    })();
   });
 
   const banner =

@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import { useT } from "../../i18n/messages.ts";
+import * as codicon from "../../ui/codicons.ts";
 import { FormDialog } from "../../ui/Dialog.tsx";
 import type { DialogProps } from "../../ui/Dialog.tsx";
 import { T } from "../../ui/Text.tsx";
@@ -28,7 +29,7 @@ export function CheckoutRemoteDialog({ open, onClose, remoteBranch, suggested, o
       open={open}
       onClose={onClose}
       title={t("branch.checkoutDialog.remoteTitle", { ref: remoteBranch })}
-      icon="GitBranch"
+      icon={codicon.gitBranch}
       submitLabel={t("branch.checkoutDialog.remoteSubmit")}
       canSubmit={name !== "" && nameError === null}
       onSubmit={() => onCheckout(name)}

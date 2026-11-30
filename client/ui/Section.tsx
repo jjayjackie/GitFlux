@@ -36,12 +36,43 @@ export interface HeadingProps {
 
 export function Heading({ title, collapsed, onToggle, count, group, onChevron, children, testID }: HeadingProps) {
   const th = useTheme();
-  const style = { flexDirection: "row", alignItems: "center", gap: 4, height: th.row, paddingLeft: group ? 12 : 8, paddingRight: 8 } as const;
+  const style = group
+    ? ({ flexDirection: "row", alignItems: "center", gap: 4, height: th.row, paddingLeft: 12, paddingRight: 8 } as const)
+    : ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        height: th.row,
+        paddingLeft: 8,
+        paddingRight: 8,
+        backgroundColor: th.c.surface1,
+        borderTopWidth: 1,
+        borderBottomWidth: collapsed ? 0 : 1,
+        borderColor: th.c.border,
+      } as const);
   const number =
     count !== undefined ? (
-      <T size={th.small} tone="muted" align="center" style={{ minWidth: 12 }}>
-        {String(count)}
-      </T>
+      group ? (
+        <T size={th.small} tone="muted" align="center" style={{ minWidth: 12 }}>
+          {String(count)}
+        </T>
+      ) : (
+        <View
+          style={{
+            minWidth: 18,
+            height: 16,
+            paddingHorizontal: 5,
+            borderRadius: 8,
+            backgroundColor: th.c.surface2,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <T size={th.small - 1} weight="600" tone="muted" align="center">
+            {String(count)}
+          </T>
+        </View>
+      )
     ) : null;
   if (group)
     return (
@@ -66,7 +97,7 @@ export function Heading({ title, collapsed, onToggle, count, group, onChevron, c
       />
       <View aria-hidden style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4, pointerEvents: "none" }}>
         <Chevron collapsed={collapsed} label={title} />
-        <T size={th.small} weight="600" tone="muted" lines={1} style={{ flex: 1, minWidth: 0, textTransform: "uppercase" }}>
+        <T size={th.small} weight="600" tone="muted" lines={1} style={{ flex: 1, minWidth: 0, textTransform: "uppercase", letterSpacing: 0.4 }}>
           {title}
         </T>
       </View>

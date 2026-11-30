@@ -9,7 +9,7 @@ import type { PluginText } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginCommandCenterItemContribution, PluginSerializableIcon, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
 import { messages } from "./i18n/messages.ts";
 import type { MessageKey } from "./i18n/messages.ts";
-import { GITFLUX_ICON } from "./icon.ts";
+import { GITFLUX_BRANCH_PLUS_ICON, GITFLUX_ICON } from "./icon.ts";
 import { dispatch } from "./state/selectionStore.ts";
 import type { GitCommand } from "./state/selectionStore.ts";
 
@@ -33,8 +33,9 @@ const ITEMS: readonly Item[] = [
   { id: "push", title: "commands.push", icon: "ArrowUpFromLine", keywords: ["git", "push"], command: { type: "push" } },
   { id: "sync", title: "commands.sync", icon: "RefreshCw", keywords: ["git", "sync"], command: { type: "sync" } },
   { id: "commit", title: "commands.commit", icon: "GitCommitHorizontal", keywords: ["git", "commit"], command: { type: "commit" } },
-  { id: "create-branch", title: "commands.createBranch", icon: "GitBranchPlus", keywords: ["git", "branch", "create"], command: { type: "create-branch" } },
-  { id: "switch-branch", title: "commands.switchBranch", icon: "GitBranch", keywords: ["git", "branch", "checkout", "switch"], command: { type: "switch-branch" } },
+  { id: "generate-commit-message", title: "commands.generateCommit", icon: "Sparkles", keywords: ["git", "ai", "commit", "message", "generate"], command: { type: "generate-commit-message" } },
+  { id: "create-branch", title: "commands.createBranch", icon: GITFLUX_BRANCH_PLUS_ICON, keywords: ["git", "branch", "create"], command: { type: "create-branch" } },
+  { id: "switch-branch", title: "commands.switchBranch", icon: GITFLUX_ICON, keywords: ["git", "branch", "checkout", "switch"], command: { type: "switch-branch" } },
   { id: "stash", title: "commands.stash", icon: "Archive", keywords: ["git", "stash"], command: { type: "stash" } },
   { id: "refresh", title: "commands.refresh", icon: "RotateCw", keywords: ["git", "refresh", "reload"], command: { type: "refresh" } },
 ];

@@ -191,7 +191,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - paseo: "0.14.0"
+          - paseo: "0.18.1"
             hosts: 1
           - paseo: latest
             hosts: 1

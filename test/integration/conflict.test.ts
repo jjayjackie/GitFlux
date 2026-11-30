@@ -136,3 +136,36 @@ test("a cherry-pick's and a revert's sides name the commit applied", async (t) =
   const reverted = await sides(second);
   assert.match(reverted.theirsLabel, /^parent of [0-9a-f]{7,} \(two\)$/);
 });
+
+test("conflict.resolve content rejects stale writes when the conflicted file changed on disk", async (t) => {
+  const repo = repository(t);
+  diverged(repo);
+  assert.equal(repo.tryGit("merge", "topic"), false);
+  const initial = await sides(repo);
+  assert.ok(initial.fingerprint && initial.fingerprint.length > 0);
+
+  // External edit changes the conflicted work-tree file after sides() was read.
+  repo.write("a.txt", "external edit\n");
+  const stale = await failure(
+    plugin.call(conflictResolveRpc, {
+      cwd: repo.cwd,
+      path: "a.txt",
+      resolution: "content",
+      content: "panel resolution\n",
+      expectedFingerprint: initial.fingerprint,
+    }),
+  );
+  assert.equal(stale.code, "STALE_STATE");
+
+  // Re-reading yields the updated fingerprint, which succeeds cleanly.
+  const refreshed = await sides(repo);
+  assert.notEqual(refreshed.fingerprint, initial.fingerprint);
+  await plugin.call(conflictResolveRpc, {
+    cwd: repo.cwd,
+    path: "a.txt",
+    resolution: "content",
+    content: "panel resolution\n",
+    expectedFingerprint: refreshed.fingerprint,
+  });
+  assert.equal(repo.git("ls-files", "--unmerged"), "");
+});

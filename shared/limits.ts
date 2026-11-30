@@ -131,3 +131,47 @@ export const CLIENT_TIMEOUT_SLACK_MS = 15_000;
 
 /** How long a write waits for the repository's queue before it fails with REPOSITORY_BUSY. */
 export const LOCK_WAIT_MS = 60_000;
+
+// --- AI commit generation ---------------------------------------------------------
+
+/** Total characters of diff evidence sent to the model across all files. */
+export const AI_DIFF_MAX_CHARS = 48_000;
+
+/** Characters of diff or untracked content included per file before summarizing the tail. */
+export const AI_FILE_MAX_CHARS = 4_000;
+
+/** Maximum files whose full patch hunks are considered before switching to a compact manifest. */
+export const AI_DETAILED_FILES_MAX = 80;
+
+/** Maximum files serialized into the `<changed_files>` manifest of an AI prompt. */
+export const AI_MANIFEST_FILES_MAX = 200;
+
+/** Hard byte ceiling when streaming a single file's patch (guards huge single-line blobs). */
+export const AI_FILE_PATCH_MAX_BYTES = 128 * 1024;
+
+/** Hard ceiling for the complete user prompt handed to Paseo AI. */
+export const AI_USER_PROMPT_MAX_CHARS = 64_000;
+
+/** Maximum concurrent active AI commit generations on one host daemon. */
+export const AI_ACTIVE_JOBS_MAX = 8;
+
+/** Recent commit subjects included as style context for the model. */
+export const AI_RECENT_COMMITS_MAX = 10;
+
+/** Characters allowed in the user's custom prompt injection. */
+export const AI_PROMPT_MAX = 4_000;
+
+/** Maximum length of a generated commit subject line after sanitization. */
+export const AI_SUBJECT_MAX = 120;
+
+/** Deadline for collecting read-only Git diff context before invoking Paseo AI. */
+export const AI_COLLECT_TIMEOUT_MS = 15_000;
+
+/** Deadline for waiting on a Paseo AI background generation turn. */
+export const AI_GENERATE_TIMEOUT_MS = 90_000;
+
+/** Bound on final agent archival cleanup so a stalled archive RPC cannot wedge capacity. */
+export const AI_ARCHIVE_TIMEOUT_MS = 5_000;
+
+/** Bound on shared sandbox workspace provisioning so one hung create cannot poison subsequent generations. */
+export const AI_SANDBOX_PROVISION_TIMEOUT_MS = 10_000;

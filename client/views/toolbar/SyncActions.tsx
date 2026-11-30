@@ -21,6 +21,7 @@ import { gitErrorFrom } from "../../../shared/errors.ts";
 import { remoteFetchRpc } from "../../../shared/rpc/remote.ts";
 import type { Repository } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
+import { useAiSettings } from "../../state/aiPrefs.ts";
 import { startBusy, useBusy } from "../../state/busy.ts";
 import { errorText, firstLine } from "../../state/errors.ts";
 import { useHost } from "../../state/host.ts";
@@ -29,7 +30,7 @@ import { usePrefs } from "../../state/prefs.ts";
 import { watchdogMs } from "../../state/rpc.ts";
 import { useCommand, useDispatch } from "../../state/selection.ts";
 import { useCollapsed } from "../../state/view.ts";
-import { requestCommit } from "../changes/commitRequests.ts";
+import { requestAiGenerate, requestCommit } from "../changes/commitRequests.ts";
 import { useSync } from "./useSync.ts";
 
 export interface SyncActionsProps {
@@ -40,9 +41,10 @@ export function SyncActions({ repository }: SyncActionsProps) {
   const cwd = repository.root;
   const host = useHost();
   const sync = useSync(cwd);
+  const { ai } = useAiSettings();
   const dispatch = useDispatch();
   const [changesFolded, unfoldChanges] = useCollapsed("pane.changes");
-  useCommand(["fetch", "pull", "push", "sync", "commit"], (command) => {
+  useCommand(["fetch", "pull", "push", "sync", "commit", "generate-commit-message"], (command) => {
     switch (command.type) {
       case "fetch":
         void sync.fetch();
@@ -59,6 +61,13 @@ export function SyncActions({ repository }: SyncActionsProps) {
         break;
       case "commit":
         if (!requestCommit(host.id, cwd)) {
+          if (changesFolded) unfoldChanges();
+          dispatch({ type: "show-tab", tab: "changes" });
+        }
+        break;
+      case "generate-commit-message":
+        if (!ai.enabled) return false;
+        if (!requestAiGenerate(host.id, cwd)) {
           if (changesFolded) unfoldChanges();
           dispatch({ type: "show-tab", tab: "changes" });
         }

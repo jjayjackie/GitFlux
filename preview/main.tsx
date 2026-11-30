@@ -6,7 +6,7 @@
 // host id gets its own query cache, settings and daemon-half instance), offline=1, location=workspace|explorer,
 // panel=<id>, screen=settings (settings=<id>), palette=1 (a dev-only Command Center), chrome=0 (hide the preview's bar).
 
-import type { PluginText } from "@getpaseo/plugin";
+import type { PluginText, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import type {
   PluginClientContext,
   PluginCommandCenterItemContribution,
@@ -14,22 +14,27 @@ import type {
   PluginTab,
   PluginWorkspacePanelContribution,
   PluginWorkspacePanelProps,
+  PluginWorkspaceRowBadgeItemContribution,
+  WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import {
   callPluginRpc,
+  createEntityRefs,
   PaseoApiProvider,
   PluginClientStateProvider,
   PluginRpcProvider,
   PluginTranslationProvider,
   PluginTranslationRuntime,
   requirePluginText,
+  subscribePluginRpc,
+  type PluginClientStateSource,
 } from "@getpaseo/plugin/client/host";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Component, useMemo, useState, useSyncExternalStore, type ComponentType, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Pressable, Text, View } from "react-native";
 import contribute from "../index.client.tsx";
-import { createStore, host, invoke, locale, offline, preview, record, theme, unavailablePaseo } from "./host/runtime.ts";
+import { createStore, host, invoke, locale, offline, preview, record, subscribe, theme, unavailablePaseo } from "./host/runtime.ts";
 import { isKnownIcon, PreviewToasts, useToast } from "./host/ui.tsx";
 
 const colors = theme.colors;
@@ -50,29 +55,52 @@ function setLocale(value: string) {
 // --- the workspace -------------------------------------------------------------------------------------------------
 
 const WORKSPACE_ID = "preview-workspace";
+const refs = createEntityRefs();
 const directory = preview.cwd;
 const folderName = directory ? (directory.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? directory) : "";
-const workspace = directory
+const workspace: PluginWorkspaceSnapshot | null = directory
   ? {
+      ref: refs.workspace(host.id, WORKSPACE_ID),
+      hostId: host.id,
+      project: refs.project(host.id, "preview-project"),
+      pinnedAt: null,
+      labels: [],
+      background: false,
+      branch: null,
+      createdAt: null,
+      lastPromptAt: null,
+      parentAgent: null,
+      parentWorkspace: null,
+      indicator: "done",
+      indicatorLabel: null,
       id: WORKSPACE_ID,
       projectId: "preview-project",
       projectDisplayName: folderName,
       projectRootPath: directory,
       directory,
-      projectKind: "git" as const,
-      kind: "local_checkout" as const,
+      projectKind: "git",
+      kind: "local_checkout",
       name: folderName,
       title: null,
-      status: "done" as const,
+      status: "done",
       statusEnteredAt: null,
       archivingAt: null,
       diffStat: null,
     }
   : null;
-const clientState = {
+const clientSnapshot = {
+  workspaces: workspace ? [workspace] : [],
+  agents: [],
+  projects: [],
+  terminals: [],
+};
+const clientState: PluginClientStateSource = {
   subscribe: () => () => {},
-  getWorkspace: (id: string) => (id === WORKSPACE_ID ? workspace : null),
+  getWorkspace: (id: string | WorkspaceRef) => ((typeof id === "string" ? id : id.id) === WORKSPACE_ID ? workspace : null),
   getAgent: () => null,
+  getProject: () => null,
+  getTerminal: () => null,
+  getSnapshot: () => clientSnapshot,
 };
 
 // --- what the entry registers --------------------------------------------------------------------------------------
@@ -81,6 +109,7 @@ type PreviewView = { kind: "panel"; id: string; location: "workspace" | "explore
 const panels = new Map<string, PluginWorkspacePanelContribution<PluginText>>();
 const settingsScreens = new Map<string, PluginSettingsScreenContribution<PluginText>>();
 const commands = new Map<string, PluginCommandCenterItemContribution<PluginText>>();
+const workspaceRowBadges = new Map<string, PluginWorkspaceRowBadgeItemContribution<PluginText>>();
 const view = createStore<PreviewView>(preview.screen === "settings" ? { kind: "settings", id: preview.settingsId } : { kind: "panel", id: preview.panelId ?? "gitflux", location: preview.location });
 
 function note(method: string, args: unknown[]) {
@@ -101,6 +130,7 @@ function checkContribution(kind: string, contribution: { id: string; title: unkn
 const capabilities = {
   paseo: unavailablePaseo as PluginClientContext["paseo"],
   rpc: ((contract, input) => callPluginRpc(contract, invoke, input)) as PluginClientContext["rpc"],
+  composers: () => [],
   openScreen(input: unknown) {
     note("openScreen", [input]);
     throw new Error("openScreen is not available in the preview: the plugin registers no screens");
@@ -118,12 +148,19 @@ const capabilities = {
 const implemented = {
   ...capabilities,
   i18n: runtime,
+  subscribe: ((contract, input, onEvent, options) => subscribePluginRpc(contract, subscribe, input, onEvent, options)) as PluginClientContext["subscribe"],
   addWorkspacePanel(contribution: PluginWorkspacePanelContribution<PluginText>) {
     note("addWorkspacePanel", [contribution.id]);
     checkContribution("Workspace panel", contribution, panels);
     if (contribution.context === "agent") throw new Error(`Workspace panel ${contribution.id}: agent panels are not supported by the preview`);
     panels.set(contribution.id, contribution);
     return () => void panels.delete(contribution.id);
+  },
+  addWorkspaceRowBadgeItem(contribution: PluginWorkspaceRowBadgeItemContribution<PluginText>) {
+    note("addWorkspaceRowBadgeItem", [contribution.id]);
+    checkContribution("Workspace row badge", contribution, workspaceRowBadges);
+    workspaceRowBadges.set(contribution.id, contribution);
+    return () => void workspaceRowBadges.delete(contribution.id);
   },
   addSettingsScreen(contribution: PluginSettingsScreenContribution<PluginText>) {
     note("addSettingsScreen", [contribution.id]);
@@ -173,7 +210,12 @@ window.__preview = {
   record,
   setOffline: (value) => offline.set(value),
   setLocale,
-  registered: { panels: [...panels.keys()], settingsScreens: [...settingsScreens.keys()], commands: [...commands.keys()] },
+  registered: {
+    panels: [...panels.keys()],
+    settingsScreens: [...settingsScreens.keys()],
+    commands: [...commands.keys()],
+    workspaceRowBadges: [...workspaceRowBadges.keys()],
+  },
 };
 
 // --- per-host query caches -----------------------------------------------------------------------------------------
@@ -247,7 +289,7 @@ function Providers({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClientFor(host.id)}>
       <PaseoApiProvider paseo={unavailablePaseo as PluginClientContext["paseo"]}>
-        <PluginRpcProvider invoke={invoke}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
           <PluginTranslationProvider runtime={runtime}>
             <PluginClientStateProvider source={clientState}>{children}</PluginClientStateProvider>
           </PluginTranslationProvider>

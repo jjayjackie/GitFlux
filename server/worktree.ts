@@ -18,17 +18,23 @@ import { mapLimit, type GitTools } from "./core/exec.ts";
 import { handle, type HandlerContext, type Registrar, type ServerDeps } from "./core/handler.ts";
 import { requireSwitch, snapshot } from "./core/safety.ts";
 import { assertRefName, assertRevision, realOrSelf, repoDirs, samePathText, withinReal } from "./core/validate.ts";
-import { parseWorktrees, type WorktreeRecord } from "./repo.ts";
+import { invalidateDiscoveryTopology, parseWorktrees, type WorktreeRecord } from "./repo.ts";
 
 export function register(server: Registrar, deps: ServerDeps): void {
   handle(server, deps, worktreeListRpc, { kind: "read" }, (_input, ctx) => list(ctx));
-  handle(server, deps, worktreeAddRpc, { kind: "write", index: false }, (input, ctx) => add(ctx, input));
+  handle(server, deps, worktreeAddRpc, { kind: "write", index: false }, async (input, ctx) => {
+    const out = await add(ctx, input);
+    invalidateDiscoveryTopology();
+    return out;
+  });
   handle(server, deps, worktreeRemoveRpc, { kind: "write", index: false }, async (input, ctx) => {
     await remove(ctx, input.path, input.force);
+    invalidateDiscoveryTopology();
     return {};
   });
   handle(server, deps, worktreePruneRpc, { kind: "write", index: false }, async (_input, ctx) => {
     await ctx.git(["worktree", "prune"]);
+    invalidateDiscoveryTopology();
     return {};
   });
 }

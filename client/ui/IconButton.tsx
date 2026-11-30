@@ -9,7 +9,7 @@
 import { forwardRef } from "react";
 import type { ForwardedRef } from "react";
 import { Pressable } from "react-native";
-import type { View } from "react-native";
+import type { PressableStateCallbackType, View } from "react-native";
 import { useHint } from "./floating/Tooltip.tsx";
 import { Glyph } from "./Glyph.tsx";
 import type { IconSource } from "./Glyph.tsx";
@@ -56,11 +56,11 @@ function IconButtonBase({ icon, label, hint, onPress, onLongPress, disabled, rea
       // Not the disabled prop: that would switch off hovering, and the hint that says why with it.
       onPress={disabled ? undefined : onPress}
       onLongPress={disabled ? undefined : onLongPress}
-      style={({ pressed }) => ({
+      style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
         padding: th.compact ? 6 : 3,
         borderRadius: th.radius.sm,
-        opacity: disabled ? 0.4 : pressed ? 0.6 : 1,
-        backgroundColor: toggled ? th.c.surface2 : undefined,
+        opacity: disabled ? 0.4 : pressed ? 0.65 : 1,
+        backgroundColor: toggled ? th.c.surface2 : !disabled && hovered ? th.hover : undefined,
       })}
     >
       <Glyph icon={icon} size={size} color={color ?? (danger ? th.c.statusDanger : undefined)} />

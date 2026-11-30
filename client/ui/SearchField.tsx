@@ -38,6 +38,7 @@ function SearchFieldBase({ label, value, onChange, onSubmit, placeholder, deboun
   const th = useTheme();
   const { t } = useT();
   const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const latest = useRef(onChange);
   latest.current = onChange;
@@ -67,19 +68,21 @@ function SearchFieldBase({ label, value, onChange, onSubmit, placeholder, deboun
           paddingRight: 2,
           borderRadius: th.radius.md,
           borderWidth: 1,
-          borderColor: th.c.border,
+          borderColor: focused ? th.c.accent : th.c.border,
           backgroundColor: th.c.surface2,
         },
         style,
       ]}
     >
-      <Glyph icon="Search" size={th.icon - 3} />
+      <Glyph icon="Search" size={th.icon - 3} color={focused ? th.c.accent : undefined} />
       <TextInput
         ref={ref}
         accessibilityLabel={label}
         testID={testID}
         value={draft}
         onChangeText={change}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         onSubmitEditing={() => {
           now(draft);
           onSubmit?.(draft);

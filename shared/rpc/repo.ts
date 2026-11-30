@@ -16,6 +16,7 @@ export const repoDiscoverRpc = defineRpc({
   input: z.object({
     cwd: cwdSchema,
     includeParent: z.boolean().default(true), // look above the folder for a repository that encloses it, offered as `parent`
+    refresh: z.boolean().optional(), // bypass the folder-topology cache and rescan nested repositories immediately
   }),
   output: z.object({
     repositories: z.array(repositorySchema),
