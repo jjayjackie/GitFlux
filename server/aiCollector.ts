@@ -498,6 +498,7 @@ const OPEN_NOFOLLOW_FLAGS =
 type VerifiedOpenResult =
   | { kind: "file"; fd: FileHandle; stat: Stats; abs: string }
   | { kind: "symlink"; abs: string }
+  | { kind: "directory"; abs: string }
   | { kind: "outside" }
   | { kind: "missing" }
   | { kind: "unreadable" }
@@ -524,6 +525,7 @@ async function openVerifiedRegularFile(cwd: string, repoPath: string): Promise<V
     return { kind: "unreadable" };
   }
   if (before.isSymbolicLink()) return { kind: "symlink", abs };
+  if (before.isDirectory()) return { kind: "directory", abs };
   if (!before.isFile()) return { kind: "other" };
 
   let fd: FileHandle | undefined;
@@ -816,6 +818,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
     if (opened.kind === "missing") return "missing";
+    if (opened.kind === "directory") return "dir";
     if (opened.kind === "symlink") {
       try {
         const target = await readlink(opened.abs);
