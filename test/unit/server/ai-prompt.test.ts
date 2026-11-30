@@ -13,7 +13,7 @@ import {
   sanitizeCustomPrompt,
 } from "../../../server/aiPrompt.ts";
 import { GitError } from "../../../server/core/errors.ts";
-import { redactContent } from "../../../server/core/sanitize.ts";
+import { redactContent, redactFileLines } from "../../../server/core/sanitize.ts";
 
 test("system prompt forbids tool calls, isolates untrusted data, and demands JSON", () => {
   assert.match(BASE_COMMIT_SYSTEM_PROMPT, /Do NOT invoke any tools/i);
@@ -257,6 +257,69 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(diffOut.includes("clipped-diff-block-secret"), false);
   assert.ok(diffOut.includes("+  normal_key: visible-value"));
   assert.equal(redactContent(diffOut), diffOut, "unified diff multiline redaction must be idempotent");
+
+  // YAML 1.2.2 plain-scalar continuation across blank lines, YAML tagged/anchored closed quoted values,
+  // unquoted bang-prefixed password at EOL, linear-time adversarial tags, and 1-to-1 line-preserving redactFileLines.
+  const yamlSpecials = [
+    "app:",
+    "  client_secret: plain-line-one-secret",
+    "",
+    "    plain-line-after-blank-secret",
+    "  public_after_plain: stay-visible-1",
+    "  api_key:",
+    "",
+    "    empty-key-after-blank-secret",
+    "  public_after_empty: stay-visible-2",
+    '  signing_secret: !!str "tagged-closed-double-secret"',
+    "  webhook_secret: &anchor1 'anchored-closed-single-secret'",
+    '  jwt_secret: !custom &anchor2 "multi-prop-quoted-secret"',
+    "  master_secret: !!str tagged-unquoted-secret-999",
+    "  password: !BangPrefixedSecret99!",
+    "  public_final: stay-visible-3",
+  ].join("\n");
+  const specialsOut = redactContent(yamlSpecials);
+  for (const leaked of [
+    "plain-line-one-secret",
+    "plain-line-after-blank-secret",
+    "empty-key-after-blank-secret",
+    "tagged-closed-double-secret",
+    "anchored-closed-single-secret",
+    "multi-prop-quoted-secret",
+    "tagged-unquoted-secret-999",
+    "BangPrefixedSecret99",
+  ]) {
+    assert.equal(specialsOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${specialsOut}`);
+  }
+  assert.ok(specialsOut.includes("public_after_plain: stay-visible-1"));
+  assert.ok(specialsOut.includes("public_after_empty: stay-visible-2"));
+  assert.ok(specialsOut.includes("public_final: stay-visible-3"));
+  assert.equal(redactContent(specialsOut), specialsOut, "YAML blank-line and tag/anchor redaction must be idempotent");
+
+  // Adversarial repeated YAML tag/anchor tokens must finish linearly without regex backtracking stalls.
+  const t0 = Date.now();
+  const adversarial = `client_secret: ${"!a ".repeat(2_000)}not-closed`;
+  redactContent(adversarial);
+  assert.ok(Date.now() - t0 < 1_000, "YAML tag scanner must stay strictly linear on adversarial input");
+
+  // redactFileLines preserves exact 1-to-1 line count across PEM blocks and multiline YAML scalars.
+  const fileLines = [
+    "header: ok",
+    `${"-".repeat(5)}BEGIN PRIVATE KEY${"-".repeat(5)}`,
+    "MIIEowIBAAKCAQEAline1",
+    "MIIEowIBAAKCAQEAline2",
+    `${"-".repeat(5)}END PRIVATE KEY${"-".repeat(5)}`,
+    "client_secret: |-",
+    "  line-a-secret",
+    "  line-b-secret",
+    "footer: keep",
+  ];
+  const redactedLines = redactFileLines(fileLines);
+  assert.equal(redactedLines.length, fileLines.length);
+  assert.equal(redactedLines[0], "header: ok");
+  assert.equal(redactedLines[2]?.includes("MIIE"), false);
+  assert.equal(redactedLines[6]?.includes("line-a-secret"), false);
+  assert.equal(redactedLines[7]?.includes("line-b-secret"), false);
+  assert.equal(redactedLines[8], "footer: keep");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

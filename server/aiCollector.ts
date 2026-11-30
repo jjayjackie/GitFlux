@@ -26,7 +26,7 @@ import type { AiCommitScope } from "../shared/settings.ts";
 import type { PromptFileEntry } from "./aiPrompt.ts";
 import { GitError, isGitError } from "./core/errors.ts";
 import type { GitTools } from "./core/exec.ts";
-import { redactContent } from "./core/sanitize.ts";
+import { redactContent, redactFileLines } from "./core/sanitize.ts";
 import { resolveInside } from "./core/validate.ts";
 import { parseStatusRecords, readPorcelain } from "./repo.ts";
 
@@ -179,13 +179,205 @@ function clipRedactedText(rawText: string, cap: number): { text: string; clipped
   return { text: redactContent(bounded), clipped: true };
 }
 
+type DiffSideSpec = { kind: "empty" } | { kind: "revision"; rev: string } | { kind: "worktree" };
+
+const DIFF_CONTEXT_SCAN_MAX_BYTES = 256 * 1024;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+interface ScannedSide {
+  rawLines: string[];
+  redactedLines: string[];
+  verifiedLineCount: number;
+  failed: boolean;
+}
+
 /**
- * Streams a single tracked file's patch from Git, stopping once we have read enough lines past `charCap` to redact
- * credentials safely before clipping, so oversized diffs never hit OUTPUT_TOO_LARGE or leak partial credentials.
+ * Reads one side of a tracked diff from line 1 up to `DIFF_CONTEXT_SCAN_MAX_BYTES` and runs full-file
+ * line-preserving redaction (`redactFileLines`) independently of the other side, so edits far below a multiline
+ * credential header or edits to closing quotes can never lose parser context.
+ */
+async function scanDiffSide(
+  tools: GitTools,
+  side: DiffSideSpec,
+  repoPath: string,
+  remainingMs: () => number,
+  signal?: AbortSignal,
+): Promise<ScannedSide> {
+  if (side.kind === "empty") {
+    return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: false };
+  }
+  if (side.kind === "worktree") {
+    const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
+    if (opened.kind === "missing") {
+      return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: false };
+    }
+    if (opened.kind === "symlink") {
+      const target = await readlink(opened.abs).catch(() => null);
+      if (target === null) return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
+      const rawLines = [target];
+      return { rawLines, redactedLines: redactFileLines(rawLines), verifiedLineCount: 1, failed: false };
+    }
+    if (opened.kind !== "file") {
+      return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
+    }
+    const { fd, stat: info } = opened;
+    try {
+      const complete = info.size <= DIFF_CONTEXT_SCAN_MAX_BYTES;
+      const toRead = Math.min(info.size, DIFF_CONTEXT_SCAN_MAX_BYTES);
+      const buf = Buffer.alloc(toRead);
+      let offset = 0;
+      while (offset < toRead) {
+        const { bytesRead } = await fd.read(buf, offset, toRead - offset, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      const text = buf.subarray(0, offset).toString("utf8");
+      const rawLines = text === "" ? [] : text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+      const redactedLines = redactFileLines(rawLines);
+      const verifiedLineCount = complete ? rawLines.length : Math.max(0, rawLines.length - 1);
+      return { rawLines, redactedLines, verifiedLineCount, failed: false };
+    } catch {
+      return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
+    } finally {
+      await fd.close().catch(() => {});
+    }
+  }
+
+  const rawLines: string[] = [];
+  let totalBytes = 0;
+  try {
+    await tools.stream(["cat-file", "blob", `${side.rev}:${repoPath}`], {
+      kind: "read",
+      delimiter: "\n",
+      timeoutMs: remainingMs(),
+      maxBytes: DIFF_CONTEXT_SCAN_MAX_BYTES + 64 * 1024,
+      signal,
+      onRecord: (rawLine) => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+        if (totalBytes + lineBytes > DIFF_CONTEXT_SCAN_MAX_BYTES) {
+          return false;
+        }
+        rawLines.push(line);
+        totalBytes += lineBytes;
+        return true;
+      },
+    });
+  } catch (error) {
+    if (!isGitError(error) || error.code !== "OUTPUT_TOO_LARGE") {
+      return { rawLines: [], redactedLines: [], verifiedLineCount: 0, failed: true };
+    }
+  }
+  const redactedLines = redactFileLines(rawLines);
+  return { rawLines, redactedLines, verifiedLineCount: rawLines.length, failed: false };
+}
+
+/**
+ * Rebuilds unified diff hunks strictly from independently redacted old-side and new-side full-file scans.
+ * Any hunk whose old/new context cannot be established within budget (or whose lines drifted concurrently)
+ * is omitted fail-closed, and hunk header function-context suffixes after the closing `@@` are stripped.
+ */
+function redactUnifiedDiffWithSides(
+  diffLines: readonly string[],
+  oldSide: ScannedSide,
+  newSide: ScannedSide,
+): { lines: string[]; omittedHunk: boolean } {
+  const out: string[] = [];
+  let omittedHunk = false;
+  let i = 0;
+
+  while (i < diffLines.length && !diffLines[i]!.startsWith("@@ ")) {
+    out.push(redactContent(diffLines[i]!));
+    i += 1;
+  }
+
+  while (i < diffLines.length) {
+    const header = diffLines[i]!;
+    i += 1;
+    const bodyStart = i;
+    while (i < diffLines.length && !diffLines[i]!.startsWith("@@ ")) {
+      i += 1;
+    }
+    const hunkBody = diffLines.slice(bodyStart, i);
+    const match = HUNK_HEADER_RE.exec(header);
+    if (!match) {
+      omittedHunk = true;
+      out.push("... [hunk omitted: context exceeds redaction budget]");
+      continue;
+    }
+    const safeHeader = `@@ -${match[1]!}${match[2] !== undefined ? `,${match[2]}` : ""} +${match[3]!}${match[4] !== undefined ? `,${match[4]}` : ""} @@`;
+    let oldLine = Number(match[1]!);
+    let newLine = Number(match[3]!);
+    let verified = true;
+    const safeBody: string[] = [];
+
+    for (const line of hunkBody) {
+      if (line.startsWith("\\")) {
+        safeBody.push(line);
+        continue;
+      }
+      if (line.startsWith("-")) {
+        const raw = line.slice(1);
+        if (oldSide.failed || oldLine < 1 || oldLine > oldSide.verifiedLineCount || oldSide.rawLines[oldLine - 1] !== raw) {
+          verified = false;
+          break;
+        }
+        safeBody.push(`-${oldSide.redactedLines[oldLine - 1]!}`);
+        oldLine += 1;
+      } else if (line.startsWith("+")) {
+        const raw = line.slice(1);
+        if (newSide.failed || newLine < 1 || newLine > newSide.verifiedLineCount || newSide.rawLines[newLine - 1] !== raw) {
+          verified = false;
+          break;
+        }
+        safeBody.push(`+${newSide.redactedLines[newLine - 1]!}`);
+        newLine += 1;
+      } else if (line.startsWith(" ")) {
+        const raw = line.slice(1);
+        if (
+          oldSide.failed ||
+          newSide.failed ||
+          oldLine < 1 ||
+          newLine < 1 ||
+          oldLine > oldSide.verifiedLineCount ||
+          newLine > newSide.verifiedLineCount ||
+          oldSide.rawLines[oldLine - 1] !== raw ||
+          newSide.rawLines[newLine - 1] !== raw
+        ) {
+          verified = false;
+          break;
+        }
+        const oldRed = oldSide.redactedLines[oldLine - 1]!;
+        const newRed = newSide.redactedLines[newLine - 1]!;
+        const chosen = oldRed !== raw && newRed === raw ? oldRed : newRed;
+        safeBody.push(` ${chosen}`);
+        oldLine += 1;
+        newLine += 1;
+      } else {
+        verified = false;
+        break;
+      }
+    }
+
+    if (verified) {
+      out.push(safeHeader, ...safeBody);
+    } else {
+      omittedHunk = true;
+      out.push("... [hunk omitted: context exceeds redaction budget]");
+    }
+  }
+
+  return { lines: out, omittedHunk };
+}
+
+/**
+ * Streams a single tracked file's patch from Git, independently scans both diff sides from line 1 to determine
+ * full-file sensitive ranges (omitting hunks whose context exceeds budget), and clips safely to `charCap`.
  */
 async function streamFilePatch(
   tools: GitTools,
   diffBaseArgs: readonly string[],
+  diffSides: { oldSide: DiffSideSpec; newSide: DiffSideSpec },
   entry: DiffEntry,
   charCap: number,
   remainingMs: () => number,
@@ -225,10 +417,26 @@ async function streamFilePatch(
       throw error;
     }
   }
-  const joined = lines.join("\n").trimEnd();
-  if (!joined) return { text: "", truncated: clipped };
-  const result = clipRedactedText(joined, charCap);
-  return { text: result.text, truncated: clipped || result.clipped };
+  if (lines.length === 0) return { text: "", truncated: clipped };
+
+  let safeText: string;
+  let omittedHunk = false;
+  if (lines.some((line) => line.startsWith("@@ "))) {
+    const effectiveOldSide: DiffSideSpec = entry.status === "A" ? { kind: "empty" } : diffSides.oldSide;
+    const effectiveNewSide: DiffSideSpec = entry.status === "D" ? { kind: "empty" } : diffSides.newSide;
+    const [oldScanned, newScanned] = await Promise.all([
+      scanDiffSide(tools, effectiveOldSide, entry.from ?? entry.path, remainingMs, signal),
+      scanDiffSide(tools, effectiveNewSide, entry.path, remainingMs, signal),
+    ]);
+    const rebuilt = redactUnifiedDiffWithSides(lines, oldScanned, newScanned);
+    omittedHunk = rebuilt.omittedHunk;
+    safeText = rebuilt.lines.join("\n").trimEnd();
+  } else {
+    safeText = lines.map((line) => redactContent(line)).join("\n").trimEnd();
+  }
+  if (!safeText) return { text: "", truncated: clipped || omittedHunk };
+  const result = clipRedactedText(safeText, charCap);
+  return { text: result.text, truncated: clipped || omittedHunk || result.clipped };
 }
 
 const OPEN_NOFOLLOW_FLAGS =
@@ -414,6 +622,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
 
   let previousCommitMessage: string | null = null;
   let diffBaseArgs: string[] = [];
+  let diffSides: { oldSide: DiffSideSpec; newSide: DiffSideSpec } = { oldSide: { kind: "empty" }, newSide: { kind: "worktree" } };
   let includeUntracked = false;
 
   if (resolvedScope === "amend") {
@@ -423,27 +632,38 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     previousCommitMessage = redactContent((await runRead(["log", "-1", "--format=%B", "HEAD", "--"])).stdout.trim().slice(0, MESSAGE_MAX));
     const parentHash = (await runRead(["rev-parse", "--verify", "--quiet", "HEAD^1"], [1])).stdout.trim();
     const base = parentHash || (await getEmptyTree());
+    const amendOldSide: DiffSideSpec = parentHash ? { kind: "revision", rev: parentHash } : { kind: "empty" };
     if (stagedCount > 0) {
       diffBaseArgs = ["diff", "--cached", ...SAFE_DIFF_FLAGS, base];
+      diffSides = { oldSide: amendOldSide, newSide: { kind: "revision", rev: "" } };
     } else if (options.scope === "all" && (unstagedCount > 0 || untrackedCount > 0)) {
       diffBaseArgs = ["diff", ...SAFE_DIFF_FLAGS, base];
+      diffSides = { oldSide: amendOldSide, newSide: { kind: "worktree" } };
       includeUntracked = true;
     } else {
       diffBaseArgs = ["diff", ...SAFE_DIFF_FLAGS, base, "HEAD"];
+      diffSides = { oldSide: amendOldSide, newSide: { kind: "revision", rev: "HEAD" } };
     }
   } else if (resolvedScope === "staged") {
     if (status.head === null) {
       diffBaseArgs = ["diff", "--cached", ...SAFE_DIFF_FLAGS, await getEmptyTree()];
+      diffSides = { oldSide: { kind: "empty" }, newSide: { kind: "revision", rev: "" } };
     } else {
       diffBaseArgs = ["diff", "--cached", ...SAFE_DIFF_FLAGS];
+      diffSides = { oldSide: { kind: "revision", rev: "HEAD" }, newSide: { kind: "revision", rev: "" } };
     }
   } else if (resolvedScope === "unstaged") {
     diffBaseArgs = ["diff", ...SAFE_DIFF_FLAGS];
+    diffSides = { oldSide: { kind: "revision", rev: "" }, newSide: { kind: "worktree" } };
     includeUntracked = true;
   } else {
     // "all": single diff against HEAD (or empty tree) avoids double-counting files that are both staged and modified.
     const base = status.head ?? (await getEmptyTree());
     diffBaseArgs = ["diff", ...SAFE_DIFF_FLAGS, base];
+    diffSides = {
+      oldSide: status.head ? { kind: "revision", rev: status.head } : { kind: "empty" },
+      newSide: { kind: "worktree" },
+    };
     includeUntracked = true;
   }
 
@@ -680,7 +900,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
           continue;
         }
         const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
-        const streamed = await streamFilePatch(tools, diffBaseArgs, entry, cap, remainingMs, signal);
+        const streamed = await streamFilePatch(tools, diffBaseArgs, diffSides, entry, cap, remainingMs, signal);
         if (streamed.truncated) truncated = true;
         if (!streamed.text) {
           if ((entry.additions ?? 0) > 0 || (entry.deletions ?? 0) > 0) {

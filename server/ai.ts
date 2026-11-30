@@ -250,16 +250,17 @@ async function readProviderConfigMap(paseo: ServerPaseoApi | undefined): Promise
     const res = await configApi.get();
     if (!isPlainObject(res) || !isPlainObject(res.config)) return unverified;
     const raw = res.config;
-    if (raw.providerOverrides !== undefined && !isPlainObject(raw.providerOverrides)) return unverified;
-    if (raw.providers !== undefined && !isPlainObject(raw.providers)) return unverified;
+    const hasOverrides = isPlainObject(raw.providerOverrides);
+    const hasProviders = isPlainObject(raw.providers);
+    // Require at least one recognized provider map (`providers` per Paseo 0.18.1 wire schema or `providerOverrides`)
+    // so an empty/unexpected `{ config: {} }` response never silently marks built-in Claude verified.
+    if (!hasOverrides && !hasProviders) return unverified;
+    if (raw.providerOverrides !== undefined && !hasOverrides) return unverified;
+    if (raw.providers !== undefined && !hasProviders) return unverified;
     return {
       verified: true,
-      providerOverrides: isPlainObject(raw.providerOverrides)
-        ? (raw.providerOverrides as Record<string, ProviderConfigSpec>)
-        : {},
-      providers: isPlainObject(raw.providers)
-        ? (raw.providers as Record<string, ProviderConfigSpec>)
-        : {},
+      providerOverrides: hasOverrides ? (raw.providerOverrides as Record<string, ProviderConfigSpec>) : {},
+      providers: hasProviders ? (raw.providers as Record<string, ProviderConfigSpec>) : {},
     };
   } catch {
     return unverified;
@@ -684,6 +685,7 @@ async function buildRestrictedAgentConfig(
 const SANDBOX_WORKSPACE_METADATA_KEY = "gitflux.aiSandbox";
 const SANDBOX_LIST_PAGE_LIMIT = 200;
 const SANDBOX_LIST_MAX_PAGES = 25;
+const SANDBOX_MAX_OUTSTANDING_CREATES = 3;
 
 interface SandboxWorkspaceState {
   id?: string;
@@ -691,6 +693,7 @@ interface SandboxWorkspaceState {
   pending?: Promise<string>;
   pendingDir?: string;
   epoch: number;
+  outstandingCreates: number;
 }
 
 const sandboxWorkspaces = new WeakMap<object, SandboxWorkspaceState>();
@@ -859,7 +862,7 @@ async function ensureSandboxWorkspace(
 
   let state = sandboxWorkspaces.get(paseo);
   if (!state) {
-    state = { epoch: 0 };
+    state = { epoch: 0, outstandingCreates: 0 };
     sandboxWorkspaces.set(paseo, state);
   }
   if (state.id && state.dir === sandboxDir) return state.id;
@@ -879,20 +882,40 @@ async function ensureSandboxWorkspace(
     } catch {
       // fall through to creating the owned sandbox workspace
     }
-    const createWs = paseo.workspaces.create({
-      source: { kind: "directory", path: sandboxDir },
-      background: true,
-      title: "GitFlux AI Sandbox",
-      idempotencyKey: nextSandboxIdempotencyKey(),
-      metadata: { [SANDBOX_WORKSPACE_METADATA_KEY]: true },
-    });
-    // Reconcile even if the outer provisioning race times out: adopts the first winner or archives any late duplicate.
-    const settled = createWs.then((created) => {
-      if (!created?.id) {
-        throw new GitError("AI_UNAVAILABLE", "Paseo did not return an ID for the isolated GitFlux AI sandbox workspace");
-      }
-      return reconcileSandboxWorkspace(paseo, state, created.id, sandboxDir, provisionEpoch);
-    });
+    if (state.outstandingCreates >= SANDBOX_MAX_OUTSTANDING_CREATES) {
+      throw new GitError(
+        "AI_UNAVAILABLE",
+        "Too many unresolved Paseo sandbox workspace creations are still in flight on this host; wait for the daemon to recover and try again",
+      );
+    }
+    state.outstandingCreates += 1;
+    let createWs: Promise<{ id?: string }>;
+    try {
+      createWs = Promise.resolve(
+        paseo.workspaces.create({
+          source: { kind: "directory", path: sandboxDir },
+          background: true,
+          title: "GitFlux AI Sandbox",
+          idempotencyKey: nextSandboxIdempotencyKey(),
+          metadata: { [SANDBOX_WORKSPACE_METADATA_KEY]: true },
+        }),
+      );
+    } catch (error) {
+      state.outstandingCreates = Math.max(0, state.outstandingCreates - 1);
+      throw error;
+    }
+    // Reconcile even if the outer provisioning race times out: adopts the first winner or archives any late duplicate,
+    // and always releases the outstanding-create slot once Paseo settles.
+    const settled = createWs
+      .then((created) => {
+        if (!created?.id) {
+          throw new GitError("AI_UNAVAILABLE", "Paseo did not return an ID for the isolated GitFlux AI sandbox workspace");
+        }
+        return reconcileSandboxWorkspace(paseo, state, created.id, sandboxDir, provisionEpoch);
+      })
+      .finally(() => {
+        state.outstandingCreates = Math.max(0, state.outstandingCreates - 1);
+      });
     settled.catch(() => {});
     return settled;
   })();

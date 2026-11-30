@@ -57,6 +57,8 @@ const PEM_UNTERMINATED = new RegExp(
   `${PEM_EDGE}BEGIN [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}[\\s\\S]*$`,
   "g",
 );
+const PEM_BEGIN_LINE = new RegExp(`${PEM_EDGE}BEGIN [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}`);
+const PEM_END_LINE = new RegExp(`${PEM_EDGE}END [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}`);
 const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{35}\b/g;
 const STRIPE_KEY = /\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g;
@@ -67,21 +69,12 @@ const SECRET_FIELD_NAME =
   "(?:(?:access|auth|private|refresh|id|api|client|signing|webhook|session|csrf|jwt|encryption|master|db|database)[_-]?)?(?:token|password|passwd|pwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|credential|dsn|connection[_-]?string)";
 
 const SECRET_ASSIGNMENT_PREFIX = `(["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*[:=][ \\t]*)`;
-const YAML_TAG_PREFIX = "(?:(?:!![^\\s]+|![^\\s]*|&[^\\s]+)[ \\t]+)*";
-
-const YAML_BLOCK_SECRET_LINE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*:[ \\t]*${YAML_TAG_PREFIX})([|>](?:[+-][1-9]?|[1-9][+-]?)?)(?:[ \\t]+#.*)?[ \\t]*$`,
+const SECRET_ASSIGNMENT_RE = new RegExp(SECRET_ASSIGNMENT_PREFIX, "gi");
+const YAML_KEY_PREFIX_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)?["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*:[ \\t]*)`,
   "i",
 );
-const YAML_EMPTY_SECRET_LINE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*:[ \\t]*${YAML_TAG_PREFIX})(?:#.*)?$`,
-  "i",
-);
-const YAML_PLAIN_SECRET_LINE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?["'\`]?\\b${SECRET_FIELD_NAME}\\b["'\`]?[ \\t]*:[ \\t]*${YAML_TAG_PREFIX})([^\\s#"'\`,;{}[\\]()<>|>][^\\r\\n]*)$`,
-  "i",
-);
-const SECRET_QUOTED_START = new RegExp(`${SECRET_ASSIGNMENT_PREFIX}${YAML_TAG_PREFIX}("""|'''|"|'|\`)`, "gi");
+const YAML_BLOCK_HEADER_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$/;
 const YAML_MAPPING_KEY_LINE = /^[ \t]*(?:-[ \t]+)?(?:["'`][^"'`\r\n]+["'`]|[A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]|$)/;
 const DIFF_HEADER_LINE = /^(?:diff --git |index |--- |\+\+\+ |@@ |\\ No newline)/;
 
@@ -111,6 +104,61 @@ function yamlKeyIndent(body: string): number {
   const dash = /^-[ \t]+/.exec(rest);
   if (!dash) return lead.width;
   return lead.width + indentInfo(dash[0].replace("-", " ")).width;
+}
+
+/**
+ * Forward-only O(n) scan over optional YAML node properties (tags like `!!str`, `!secret`, `!<tag:...>`,
+ * anchors `&name`) and horizontal whitespace. Strictly linear — zero regex backtracking.
+ * Only consumes a `!tag` / `&anchor` token when followed by whitespace and another token on the same line
+ * (or when `allowTrailingProperty` is true and a standard YAML tag/anchor ends the line before an indented value),
+ * so an unquoted password like `!SuperSecret99!` at end-of-line is never mistaken for an empty tag.
+ */
+function skipYamlNodeProperties(
+  text: string,
+  start: number,
+  allowTrailingProperty: boolean,
+): { pos: number; sawProperty: boolean } {
+  let pos = start;
+  let sawProperty = false;
+  while (pos < text.length) {
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos++;
+    if (pos >= text.length) break;
+    const ch = text[pos];
+    if (ch !== "!" && ch !== "&") break;
+    let end = pos + 1;
+    while (end < text.length && text[end] !== " " && text[end] !== "\t" && text[end] !== "\r" && text[end] !== "\n") {
+      end++;
+    }
+    const token = text.slice(pos, end);
+    let afterWs = end;
+    while (afterWs < text.length && (text[afterWs] === " " || text[afterWs] === "\t")) afterWs++;
+    const hasFollowingToken = afterWs < text.length && text[afterWs] !== "\r" && text[afterWs] !== "\n" && text[afterWs] !== "#";
+    const looksLikeYamlProp =
+      ch === "&"
+        ? /^&[A-Za-z0-9_.-]+$/.test(token)
+        : /^!(?:![A-Za-z0-9_.-]+|<[^>\s]+>|[A-Za-z0-9_.-]*)$/.test(token);
+    if (hasFollowingToken) {
+      sawProperty = true;
+      pos = afterWs;
+      continue;
+    }
+    if (allowTrailingProperty && looksLikeYamlProp) {
+      sawProperty = true;
+      pos = afterWs;
+      break;
+    }
+    break;
+  }
+  return { pos, sawProperty };
+}
+
+function readQuoteAt(text: string, pos: number): QuoteDelimiter | null {
+  if (pos >= text.length) return null;
+  if (text.startsWith('"""', pos)) return '"""';
+  if (text.startsWith("'''", pos)) return "'''";
+  const ch = text[pos];
+  if (ch === '"' || ch === "'" || ch === "`") return ch;
+  return null;
 }
 
 function findClosingQuoteIndex(body: string, start: number, quote: QuoteDelimiter): number {
@@ -156,13 +204,37 @@ function splitLineMarker(line: string, isDiff: boolean): { marker: string; body:
 }
 
 /**
- * Linear-time multiline secret redactor covering YAML block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2`, etc.),
- * YAML indented plain-scalar continuations, and multiline quoted/triple-quoted credential values across both raw
- * files and unified diffs (including scalars truncated at EOF/clip boundaries).
+ * Checks whether the next non-blank line after `lineIdx` continues a YAML plain scalar (more indented than
+ * `keyIndent` and not a nested YAML mapping key). Per YAML 1.2.2, blank lines fold into plain scalars.
  */
-function redactMultilineSecretValues(text: string): string {
-  const isDiff = /^(?:diff --git |@@ |--- [^\n]+\n\+\+\+ )/m.test(text);
-  const rawLines = text.split("\n");
+function hasIndentedPlainContinuation(
+  rawLines: readonly string[],
+  lineIdx: number,
+  keyIndent: number,
+  isDiff: boolean,
+  sourceMarker: string,
+): boolean {
+  for (let j = lineIdx + 1; j < rawLines.length; j++) {
+    const nextRaw = rawLines[j]!;
+    const nextLine = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+    if (isDiff && DIFF_HEADER_LINE.test(nextLine)) return false;
+    const nextSplit = splitLineMarker(nextLine, isDiff);
+    if (!markerAllowsContinuation(isDiff, sourceMarker, nextSplit.marker)) return false;
+    if (nextSplit.body.trim() === "") continue;
+    return indentInfo(nextSplit.body).width > keyIndent && !YAML_MAPPING_KEY_LINE.test(nextSplit.body);
+  }
+  return false;
+}
+
+/**
+ * Linear-time 1-to-1 line-preserving multiline secret redactor covering:
+ * - YAML block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2`, optional tags/anchors/comments),
+ * - YAML plain-scalar continuations across blank lines (YAML 1.2.2 folding rules) and tagged/anchored plain scalars,
+ * - Single-line and multiline quoted/triple-quoted credential values (including after YAML tags/anchors),
+ * - Unterminated values truncated at EOF/clip boundaries.
+ * Always returns an array of the exact same length as `rawLines`.
+ */
+function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): string[] {
   const outLines: string[] = [];
 
   type MultilineState =
@@ -201,8 +273,9 @@ function redactMultilineSecretValues(text: string): string {
       }
       state = { kind: "none" };
     } else if (state.kind === "yaml-plain") {
+      // YAML 1.2.2 preserves plain-scalar continuation across blank lines; only a non-blank line at
+      // indent <= keyIndent or a nested YAML mapping key terminates the scalar.
       if (body.trim() === "") {
-        state = { kind: "none" };
         outLines.push(rawLine);
         continue;
       }
@@ -225,23 +298,57 @@ function redactMultilineSecretValues(text: string): string {
       continue;
     }
 
-    // State 0: detect multiline secret starts on `body`.
-    const blockMatch = YAML_BLOCK_SECRET_LINE.exec(body);
-    if (blockMatch) {
+    // State 0: inspect YAML key-at-line-start constructs first using forward-only tag/anchor scanning.
+    const yamlKeyMatch = YAML_KEY_PREFIX_RE.exec(body);
+    if (yamlKeyMatch) {
       const keyIndent = yamlKeyIndent(body);
-      outLines.push(`${marker}${blockMatch[1]!}${MASK}${cr}`);
-      state = { kind: "yaml-block", keyIndent, sourceMarker: marker };
-      continue;
+      const afterColon = yamlKeyMatch[0].length;
+      const nextIsIndented = hasIndentedPlainContinuation(rawLines, lineIdx, keyIndent, isDiff, marker);
+      const { pos: valStart, sawProperty } = skipYamlNodeProperties(body, afterColon, nextIsIndented);
+      const rest = body.slice(valStart);
+
+      if (YAML_BLOCK_HEADER_RE.test(rest)) {
+        outLines.push(`${marker}${body.slice(0, valStart)}${MASK}${cr}`);
+        state = { kind: "yaml-block", keyIndent, sourceMarker: marker };
+        continue;
+      }
+      if (rest === "" || rest.startsWith("#")) {
+        outLines.push(rawLine);
+        state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
+        continue;
+      }
+      if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest) && !/[{}[\]();]/.test(rest)) {
+        const trimmed = rest.trim();
+        if (!SAFE_PLACEHOLDER_VALUE.test(trimmed)) {
+          if (nextIsIndented) {
+            outLines.push(`${marker}${body.slice(0, valStart)}${MASK}${cr}`);
+            state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
+            continue;
+          }
+          if (sawProperty && trimmed.length >= 4) {
+            outLines.push(`${marker}${body.slice(0, valStart)}${MASK}${cr}`);
+            continue;
+          }
+        }
+      }
     }
 
-    // Check quoted / triple-quoted secret starts (handling multiple assignments on a single line).
-    SECRET_QUOTED_START.lastIndex = 0;
+    // Forward-only scan for quoted / triple-quoted credential assignments (including after YAML tags/anchors),
+    // redacting closed quoted values immediately when recognized and entering `quoted` state when unclosed.
+    SECRET_ASSIGNMENT_RE.lastIndex = 0;
     let workingBody = body;
     let enteredQuoted = false;
-    let qMatch = SECRET_QUOTED_START.exec(workingBody);
-    while (qMatch) {
-      const quote = qMatch[2] as QuoteDelimiter;
-      const valStart = qMatch.index + qMatch[0].length;
+    let aMatch = SECRET_ASSIGNMENT_RE.exec(workingBody);
+    while (aMatch) {
+      const afterOp = aMatch.index + aMatch[0].length;
+      const { pos: qStart } = skipYamlNodeProperties(workingBody, afterOp, false);
+      const quote = readQuoteAt(workingBody, qStart);
+      if (!quote) {
+        SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
+        aMatch = SECRET_ASSIGNMENT_RE.exec(workingBody);
+        continue;
+      }
+      const valStart = qStart + quote.length;
       const closeIdx = findClosingQuoteIndex(workingBody, valStart, quote);
       if (closeIdx === -1) {
         outLines.push(`${marker}${workingBody.slice(0, valStart)}${MASK}${cr}`);
@@ -249,87 +356,22 @@ function redactMultilineSecretValues(text: string): string {
         enteredQuoted = true;
         break;
       }
-      if (quote === '"""' || quote === "'''") {
-        const inner = workingBody.slice(valStart, closeIdx);
-        if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
-          const replacement = `${workingBody.slice(0, valStart)}${MASK}${quote}${workingBody.slice(closeIdx + quote.length)}`;
-          const nextPos = valStart + MASK.length + quote.length;
-          workingBody = replacement;
-          SECRET_QUOTED_START.lastIndex = nextPos;
-        } else {
-          SECRET_QUOTED_START.lastIndex = closeIdx + quote.length;
-        }
+      const inner = workingBody.slice(valStart, closeIdx);
+      if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+        workingBody = `${workingBody.slice(0, valStart)}${MASK}${quote}${workingBody.slice(closeIdx + quote.length)}`;
+        SECRET_ASSIGNMENT_RE.lastIndex = valStart + MASK.length + quote.length;
       } else {
-        SECRET_QUOTED_START.lastIndex = closeIdx + quote.length;
+        SECRET_ASSIGNMENT_RE.lastIndex = closeIdx + quote.length;
       }
-      qMatch = SECRET_QUOTED_START.exec(workingBody);
+      aMatch = SECRET_ASSIGNMENT_RE.exec(workingBody);
     }
     if (enteredQuoted) continue;
 
-    if (workingBody !== body) {
-      outLines.push(`${marker}${workingBody}${cr}`);
-      continue;
-    }
-
-    const emptyMatch = YAML_EMPTY_SECRET_LINE.exec(body);
-    if (emptyMatch) {
-      const keyIndent = yamlKeyIndent(body);
-      outLines.push(rawLine);
-      state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
-      continue;
-    }
-
-    const plainMatch = YAML_PLAIN_SECRET_LINE.exec(body);
-    if (plainMatch) {
-      const rawVal = plainMatch[2]!.trim();
-      if (!SAFE_PLACEHOLDER_VALUE.test(rawVal) && !/[{}[\]();]/.test(rawVal)) {
-        const keyIndent = yamlKeyIndent(body);
-        // Look ahead one line to see if this plain scalar continues onto an indented non-mapping line.
-        const nextRaw = rawLines[lineIdx + 1];
-        if (nextRaw !== undefined) {
-          const nextLine = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
-          if (!(isDiff && DIFF_HEADER_LINE.test(nextLine))) {
-            const nextSplit = splitLineMarker(nextLine, isDiff);
-            if (
-              markerAllowsContinuation(isDiff, marker, nextSplit.marker) &&
-              nextSplit.body.trim() !== "" &&
-              indentInfo(nextSplit.body).width > keyIndent &&
-              !YAML_MAPPING_KEY_LINE.test(nextSplit.body)
-            ) {
-              outLines.push(`${marker}${plainMatch[1]!}${MASK}${cr}`);
-              state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
-              continue;
-            }
-          }
-        }
-      }
-    }
-
-    outLines.push(rawLine);
+    outLines.push(workingBody !== body ? `${marker}${workingBody}${cr}` : rawLine);
   }
 
-  return outLines.join("\n");
+  return outLines;
 }
-
-// Delimiter-aware quoted secret matchers with proper escape handling so apostrophes inside double-quoted JSON values,
-// escaped quotes (`\"`, `\'`, `` \` ``), and YAML doubled single quotes (`''`) are consumed in full without leaking suffixes.
-const QUOTED_SECRET_DELIMITERS: ReadonlyArray<{ quote: string; closed: RegExp; unterminated: RegExp }> = [
-  {
-    quote: '"',
-    closed: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}"((?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+)"`, "gi"),
-    unterminated: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}"((?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+\\\\?|\\\\)$`, "gim"),
-  },
-  {
-    quote: "'",
-    closed: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}'((?:\\\\[^\\r\\n]|''|[^'\\\\\\r\\n])+)'`, "gi"),
-    unterminated: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}'((?:\\\\[^\\r\\n]|''|[^'\\\\\\r\\n])+\\\\?|\\\\)$`, "gim"),
-  },
-  {
-    quote: "`",
-    closed: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}\`((?:\\\\[^\\r\\n]|[^\`\\\\\\r\\n])+)\``, "gi"),
-    unterminated: new RegExp(`${SECRET_ASSIGNMENT_PREFIX}\`((?:\\\\[^\\r\\n]|[^\`\\\\\\r\\n])+\\\\?|\\\\)$`, "gim"),
-  },
-];
 
 const UNQUOTED_YAML_ENV_SECRET = new RegExp(
   `(^[+\\- \\t]*)(${SECRET_FIELD_NAME})([ \\t]*[:=][ \\t]*)([^\\s#"'\`,;{}[\\]()<>]{6,})`,
@@ -348,29 +390,9 @@ export function redact(text: string): string {
   return out;
 }
 
-/**
- * Stricter outbound redaction for file contents and diffs sent to an AI provider: covers everything in `redact()`
- * plus PEM private key blocks, JWTs, cloud/payment tokens, and JSON/YAML/TOML/env credential assignments.
- */
-export function redactContent(text: string): string {
-  if (text === "") return text;
-  let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
-  out = out.replace(PEM_UNTERMINATED, `[REDACTED PRIVATE KEY ${MASK}]`);
-  out = redactMultilineSecretValues(out);
-  for (const { quote, closed, unterminated } of QUOTED_SECRET_DELIMITERS) {
-    out = out.replace(closed, (match, prefix: string, value: string) => {
-      if (value.length < 4) return match;
-      const trimmed = value.trim();
-      if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
-      return `${prefix}${quote}${MASK}${quote}`;
-    });
-    out = out.replace(unterminated, (match, prefix: string, value: string) => {
-      const trimmed = value.trim();
-      if (SAFE_PLACEHOLDER_VALUE.test(trimmed)) return match;
-      return `${prefix}${quote}${MASK}`;
-    });
-  }
-  out = redact(out);
+function redactSingleLine(line: string): string {
+  if (line === "") return line;
+  let out = redact(line);
   out = out.replace(JWT_TOKEN, MASK);
   out = out.replace(GOOGLE_API_KEY, MASK);
   out = out.replace(STRIPE_KEY, MASK);
@@ -380,6 +402,41 @@ export function redactContent(text: string): string {
     return `${lead}${key}${sep}${MASK}`;
   });
   return out;
+}
+
+/**
+ * 1-to-1 line-preserving file redactor for independent per-side Git diff context analysis.
+ * Scans a single file from line 1 (PEM private keys, YAML block/plain scalars, multiline & single-line quotes,
+ * tokens, URLs) and returns an array with the exact same line count as `lines`.
+ */
+export function redactFileLines(lines: readonly string[]): string[] {
+  if (lines.length === 0) return [];
+  const pemSafe: string[] = [];
+  let inPem = false;
+  for (const line of lines) {
+    if (inPem) {
+      pemSafe.push(`[REDACTED PRIVATE KEY ${MASK}]`);
+      if (PEM_END_LINE.test(line)) inPem = false;
+    } else if (PEM_BEGIN_LINE.test(line)) {
+      pemSafe.push(`[REDACTED PRIVATE KEY ${MASK}]`);
+      if (!PEM_END_LINE.test(line)) inPem = true;
+    } else {
+      pemSafe.push(line);
+    }
+  }
+  return redactMultilineLines(pemSafe, false).map(redactSingleLine);
+}
+
+/**
+ * Stricter outbound redaction for file contents and diffs sent to an AI provider: covers everything in `redact()`
+ * plus PEM private key blocks, JWTs, cloud/payment tokens, and JSON/YAML/TOML/env credential assignments.
+ */
+export function redactContent(text: string): string {
+  if (text === "") return text;
+  let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
+  out = out.replace(PEM_UNTERMINATED, `[REDACTED PRIVATE KEY ${MASK}]`);
+  const isDiff = /^(?:diff --git |@@ |--- [^\n]+\n\+\+\+ )/m.test(out);
+  return redactMultilineLines(out.split("\n"), isDiff).map(redactSingleLine).join("\n");
 }
 
 /** A remote's URL as it may be shown: without a password or token, in its user part or its query. */

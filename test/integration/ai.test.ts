@@ -45,6 +45,7 @@ function createFakePaseo(options: {
   hangArchive?: boolean;
   hangWorkspaceCreateOnce?: boolean;
   workspaceCreateGateOnce?: Promise<void>;
+  workspaceCreateGates?: Array<Promise<void>>;
   workspaceListPageSize?: number;
   providerOverrides?: Record<string, Record<string, unknown>>;
   configGetError?: Error;
@@ -356,6 +357,10 @@ function createFakePaseo(options: {
           if (attempt === 1 && options.workspaceCreateGateOnce) {
             await options.workspaceCreateGateOnce;
           }
+          const gate = options.workspaceCreateGates?.[attempt - 1];
+          if (gate) {
+            await gate;
+          }
           const id = `sandbox-ws-${++fakeWorkspaceSeq}`;
           const source = wsOpts.source as { kind?: string; path?: string } | undefined;
           const record = {
@@ -407,6 +412,9 @@ function createFakePaseo(options: {
     },
     get autoNameTriggers() {
       return autoNameTriggers;
+    },
+    get workspaceCreateAttempts() {
+      return workspaceCreateAttempts;
     },
   };
 }
@@ -1839,5 +1847,200 @@ test("ai Round 5 hardening: legacy params & derived precedence, fail-closed conf
     assert.equal(budgetPrompt.includes("export const u0 = 999999"), false, "opted-out untracked body must stay out of prompt");
   } finally {
     pBudget.stop();
+  }
+});
+
+test("ai Round 6 hardening: per-side diff redaction for existing multiline edits & oversized hunks, YAML blank-line & tagged quotes, empty-config rejection, and bounded outstanding creates", async (t) => {
+  // 1. P0 #1: Editing a middle line (>3 lines below field name) AND editing the closing line of previously committed
+  //    multiline credentials must redact BOTH old and new values in the outbound prompt; hunks past the 256 KiB
+  //    per-side context scan budget must be omitted fail-closed.
+  const repo = repository(t);
+  const blockLinesBefore = Array.from({ length: 16 }, (_, i) => `    OLD_BLOCK_LINE_${String(i + 1).padStart(2, "0")}_SECRET`);
+  const blockLinesAfter = blockLinesBefore.map((line, i) => (i === 10 ? "    NEW_BLOCK_LINE_11_EDITED_SECRET" : line));
+  repo.write(
+    "config/existing.yaml",
+    [
+      "app:",
+      "  name: demo-service",
+      "  client_secret: |-",
+      ...blockLinesBefore,
+      "  public_between: keep-between",
+      '  api_key: "COMMITTED_QUOTED_LINE_1_SECRET',
+      "    COMMITTED_QUOTED_LINE_2_SECRET",
+      '    OLD_CLOSING_QUOTE_SECRET"',
+      "  public_after_quote: keep-after-quote",
+    ].join("\n") + "\n",
+  );
+  // Also commit a >260 KiB file so editing a secret at its tail exceeds DIFF_CONTEXT_SCAN_MAX_BYTES.
+  const filler = Array.from({ length: 4_500 }, (_, i) => `line_${String(i).padStart(4, "0")}: "${"z".repeat(48)}"`).join("\n");
+  repo.write(
+    "config/huge.yaml",
+    `app:\n  name: huge\n${filler}\n  client_secret: |-\n    HUGE_TAIL_OLD_SECRET_999\n`,
+  );
+  repo.commit("commit existing multiline credentials and large config");
+
+  // Edit middle line 11 of the existing YAML block (8+ lines below `client_secret: |-`), edit the closing line of
+  // the existing multiline quoted `api_key`, and edit the tail of `config/huge.yaml`.
+  repo.write(
+    "config/existing.yaml",
+    [
+      "app:",
+      "  name: demo-service",
+      "  client_secret: |-",
+      ...blockLinesAfter,
+      "  public_between: keep-between",
+      '  api_key: "COMMITTED_QUOTED_LINE_1_SECRET',
+      "    COMMITTED_QUOTED_LINE_2_SECRET",
+      '    NEW_CLOSING_QUOTE_SECRET"',
+      "  public_after_quote: keep-after-quote",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/huge.yaml",
+    `app:\n  name: huge\n${filler}\n  client_secret: |-\n    HUGE_TAIL_NEW_SECRET_888\n`,
+  );
+
+  // 2. P0 #2: Plain YAML scalar continuing after a blank line + YAML tagged/anchored closed quoted values,
+  //    alongside adjacent public fields that must survive unredacted.
+  repo.write(
+    "config/yaml-forms.yaml",
+    [
+      "service:",
+      "  client_secret: PLAIN_FIRST_LINE_SECRET",
+      "",
+      "    PLAIN_AFTER_BLANK_LINE_SECRET",
+      "  public_after_plain: PUBLIC_PLAIN_OK",
+      '  api_key: !!str "TAGGED_QUOTED_SECRET_777"',
+      "  signing_secret: &secret_anchor 'ANCHORED_QUOTED_SECRET_666'",
+      "  public_after_tagged: PUBLIC_TAGGED_OK",
+    ].join("\n") + "\n",
+  );
+
+  const fakeRedact = createFakePaseo();
+  const pRedact = startPlugin({ paseo: fakeRedact.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = pRedact.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r6-redaction",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    assert.equal(fakeRedact.calls.length, 1);
+    const promptSent = String(fakeRedact.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "OLD_BLOCK_LINE_08_SECRET",
+      "OLD_BLOCK_LINE_09_SECRET",
+      "OLD_BLOCK_LINE_10_SECRET",
+      "OLD_BLOCK_LINE_11_SECRET",
+      "OLD_BLOCK_LINE_12_SECRET",
+      "OLD_BLOCK_LINE_13_SECRET",
+      "OLD_BLOCK_LINE_14_SECRET",
+      "NEW_BLOCK_LINE_11_EDITED_SECRET",
+      "COMMITTED_QUOTED_LINE_1_SECRET",
+      "COMMITTED_QUOTED_LINE_2_SECRET",
+      "OLD_CLOSING_QUOTE_SECRET",
+      "NEW_CLOSING_QUOTE_SECRET",
+      "HUGE_TAIL_OLD_SECRET_999",
+      "HUGE_TAIL_NEW_SECRET_888",
+      "PLAIN_FIRST_LINE_SECRET",
+      "PLAIN_AFTER_BLANK_LINE_SECRET",
+      "TAGGED_QUOTED_SECRET_777",
+      "ANCHORED_QUOTED_SECRET_666",
+    ]) {
+      assert.equal(promptSent.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    assert.ok(promptSent.includes("PUBLIC_PLAIN_OK"), "adjacent public field after blank-line plain scalar must survive");
+    assert.ok(promptSent.includes("PUBLIC_TAGGED_OK"), "adjacent public field after tagged/anchored quotes must survive");
+    assert.ok(promptSent.includes("keep-after-quote"), "adjacent public field after edited multiline closing quote must survive");
+  } finally {
+    pRedact.stop();
+  }
+
+  // 3. P1 #2: `{ config: {} }` missing both `providers` and `providerOverrides` fails closed with zero agent creations.
+  const fakeEmptyCfg = createFakePaseo({ configGetResponse: { requestId: "r-empty", config: {} } });
+  const pEmptyCfg = startPlugin({ paseo: fakeEmptyCfg.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const cat = await pEmptyCfg.call(aiCatalogRpc, { cwd: repo.cwd });
+    const claudeEntry = cat.providers.find((p) => p.id === "claude");
+    assert.equal(claudeEntry?.commitEligible, false);
+    assert.equal(claudeEntry?.ineligibleCode, "unverified_host_config");
+    const sub = pEmptyCfg.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r6-empty-cfg",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE");
+    assert.equal(fakeEmptyCfg.calls.length, 0);
+  } finally {
+    pEmptyCfg.stop();
+  }
+
+  // 4. P1 #3: Consecutive provisioning timeouts are bounded (max 3 unresolved creates in flight), then recover cleanly
+  //    as soon as an in-flight create settles (rejects) and frees a slot.
+  let rejectGate1!: (err: Error) => void;
+  const gate1 = new Promise<void>((_resolve, reject) => {
+    rejectGate1 = reject;
+  });
+  gate1.catch(() => {});
+  const gate2 = new Promise<void>(() => {});
+  const gate3 = new Promise<void>(() => {});
+  const fakeBounded = createFakePaseo({ workspaceCreateGates: [gate1, gate2, gate3] });
+  const pBounded = startPlugin({
+    paseo: fakeBounded.paseo,
+    aiSandboxParentDir: tempSandboxParent(t),
+    aiSandboxProvisionTimeoutMs: 50,
+    aiGenerateTimeoutMs: 5_000,
+  });
+  try {
+    for (let i = 1; i <= 3; i++) {
+      const sub = pBounded.subscribe(aiGenerateCommitSub, {
+        cwd: repo.cwd,
+        requestId: `req-r6-timeout-${i}`,
+        scope: "all",
+        amend: false,
+        providerId: "claude",
+        modelId: "claude-3.5-haiku",
+      });
+      assert.equal((await failure(sub.done)).code, "TIMEOUT");
+    }
+    assert.equal(fakeBounded.workspaceCreateAttempts, 3);
+
+    // 4th attempt while 3 creates remain unresolved must fail fast with AI_UNAVAILABLE without launching a 4th create.
+    const subCapped = pBounded.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r6-capped",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(subCapped.done)).code, "AI_UNAVAILABLE");
+    assert.equal(fakeBounded.workspaceCreateAttempts, 3, "must not accumulate unbounded unresolved creates");
+
+    // Once gate1 settles (fails), one slot frees up and the next generation recovers cleanly!
+    rejectGate1(new Error("simulated transport drop"));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const subRecover = pBounded.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r6-recover",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await subRecover.done;
+    assert.equal(subRecover.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeBounded.workspaceCreateAttempts, 4);
+    assert.equal(fakeBounded.calls.length, 1);
+  } finally {
+    pBounded.stop();
   }
 });
