@@ -1022,10 +1022,10 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   // Round 17 P1 #6: Compact `&`-prefixed and `!<`-prefixed flow entries inside a template must scan in strictly O(N).
   const compactAmpTpl = `const x = \`{${Array.from({ length: 3_000 }, () => "password:&a").join(",")}}\`;`;
   const compactVerbatimTpl = `const y = \`{${Array.from({ length: 3_000 }, () => "password:!<a").join(",")}}\`;`;
-  const tCompact = Date.now();
+  const tR17Compact = Date.now();
   const compactAmpOut = redactContent(compactAmpTpl, { mode: "code" });
   const compactVerbOut = redactContent(compactVerbatimTpl, { mode: "code" });
-  assert.ok(Date.now() - tCompact < 1_000, "compact &/!<-prefixed template flow entries must stay strictly O(N)");
+  assert.ok(Date.now() - tR17Compact < 1_000, "compact &/!<-prefixed template flow entries must stay strictly O(N)");
   assert.equal(compactAmpOut.length > 0 && compactVerbOut.length > 0, true);
 });
 
