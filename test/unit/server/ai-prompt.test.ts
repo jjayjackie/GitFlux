@@ -179,6 +179,84 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   }
   assert.ok(quotedOut.includes('"public": "stay"'));
   assert.ok(quotedOut.includes('"ok": true'));
+
+  // Multiline YAML block scalars (|- / >+ / |2 / with blank lines & colons), YAML sequence items, plain continuations,
+  // multiline quoted/triple-quoted values, unified diffs, and idempotency.
+  const multilineYaml = [
+    "app:",
+    "  client_secret: |-",
+    "    yaml-block-line-one-secret",
+    "    yaml-block-line-two:with-colon",
+    "",
+    "    yaml-block-after-blank-secret",
+    "  safe_after_block: keep-me",
+    "  items:",
+    "    - api_key: >+",
+    "        seq-block-secret-1",
+    "        seq-block-secret-2",
+    "      sibling_name: keep-sibling",
+    '  password: "multiline-double-1',
+    "    multiline-double-2",
+    '    multiline-double-3"',
+    "  signing_secret: 'multiline-single-1",
+    "    multiline-single-''-escaped",
+    "    multiline-single-3'",
+    '  webhook_secret = """',
+    "    triple-quoted-secret-1",
+    "    triple-quoted-secret-2",
+    '  """',
+    "  auth_token:",
+    "    env_var: KEEP_NESTED_MAPPING_KEY",
+    "  refresh_token: plain-part-1",
+    "    plain-continuation-secret-2",
+    "  public_flag: true",
+  ].join("\n");
+  const multilineOut = redactContent(multilineYaml);
+  for (const leaked of [
+    "yaml-block-line-one-secret",
+    "yaml-block-line-two:with-colon",
+    "yaml-block-after-blank-secret",
+    "seq-block-secret-1",
+    "seq-block-secret-2",
+    "multiline-double-1",
+    "multiline-double-2",
+    "multiline-double-3",
+    "multiline-single-1",
+    "multiline-single-''-escaped",
+    "multiline-single-3",
+    "triple-quoted-secret-1",
+    "triple-quoted-secret-2",
+    "plain-part-1",
+    "plain-continuation-secret-2",
+  ]) {
+    assert.equal(multilineOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${multilineOut}`);
+  }
+  assert.ok(multilineOut.includes("safe_after_block: keep-me"));
+  assert.ok(multilineOut.includes("sibling_name: keep-sibling"));
+  assert.ok(multilineOut.includes("env_var: KEEP_NESTED_MAPPING_KEY"));
+  assert.ok(multilineOut.includes("public_flag: true"));
+  assert.equal(redactContent(multilineOut), multilineOut, "multiline redaction must be idempotent");
+
+  // Unified diff with YAML block scalar and unterminated clipped block.
+  const diffYaml = [
+    "diff --git a/config/app.yaml b/config/app.yaml",
+    "--- a/config/app.yaml",
+    "+++ b/config/app.yaml",
+    "@@ -1,2 +1,7 @@",
+    " auth:",
+    "+  client_secret: |-",
+    "+    diff-block-secret-alpha",
+    "+    diff-block-secret-beta",
+    "+  normal_key: visible-value",
+    "+  api_key: |-",
+    "+    clipped-diff-block-secret",
+  ].join("\n");
+  const diffOut = redactContent(diffYaml);
+  assert.equal(diffOut.includes("diff-block-secret-alpha"), false);
+  assert.equal(diffOut.includes("diff-block-secret-beta"), false);
+  assert.equal(diffOut.includes("clipped-diff-block-secret"), false);
+  assert.ok(diffOut.includes("+  normal_key: visible-value"));
+  assert.equal(redactContent(diffOut), diffOut, "unified diff multiline redaction must be idempotent");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

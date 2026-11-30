@@ -563,6 +563,11 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
 
   if (includeUntracked) {
     for (const entry of allEntries) {
+      if (entry.untracked && !options.includeUntrackedContent) {
+        // Opted-out untracked files appear in the manifest by path only; never open/hash their bodies.
+        fingerprintHash.update(`U:${entry.status}:${entry.path}\0`);
+        continue;
+      }
       fingerprintHash.update(`W:${entry.status}:${entry.path}:${await contentFingerprint(entry.path)}\0`);
     }
   }
@@ -609,7 +614,11 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     };
     promptFiles.push(promptEntry);
     if (entry.untracked) {
-      untrackedForPreview.push(entry);
+      if (options.includeUntrackedContent) {
+        untrackedForPreview.push(entry);
+      } else {
+        filesSummarized++;
+      }
     } else {
       trackedForPatch.push(entry);
     }

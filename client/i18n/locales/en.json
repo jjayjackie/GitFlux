@@ -480,7 +480,8 @@
         "ineligibleReason": {
           "opencode_auto_title": "{{name}} on Paseo 0.18.1 runs native session auto-titling that can send diffs to a secondary model (small_model); select Claude or a custom provider extending Claude.",
           "codex_no_tool_denial": "{{name}} on Paseo 0.18.1 does not expose schema-enforced tool-denial controls; select Claude or a custom provider extending Claude.",
-          "unsupported_host_override": "{{name}} configures host extraArgs that GitFlux cannot safely override for isolated commit generation.",
+          "unsupported_host_override": "{{name}} configures host options that GitFlux cannot safely override for isolated commit generation.",
+          "unverified_host_config": "Unable to verify Paseo daemon configuration for {{name}}; commit generation is blocked until host options can be inspected.",
           "unsupported_provider": "{{name}} does not expose verified tool-denial and hook-isolation controls on Paseo 0.18.1; select Claude or a custom provider extending Claude."
         },
         "customInput": "Provider ID (optional override)",

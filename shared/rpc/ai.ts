@@ -31,6 +31,7 @@ export const aiProviderIneligibleCodeSchema = z.enum([
   "opencode_auto_title",
   "codex_no_tool_denial",
   "unsupported_host_override",
+  "unverified_host_config",
   "unsupported_provider",
 ]);
 export type AiProviderIneligibleCode = z.infer<typeof aiProviderIneligibleCodeSchema>;

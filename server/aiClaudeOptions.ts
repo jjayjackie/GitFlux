@@ -110,6 +110,9 @@ export function buildClaudeCommitProviderOptions(modelId?: string): ClaudeCommit
         disableBundledSkills: true,
         enableAllProjectMcpServers: false,
         autoMemoryEnabled: false,
+        // Override any user-level `~/.claude/settings.json` fallbackModel chain so an overloaded primary model fails
+        // instead of silently dispatching commit diffs to a different model.
+        fallbackModel: [],
         env,
         permissions,
       }),

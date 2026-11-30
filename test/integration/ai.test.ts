@@ -45,6 +45,10 @@ function createFakePaseo(options: {
   workspaceCreateGateOnce?: Promise<void>;
   workspaceListPageSize?: number;
   providerOverrides?: Record<string, Record<string, unknown>>;
+  configGetError?: Error;
+  configGetResponse?: unknown;
+  sharedCompletedReceipts?: Map<string, string>;
+  sharedDeletedWorkspaces?: Set<string>;
   createGate?: Promise<void>;
   onCreateStart?: () => void;
   onCreate?: () => void;
@@ -59,7 +63,9 @@ function createFakePaseo(options: {
     metadata?: Record<string, unknown>;
     archivingAt?: string | null;
   }> = [];
-  const deletedWorkspaces = new Set<string>();
+  const deletedWorkspaces = options.sharedDeletedWorkspaces ?? new Set<string>();
+  const creationOperations = new Map<string, Promise<{ id: string }>>();
+  const completedReceipts = options.sharedCompletedReceipts ?? new Map<string, string>();
   let archivedCount = 0;
   let autoNameTriggers = 0;
   let workspaceCreateAttempts = 0;
@@ -293,6 +299,8 @@ function createFakePaseo(options: {
     },
     config: {
       async get() {
+        if (options.configGetError) throw options.configGetError;
+        if (options.configGetResponse !== undefined) return options.configGetResponse;
         return {
           requestId: "r3",
           config: {
@@ -318,30 +326,50 @@ function createFakePaseo(options: {
           pageInfo: { hasMore, nextCursor: hasMore ? String(nextOffset) : null },
         };
       },
-      async create(wsOpts: Record<string, unknown>) {
-        const attempt = ++workspaceCreateAttempts;
-        // Mirror Paseo 0.18.1 session.js:5774: workspace.create with agent or firstAgentContext schedules auto-naming.
-        if (wsOpts.agent !== undefined || wsOpts.firstAgentContext !== undefined || wsOpts.prompt !== undefined) {
-          autoNameTriggers += 1;
+      create(wsOpts: Record<string, unknown>): Promise<{ id: string }> {
+        const key = typeof wsOpts.idempotencyKey === "string" ? wsOpts.idempotencyKey : null;
+        // Mirror Paseo 0.18.1 CreationClient.start() (@getpaseo/client/dist/creation/index.js:63):
+        // reusing an idempotencyKey returns the exact same in-flight promise (including a hung one).
+        if (key && creationOperations.has(key)) {
+          return creationOperations.get(key)!;
         }
-        if (attempt === 1 && options.hangWorkspaceCreateOnce) {
-          await new Promise<void>(() => {});
-        }
-        if (attempt === 1 && options.workspaceCreateGateOnce) {
-          await options.workspaceCreateGateOnce;
-        }
-        const id = `sandbox-ws-${workspaceCreates.length + 1}`;
-        const source = wsOpts.source as { kind?: string; path?: string } | undefined;
-        const record = {
-          id,
-          workspaceDirectory: source?.kind === "directory" ? source.path : undefined,
-          background: Boolean(wsOpts.background),
-          metadata: (wsOpts.metadata as Record<string, unknown> | undefined) ?? {},
-          archivingAt: null,
-        };
-        workspaceCreates.push({ id, options: wsOpts });
-        workspaces.push(record);
-        return { id };
+        const op = (async () => {
+          // Mirror Paseo 0.18.1 VoiceAssistantWebSocketServer.validateCompletedCreation (websocket-server.js:324):
+          // reusing a completed receipt whose workspace was deleted throws instead of creating a new workspace.
+          if (key && completedReceipts.has(key)) {
+            const receiptId = completedReceipts.get(key)!;
+            if (deletedWorkspaces.has(receiptId) || !workspaces.some((ws) => ws.id === receiptId)) {
+              throw new Error("Previously created workspace no longer exists");
+            }
+            return { id: receiptId };
+          }
+          const attempt = ++workspaceCreateAttempts;
+          // Mirror Paseo 0.18.1 session.js:5774: workspace.create with agent or firstAgentContext schedules auto-naming.
+          if (wsOpts.agent !== undefined || wsOpts.firstAgentContext !== undefined || wsOpts.prompt !== undefined) {
+            autoNameTriggers += 1;
+          }
+          if (attempt === 1 && options.hangWorkspaceCreateOnce) {
+            await new Promise<void>(() => {});
+          }
+          if (attempt === 1 && options.workspaceCreateGateOnce) {
+            await options.workspaceCreateGateOnce;
+          }
+          const id = `sandbox-ws-${workspaceCreates.length + 1}`;
+          const source = wsOpts.source as { kind?: string; path?: string } | undefined;
+          const record = {
+            id,
+            workspaceDirectory: source?.kind === "directory" ? source.path : undefined,
+            background: Boolean(wsOpts.background),
+            metadata: (wsOpts.metadata as Record<string, unknown> | undefined) ?? {},
+            archivingAt: null,
+          };
+          workspaceCreates.push({ id, options: wsOpts });
+          workspaces.push(record);
+          if (key) completedReceipts.set(key, id);
+          return { id };
+        })();
+        if (key) creationOperations.set(key, op);
+        return op;
       },
       async archive(workspaceId: string) {
         archivedWorkspaceIds.push(workspaceId);
@@ -1314,7 +1342,7 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
   }
 
   // 2. Overlapping provisioning retries where retry B succeeds BEFORE timed-out A settles:
-  //    B becomes canonical, late A is archived as duplicate, and both passed the same stable idempotencyKey.
+  //    B becomes canonical, late A is archived as duplicate, and retries use distinct per-attempt idempotencyKeys.
   const overlapParent = tempSandboxParent(t);
   let releaseA: () => void = () => {};
   const gateA = new Promise<void>((resolveGate) => {
@@ -1358,10 +1386,10 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     assert.equal(fakeOverlap.workspaceCreates.length, 2);
     const lateDuplicateId = fakeOverlap.workspaceCreates[1]!.id;
     assert.notEqual(lateDuplicateId, winnerId);
-    assert.equal(
+    assert.notEqual(
       fakeOverlap.workspaceCreates[0]!.options.idempotencyKey,
       fakeOverlap.workspaceCreates[1]!.options.idempotencyKey,
-      "retries for the same sandbox epoch must share a stable idempotencyKey",
+      "retries after timeout must use distinct idempotencyKeys so Paseo CreationClient does not return the hung promise",
     );
     assert.ok(fakeOverlap.archivedWorkspaceIds.includes(lateDuplicateId), "late duplicate workspace must be archived");
 
@@ -1473,5 +1501,341 @@ test("ai Round 4 hardening: quoted-quote redaction, overlapping retry archiving,
     assert.equal(claudeEntry?.ineligibleCode, "unsupported_host_override");
   } finally {
     pHostSettingsOverride.stop();
+  }
+});
+
+test("ai Round 5 hardening: legacy params & derived precedence, fail-closed config.get, multiline YAML/quoted redaction across clip, CreationClient/receipt recovery, and opted-out untracked budget", async (t) => {
+  const repo = repository(t);
+  repo.write("config/app.yaml", "app:\n  name: demo\n");
+  repo.write("src/tracked.ts", "export const value = 1;\n");
+  repo.commit("init");
+
+  // 1. P0 #1: Legacy `params.extraArgs` rejected; derived provider with own clean `options` succeeds (whole-record
+  //    replacement); derived provider without own options/params inherits parent's blocked `params`; failed/malformed
+  //    `paseo.config.get()` fails closed with `unverified_host_config` and zero agent creations.
+  const fakeParamsPrecedence = createFakePaseo({
+    providerOverrides: {
+      claude: {
+        params: {
+          extraArgs: { "mcp-config": "/tmp/legacy-params-mcp.json" },
+        },
+      },
+      openrouter: {
+        extends: "claude",
+        options: {
+          settings: { sandbox: { enabled: false } },
+        },
+      },
+    },
+  });
+  const pParams = startPlugin({ paseo: fakeParamsPrecedence.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    repo.write("src/tracked.ts", "export const value = 2;\n");
+    const cat = await pParams.call(aiCatalogRpc, { cwd: repo.cwd });
+    assert.equal(cat.providers.find((p) => p.id === "claude")?.commitEligible, false);
+    assert.equal(cat.providers.find((p) => p.id === "claude")?.ineligibleCode, "unsupported_host_override");
+    assert.equal(
+      cat.providers.find((p) => p.id === "openrouter")?.commitEligible,
+      true,
+      "derived provider with its own clean options replaces parent params record cleanly",
+    );
+
+    // Claude with legacy params.extraArgs must be rejected before creating an agent.
+    const blockedClaude = pParams.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-legacy-params-claude",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(blockedClaude.done)).code, "AI_UNAVAILABLE");
+    assert.equal(fakeParamsPrecedence.calls.length, 0);
+
+    // Derived openrouter with its own clean options succeeds.
+    const okOpenRouter = pParams.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-derived-own-options",
+      scope: "all",
+      amend: false,
+      providerId: "openrouter",
+      modelId: "anthropic/claude-3.5-haiku",
+    });
+    await okOpenRouter.done;
+    assert.equal(okOpenRouter.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeParamsPrecedence.calls.length, 1);
+  } finally {
+    pParams.stop();
+  }
+
+  // Derived provider WITHOUT its own options/params inherits parent's blocked legacy `params.extraArgs`.
+  const fakeDerivedInherit = createFakePaseo({
+    providerOverrides: {
+      claude: {
+        params: {
+          extraArgs: { "plugin-dir": "/tmp/inherited-plugin-dir" },
+        },
+      },
+      openrouter: {
+        extends: "claude",
+      },
+    },
+  });
+  const pDerivedInherit = startPlugin({ paseo: fakeDerivedInherit.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const blockedDerived = pDerivedInherit.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-derived-inherit-blocked",
+      scope: "all",
+      amend: false,
+      providerId: "openrouter",
+      modelId: "anthropic/claude-3.5-haiku",
+    });
+    assert.equal((await failure(blockedDerived.done)).code, "AI_UNAVAILABLE");
+    assert.equal(fakeDerivedInherit.calls.length, 0);
+  } finally {
+    pDerivedInherit.stop();
+  }
+
+  // `paseo.config.get()` throwing OR returning malformed config fails closed (`AI_UNAVAILABLE`, 0 agent creations).
+  for (const [label, opts] of [
+    ["throw", { configGetError: new Error("daemon config RPC unavailable") }],
+    ["malformed", { configGetResponse: { config: null } }],
+  ] as const) {
+    const fakeBadCfg = createFakePaseo(opts);
+    const pBadCfg = startPlugin({ paseo: fakeBadCfg.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+    try {
+      const cat = await pBadCfg.call(aiCatalogRpc, { cwd: repo.cwd });
+      const claudeEntry = cat.providers.find((p) => p.id === "claude");
+      assert.equal(claudeEntry?.commitEligible, false, `config.get ${label} must mark claude ineligible`);
+      assert.equal(claudeEntry?.ineligibleCode, "unverified_host_config");
+      const sub = pBadCfg.subscribe(aiGenerateCommitSub, {
+        cwd: repo.cwd,
+        requestId: `req-r5-bad-cfg-${label}`,
+        scope: "all",
+        amend: false,
+        providerId: "claude",
+        modelId: "claude-3.5-haiku",
+      });
+      assert.equal((await failure(sub.done)).code, "AI_UNAVAILABLE");
+      assert.equal(fakeBadCfg.calls.length, 0, `config.get ${label} must never launch an agent`);
+    } finally {
+      pBadCfg.stop();
+    }
+  }
+
+  // 2. P0 #2: Multiline YAML block scalars & multiline quoted values (including blocks crossing AI_FILE_MAX_CHARS)
+  //    never leak into outbound prompts for tracked OR untracked files.
+  const padLines = Array.from({ length: Math.ceil((AI_FILE_MAX_CHARS - 200) / 36) }, (_, i) => `  pad_${i}: "${"x".repeat(22)}"`).join("\n");
+  repo.write(
+    "config/app.yaml",
+    [
+      "app:",
+      "  name: demo",
+      "  client_secret: |-",
+      "    TRACKED_YAML_BLOCK_LINE_1_SECRET",
+      "    TRACKED_YAML_BLOCK_LINE_2_SECRET",
+      '  api_key: "TRACKED_MULTILINE_QUOTE_1',
+      '    TRACKED_MULTILINE_QUOTE_2"',
+      padLines,
+      "  webhook_secret: |-",
+      "    TRACKED_CROSS_CLIP_BLOCK_LINE_1",
+      "    TRACKED_CROSS_CLIP_BLOCK_LINE_2",
+      "    TRACKED_CROSS_CLIP_BLOCK_LINE_3",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/untracked.yaml",
+    [
+      "service:",
+      "  client_secret: |-",
+      "    UNTRACKED_YAML_BLOCK_LINE_1_SECRET",
+      "    UNTRACKED_YAML_BLOCK_LINE_2_SECRET",
+      "  signing_secret: 'UNTRACKED_MULTILINE_QUOTE_1",
+      "    UNTRACKED_MULTILINE_QUOTE_2'",
+      padLines,
+      "  password: |-",
+      "    UNTRACKED_CROSS_CLIP_BLOCK_LINE_1",
+      "    UNTRACKED_CROSS_CLIP_BLOCK_LINE_2",
+    ].join("\n") + "\n",
+  );
+  const fakeYaml = createFakePaseo();
+  const pYaml = startPlugin({ paseo: fakeYaml.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = pYaml.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-multiline-yaml",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    assert.equal(fakeYaml.calls.length, 1);
+    const promptSent = String(fakeYaml.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "TRACKED_YAML_BLOCK_LINE_1_SECRET",
+      "TRACKED_YAML_BLOCK_LINE_2_SECRET",
+      "TRACKED_MULTILINE_QUOTE_1",
+      "TRACKED_MULTILINE_QUOTE_2",
+      "TRACKED_CROSS_CLIP_BLOCK_LINE_1",
+      "TRACKED_CROSS_CLIP_BLOCK_LINE_2",
+      "TRACKED_CROSS_CLIP_BLOCK_LINE_3",
+      "UNTRACKED_YAML_BLOCK_LINE_1_SECRET",
+      "UNTRACKED_YAML_BLOCK_LINE_2_SECRET",
+      "UNTRACKED_MULTILINE_QUOTE_1",
+      "UNTRACKED_MULTILINE_QUOTE_2",
+      "UNTRACKED_CROSS_CLIP_BLOCK_LINE_1",
+      "UNTRACKED_CROSS_CLIP_BLOCK_LINE_2",
+    ]) {
+      assert.equal(promptSent.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+  } finally {
+    pYaml.stop();
+  }
+
+  // 3. P1 #1: Recovery under real Paseo CreationClient key-reuse + daemon completed-receipt validation semantics:
+  //    (a) permanently hung attempt A must NOT wedge retry B;
+  //    (b) plugin restart after sandbox deletion while daemon retains completed receipts must recover cleanly.
+  const hangParent = tempSandboxParent(t);
+  const fakeHung = createFakePaseo({ hangWorkspaceCreateOnce: true });
+  const pHung = startPlugin({
+    paseo: fakeHung.paseo,
+    aiSandboxParentDir: hangParent,
+    aiSandboxProvisionTimeoutMs: 60,
+    aiGenerateTimeoutMs: 5_000,
+  });
+  try {
+    const subA = pHung.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-hung-a",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    assert.equal((await failure(subA.done)).code, "TIMEOUT");
+
+    const subB = pHung.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-hung-b",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await subB.done;
+    assert.equal(subB.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeHung.calls.length, 1);
+  } finally {
+    pHung.stop();
+  }
+
+  // Plugin restart with daemon-retained completed receipts after sandbox workspace deletion.
+  const restartParent = tempSandboxParent(t);
+  const sharedReceipts = new Map<string, string>();
+  const sharedDeleted = new Set<string>();
+  const fakeBoot1 = createFakePaseo({
+    sharedCompletedReceipts: sharedReceipts,
+    sharedDeletedWorkspaces: sharedDeleted,
+  });
+  const pBoot1 = startPlugin({ paseo: fakeBoot1.paseo, aiSandboxParentDir: restartParent });
+  let firstWsId = "";
+  try {
+    const sub1 = pBoot1.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-restart-1",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub1.done;
+    firstWsId = fakeBoot1.workspaceCreates[0]!.id;
+    assert.ok(sharedReceipts.size >= 1);
+  } finally {
+    pBoot1.stop();
+  }
+  // Externally delete firstWsId while daemon still retains its completed receipt, then start a brand-new plugin instance.
+  fakeBoot1.deleteWorkspace(firstWsId);
+  const fakeBoot2 = createFakePaseo({
+    sharedCompletedReceipts: sharedReceipts,
+    sharedDeletedWorkspaces: sharedDeleted,
+  });
+  const pBoot2 = startPlugin({ paseo: fakeBoot2.paseo, aiSandboxParentDir: restartParent });
+  try {
+    const sub2 = pBoot2.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r5-restart-2",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub2.done;
+    assert.equal(sub2.events.find((e) => e.type === "result")?.type, "result");
+    assert.equal(fakeBoot2.calls.length, 1);
+  } finally {
+    pBoot2.stop();
+  }
+
+  // 4. P1 #2: Opted-out untracked files (85 new source files) never consume patch slots or trigger body-edit
+  //    fingerprint churn; the modified tracked file still receives its diff hunk in the outbound prompt.
+  const budgetRepo = repository(t);
+  budgetRepo.write("src/core.ts", "export const count = 1;\nexport const marker = 'old';\n");
+  budgetRepo.commit("init");
+  budgetRepo.write("src/core.ts", "export const count = 2;\nexport const marker = 'TRACKED_HUNK_MUST_SURVIVE';\n");
+  for (let i = 0; i < 85; i++) {
+    budgetRepo.write(`src/untracked-${String(i).padStart(3, "0")}.ts`, `export const u${i} = ${i};\n`);
+  }
+  const fakeBudget = createFakePaseo();
+  const pBudget = startPlugin({ paseo: fakeBudget.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const ctxBefore = await pBudget.call(aiCommitContextRpc, {
+      cwd: budgetRepo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.equal(ctxBefore.filesIncluded, 1, "only tracked candidate should consume a detailed patch slot when untracked content is opted out");
+    assert.equal(ctxBefore.untrackedCount, 85);
+
+    // Mutating an opted-out untracked file's body must NOT change the commit-context fingerprint.
+    budgetRepo.write("src/untracked-000.ts", "export const u0 = 999999;\n");
+    const ctxAfterBodyEdit = await pBudget.call(aiCommitContextRpc, {
+      cwd: budgetRepo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.equal(ctxAfterBodyEdit.fingerprint, ctxBefore.fingerprint, "opted-out untracked body edits must not trigger stale fingerprint drift");
+
+    // Adding a brand-new untracked filename DOES update the manifest fingerprint.
+    budgetRepo.write("src/untracked-085.ts", "export const u85 = 85;\n");
+    const ctxAfterNewFile = await pBudget.call(aiCommitContextRpc, {
+      cwd: budgetRepo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.notEqual(ctxAfterNewFile.fingerprint, ctxBefore.fingerprint);
+
+    // Generation must still include the tracked file's diff hunk despite 86 opted-out untracked source files.
+    const subBudget = pBudget.subscribe(aiGenerateCommitSub, {
+      cwd: budgetRepo.cwd,
+      requestId: "req-r5-untracked-budget",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: false,
+    });
+    await subBudget.done;
+    const budgetPrompt = String(fakeBudget.calls[0]?.options.prompt ?? "");
+    assert.ok(budgetPrompt.includes("TRACKED_HUNK_MUST_SURVIVE"), "tracked diff hunk must reach model despite 86 opted-out untracked files");
+    assert.equal(budgetPrompt.includes("export const u0 = 999999"), false, "opted-out untracked body must stay out of prompt");
+  } finally {
+    pBudget.stop();
   }
 });

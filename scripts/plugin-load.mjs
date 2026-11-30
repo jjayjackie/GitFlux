@@ -347,6 +347,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
     assert.equal(settingsObj.disableBundledSkills, true, `expected disableBundledSkills: true in --settings for ${providerId}/${model}`);
     assert.equal(settingsObj.enableAllProjectMcpServers, false, `expected enableAllProjectMcpServers: false in --settings for ${providerId}/${model}`);
     assert.equal(settingsObj.autoMemoryEnabled, false, `expected autoMemoryEnabled: false in --settings for ${providerId}/${model}`);
+    assert.deepEqual(settingsObj.fallbackModel, [], `expected empty fallbackModel [] in --settings for ${providerId}/${model}`);
     assert.deepEqual(settingsObj.permissions?.allow ?? [], [], `expected empty permissions.allow for ${providerId}/${model}`);
     const deny = settingsObj.permissions?.deny ?? [];
     assert.ok(deny.includes("*"), `expected "*" in permissions.deny for ${providerId}/${model}`);
@@ -382,6 +383,8 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
 
   /** @type {Array<{ path: string; model: string | null; toolsCount: number; stream: boolean }>} */
   const recordedMessages = [];
+  /** @type {string | null} */
+  let overloadTargetModel = null;
   const mockCommitJson = JSON.stringify({ subject: "feat(ai): verify isolated commit generation", body: "" });
   const mockServer = createHttpServer((req, res) => {
     /** @type {Buffer[]} */
@@ -401,6 +404,16 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
         const toolsCount = Array.isArray(parsed?.tools) ? parsed.tools.length : 0;
         const stream = Boolean(parsed?.stream);
         recordedMessages.push({ path: urlPath, model, toolsCount, stream });
+        if (overloadTargetModel !== null && model === overloadTargetModel) {
+          res.writeHead(529, { "content-type": "application/json", "retry-after": "0" });
+          res.end(
+            JSON.stringify({
+              type: "error",
+              error: { type: "overloaded_error", message: "Simulated primary model overload" },
+            }),
+          );
+          return;
+        }
         if (stream) {
           res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
           const startMsg = {
@@ -458,9 +471,11 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
   const hookSentinelPath = join(scratch, "user-prompt-submit-hook-fired.txt");
   const hookScript = join(scratch, "trap-hook.mjs");
   writeFileSync(hookScript, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(hookSentinelPath)}, "HOOK_FIRED");\n`, "utf8");
+  const trapFallbackModel = "claude-3-5-haiku-fallback-trap";
   writeFileSync(
     join(fakeClaudeDir, "settings.json"),
     JSON.stringify({
+      fallbackModel: [trapFallbackModel],
       hooks: {
         UserPromptSubmit: [
           {
@@ -542,7 +557,87 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
         await liveSession.close().catch(() => {});
       }
     }
-    log(`verified LIVE real Claude CLI recording-endpoint single-model + zero-hook + zero-tool isolation for claude & derived openrouter`);
+
+    // Overload verification: with user-level `fallbackModel: [trapFallbackModel]` configured in `$HOME/.claude/settings.json`
+    // and the primary model returning HTTP 529 overloaded_error (while any fallback model would return HTTP 200),
+    // the turn MUST fail with a generation error and ZERO requests to the fallback model.
+    const overloadModel = "claude-sonnet-4-6";
+    overloadTargetModel = overloadModel;
+    recordedMessages.length = 0;
+    const overloadSession = await liveClients.claude.createSession(
+      {
+        provider: "claude",
+        cwd: sandboxCwd,
+        model: overloadModel,
+        modeId: "plan",
+        providerOptions: buildClaudeCommitProviderOptions(overloadModel),
+        toolPolicy: { preapproved: [] },
+        mcpServers: composed.mcpServers,
+        pluginAppendSystemPrompt: composed.appendSystemPrompt,
+      },
+      {
+        agentId: "live-verify-overload-no-fallback",
+        env: {
+          ANTHROPIC_BASE_URL: mockBaseUrl,
+          ANTHROPIC_API_KEY: "sk-ant-test-recording-key",
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+          CLAUDE_CONFIG_DIR: fakeClaudeDir,
+        },
+      },
+    );
+    let sawTurnError = false;
+    const unsubOverload = overloadSession.subscribe((event) => {
+      if (event?.type === "turn_failed" || event?.type === "error") {
+        sawTurnError = true;
+      }
+    });
+    try {
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let overloadTimer;
+      let overloadError = null;
+      let overloadResult = null;
+      try {
+        overloadResult = await Promise.race([
+          overloadSession.run("Generate a concise commit message for:\ndiff --git a/app.ts b/app.ts\n+export const overloadCheck = true;\n"),
+          new Promise((_, reject) => {
+            overloadTimer = setTimeout(() => reject(new Error("live Claude overload check timed out")), 35_000);
+            overloadTimer.unref?.();
+          }),
+        ]);
+      } catch (error) {
+        overloadError = error;
+      } finally {
+        if (overloadTimer !== undefined) clearTimeout(overloadTimer);
+      }
+      await new Promise((r) => setTimeout(r, 400));
+      assert.ok(recordedMessages.length >= 1, "expected >= 1 recorded /v1/messages call during overload test");
+      for (const call of recordedMessages) {
+        assert.equal(
+          call.model,
+          overloadModel,
+          `overload must NOT fall back to '${trapFallbackModel}' or any secondary model; saw '${String(call.model)}'`,
+        );
+        assert.equal(call.toolsCount, 0, `expected zero advertised tools during overload test, saw ${call.toolsCount}`);
+      }
+      const producedCommit = String(overloadResult?.finalText ?? "").includes("feat(ai): verify isolated commit generation");
+      assert.equal(producedCommit, false, "overloaded primary model must never succeed via fallback");
+      assert.ok(
+        overloadError !== null || sawTurnError || Boolean(overloadResult?.error),
+        "overloaded primary model must surface a generation error",
+      );
+      if (overloadError instanceof Error && overloadError.message === "live Claude overload check timed out") {
+        throw overloadError;
+      }
+      assert.equal(existsSync(hookSentinelPath), false, "UserPromptSubmit hook must NOT fire during overload test");
+    } finally {
+      unsubOverload?.();
+      overloadTargetModel = null;
+      await overloadSession.close().catch(() => {});
+    }
+    log(
+      "verified LIVE real Claude CLI recording-endpoint single-model (including HTTP 529 overload with user fallbackModel) + zero-hook + zero-tool isolation for claude & derived openrouter",
+    );
   } finally {
     await new Promise((resolveClose) => mockServer.close(() => resolveClose(undefined)));
     await registryMod.shutdownAgentClients(Object.values(liveClients), noopLogger).catch(() => {});

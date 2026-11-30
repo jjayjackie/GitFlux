@@ -9,7 +9,7 @@
 //                            injection, cancellation, reconnect dedup via `requestId`, and strict cleanup.
 
 import type { PluginSettings } from "@getpaseo/plugin/server";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -158,7 +158,8 @@ interface ProviderConfigSpec {
   label?: string;
   enabled?: boolean;
   extends?: string;
-  options?: Record<string, unknown>;
+  options?: unknown;
+  params?: unknown;
 }
 
 const OVERRIDDEN_CLAUDE_EXTRA_ARGS = new Set([
@@ -170,76 +171,98 @@ const OVERRIDDEN_CLAUDE_EXTRA_ARGS = new Set([
 ]);
 const ALLOWED_CLAUDE_HOST_SETTINGS_KEYS = new Set(["sandbox", "permissions"]);
 
-/** Collects host-configured Claude `options.extraArgs` or `options.settings` entries that GitFlux cannot safely override. */
-function findUnsupportedClaudeHostOverrides(providerId: string, configMap: ProviderConfigMap): string[] {
-  const unsupported = new Set<string>();
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Resolves the effective host provider options record matching Paseo 0.18.1 `provider-registry.js`:
+ * - Within an entry, `options ?? params` (`options` wins as a whole record over legacy `params`).
+ * - Across `extends`, a derived provider's own `options ?? params` replaces its parent's record;
+ *   only when absent does it inherit the parent's effective options.
+ */
+function resolveEffectiveProviderOptions(
+  providerId: string,
+  configMap: ProviderConfigMap,
+): { found: boolean; value: unknown } {
   const visited = new Set<string>();
   let current: string | null = providerId.trim();
   for (let depth = 0; depth < 5 && current; depth++) {
     if (visited.has(current)) break;
     visited.add(current);
-    const specs: Array<ProviderConfigSpec | undefined> = [
-      configMap.providerOverrides[current],
-      configMap.providers[current],
-    ];
-    let nextParent: string | null = null;
-    for (const spec of specs) {
-      if (!spec || typeof spec !== "object") continue;
-      if (typeof spec.extends === "string" && spec.extends.trim() !== "" && !nextParent) {
-        nextParent = spec.extends.trim();
-      }
-      const opts =
-        spec.options && typeof spec.options === "object"
-          ? (spec.options as { extraArgs?: unknown; settings?: unknown })
-          : undefined;
-      const extraArgs = opts?.extraArgs;
-      if (extraArgs !== undefined) {
-        if (extraArgs && typeof extraArgs === "object" && !Array.isArray(extraArgs)) {
-          for (const key of Object.keys(extraArgs as Record<string, unknown>)) {
-            if (!OVERRIDDEN_CLAUDE_EXTRA_ARGS.has(key)) {
-              unsupported.add(`extraArgs.${key}`);
-            }
-          }
-        } else {
-          unsupported.add("extraArgs");
-        }
-      }
-      const settings = opts?.settings;
-      if (settings !== undefined) {
-        if (settings && typeof settings === "object" && !Array.isArray(settings)) {
-          for (const key of Object.keys(settings as Record<string, unknown>)) {
-            if (!ALLOWED_CLAUDE_HOST_SETTINGS_KEYS.has(key)) {
-              unsupported.add(`settings.${key}`);
-            }
-          }
-        } else {
-          unsupported.add("settings");
-        }
-      }
+    const rawSpec: unknown = configMap.providerOverrides[current] ?? configMap.providers[current];
+    if (rawSpec === undefined) break;
+    if (!isPlainObject(rawSpec)) return { found: true, value: rawSpec };
+    const spec = rawSpec as ProviderConfigSpec;
+    const own = spec.options ?? spec.params;
+    if (own !== undefined && own !== null) {
+      return { found: true, value: own };
     }
-    current = nextParent;
+    current = typeof spec.extends === "string" && spec.extends.trim() !== "" ? spec.extends.trim() : null;
+  }
+  return { found: false, value: undefined };
+}
+
+/** Collects host-configured Claude `options`/`params` entries that GitFlux cannot safely override. */
+function findUnsupportedClaudeHostOverrides(providerId: string, configMap: ProviderConfigMap): string[] {
+  const effective = resolveEffectiveProviderOptions(providerId, configMap);
+  if (!effective.found) return [];
+  if (!isPlainObject(effective.value)) return ["options"];
+  const unsupported = new Set<string>();
+  const extraArgs = effective.value.extraArgs;
+  if (extraArgs !== undefined) {
+    if (isPlainObject(extraArgs)) {
+      for (const key of Object.keys(extraArgs)) {
+        if (!OVERRIDDEN_CLAUDE_EXTRA_ARGS.has(key)) {
+          unsupported.add(`extraArgs.${key}`);
+        }
+      }
+    } else {
+      unsupported.add("extraArgs");
+    }
+  }
+  const settings = effective.value.settings;
+  if (settings !== undefined) {
+    if (isPlainObject(settings)) {
+      for (const key of Object.keys(settings)) {
+        if (!ALLOWED_CLAUDE_HOST_SETTINGS_KEYS.has(key)) {
+          unsupported.add(`settings.${key}`);
+        }
+      }
+    } else {
+      unsupported.add("settings");
+    }
   }
   return [...unsupported].sort();
 }
 
 interface ProviderConfigMap {
+  verified: boolean;
   providerOverrides: Record<string, ProviderConfigSpec>;
   providers: Record<string, ProviderConfigSpec>;
 }
 
 async function readProviderConfigMap(paseo: ServerPaseoApi | undefined): Promise<ProviderConfigMap> {
-  const empty: ProviderConfigMap = { providerOverrides: {}, providers: {} };
+  const unverified: ProviderConfigMap = { verified: false, providerOverrides: {}, providers: {} };
   try {
     const configApi = paseo?.config;
-    if (!configApi || typeof configApi.get !== "function") return empty;
+    if (!configApi || typeof configApi.get !== "function") return unverified;
     const res = await configApi.get();
-    const raw = res?.config as unknown as Partial<ProviderConfigMap> | undefined;
+    if (!isPlainObject(res) || !isPlainObject(res.config)) return unverified;
+    const raw = res.config;
+    if (raw.providerOverrides !== undefined && !isPlainObject(raw.providerOverrides)) return unverified;
+    if (raw.providers !== undefined && !isPlainObject(raw.providers)) return unverified;
     return {
-      providerOverrides: raw?.providerOverrides && typeof raw.providerOverrides === "object" ? raw.providerOverrides : {},
-      providers: raw?.providers && typeof raw.providers === "object" ? raw.providers : {},
+      verified: true,
+      providerOverrides: isPlainObject(raw.providerOverrides)
+        ? (raw.providerOverrides as Record<string, ProviderConfigSpec>)
+        : {},
+      providers: isPlainObject(raw.providers)
+        ? (raw.providers as Record<string, ProviderConfigSpec>)
+        : {},
     };
   } catch {
-    return empty;
+    return unverified;
   }
 }
 
@@ -252,7 +275,8 @@ function resolveAdapterFromMap(providerId: string, configMap: ProviderConfigMap)
   };
   if (isKnown(current)) return current.toLowerCase();
   for (let depth = 0; depth < 4; depth++) {
-    const extended = configMap.providerOverrides[current]?.extends ?? configMap.providers[current]?.extends;
+    const rawSpec: unknown = configMap.providerOverrides[current] ?? configMap.providers[current];
+    const extended = isPlainObject(rawSpec) ? rawSpec.extends : undefined;
     if (typeof extended !== "string" || extended.trim() === "") break;
     current = extended.trim();
     if (isKnown(current)) return current.toLowerCase();
@@ -270,7 +294,14 @@ function evaluateAdapterEligibility(
   configMap?: ProviderConfigMap,
 ): { commitEligible: boolean; ineligibleCode: AiProviderIneligibleCode | null; ineligibleReason: string | null } {
   if (adapter === "claude") {
-    const blockedOverrides = configMap ? findUnsupportedClaudeHostOverrides(providerId, configMap) : [];
+    if (!configMap || !configMap.verified) {
+      return {
+        commitEligible: false,
+        ineligibleCode: "unverified_host_config",
+        ineligibleReason: `Unable to verify Paseo daemon provider configuration for '${providerId}'; refusing to launch commit generation with unverified host options.`,
+      };
+    }
+    const blockedOverrides = findUnsupportedClaudeHostOverrides(providerId, configMap);
     if (blockedOverrides.length > 0) {
       return {
         commitEligible: false,
@@ -335,7 +366,7 @@ function providersOf(paseo: ServerPaseoApi | undefined): ServerPaseoApi["provide
 
 async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promise<{ entries: AiProviderEntry[]; configMap: ProviderConfigMap }> {
   const providers = providersOf(paseo);
-  if (!providers) return { entries: [], configMap: { providerOverrides: {}, providers: {} } };
+  if (!providers) return { entries: [], configMap: { verified: false, providerOverrides: {}, providers: {} } };
   const configMap = await readProviderConfigMap(paseo);
   let rawEntries: readonly RawProviderEntry[] = [];
   try {
@@ -381,12 +412,13 @@ async function fetchSnapshotEntries(paseo: ServerPaseoApi, cwd?: string): Promis
   }
 
   // Also surface custom providers declared in daemon config if snapshot hasn't hydrated them yet.
-  for (const [id, spec] of Object.entries(configMap.providers)) {
+  for (const [id, rawSpec] of Object.entries(configMap.providers)) {
     if (!id.trim() || byId.has(id)) continue;
+    const spec = isPlainObject(rawSpec) ? (rawSpec as ProviderConfigSpec) : null;
     const eligibility = evaluateAdapterEligibility(id, resolveAdapterFromMap(id, configMap), configMap);
     byId.set(id, {
       id,
-      label: spec?.label?.trim() || id,
+      label: typeof spec?.label === "string" && spec.label.trim() ? spec.label.trim() : id,
       source: "custom",
       status: spec?.enabled === false ? "disabled" : "configured",
       enabled: spec?.enabled !== false,
@@ -663,9 +695,17 @@ interface SandboxWorkspaceState {
 
 const sandboxWorkspaces = new WeakMap<object, SandboxWorkspaceState>();
 
-function sandboxIdempotencyKey(sandboxDir: string, epoch: number): string {
-  const dirHash = createHash("sha256").update(sandboxDir).digest("hex").slice(0, 16);
-  return `gitflux-ai-sandbox:${dirHash}:${epoch}`;
+/**
+ * Allocates a fresh per-attempt idempotency key for `workspaces.create`:
+ * - Paseo's `CreationClient` maps an in-flight `idempotencyKey` back to the same pending promise (with no transport
+ *   timeout), so reusing a timed-out key wedges every subsequent retry.
+ * - Paseo's daemon retains completed creation receipts across plugin restarts and rejects a reused key if the
+ *   previously created workspace was later deleted (`validateCompletedCreation`).
+ * Duplicate avoidance instead relies on single-flight `state.pending`, paginated `findExistingSandboxWorkspace`,
+ * and `reconcileSandboxWorkspace` archiving any late duplicate.
+ */
+function nextSandboxIdempotencyKey(): string {
+  return `gitflux-ai-sandbox:${randomUUID()}`;
 }
 
 function archiveWorkspaceBestEffort(paseo: PaseoApi, workspaceId: string): void {
@@ -843,7 +883,7 @@ async function ensureSandboxWorkspace(
       source: { kind: "directory", path: sandboxDir },
       background: true,
       title: "GitFlux AI Sandbox",
-      idempotencyKey: sandboxIdempotencyKey(sandboxDir, provisionEpoch),
+      idempotencyKey: nextSandboxIdempotencyKey(),
       metadata: { [SANDBOX_WORKSPACE_METADATA_KEY]: true },
     });
     // Reconcile even if the outer provisioning race times out: adopts the first winner or archives any late duplicate.
