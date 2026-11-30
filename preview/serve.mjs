@@ -120,6 +120,34 @@ const unavailablePaseo = new Proxy(
 function createPreviewFixturePaseo() {
   const entries = [
     {
+      provider: "claude",
+      status: "ready",
+      enabled: true,
+      source: "builtin",
+      label: "Claude",
+      models: [
+        {
+          provider: "claude",
+          id: "claude-3.5-haiku",
+          label: "Claude 3.5 Haiku",
+          isDefault: true,
+          isSelectable: true,
+          defaultThinkingOptionId: "medium",
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium", isDefault: true },
+            { id: "high", label: "High" },
+          ],
+        },
+        {
+          provider: "claude",
+          id: "claude-sonnet-4",
+          label: "Claude Sonnet 4",
+          isSelectable: true,
+        },
+      ],
+    },
+    {
       provider: "codex",
       status: "ready",
       enabled: true,
@@ -181,11 +209,14 @@ function createPreviewFixturePaseo() {
     },
   ];
   let nextId = 1;
+  let nextWorkspaceId = 1;
+  /** @type {Array<{ id: string, workspaceDirectory?: string, background?: boolean, metadata?: Record<string, unknown>, archivingAt?: null }>} */
+  const workspaces = [];
   /** @param {any} options */
   const createAgent = async (options) => {
     const id = `preview-ai-${nextId++}`;
     const prompt = String(options?.prompt ?? "");
-    const providerModel = String(options?.config?.provider ?? "codex/gpt-5-mini");
+    const providerModel = String(options?.config?.provider ?? "claude/claude-3.5-haiku");
     let archived = false;
     /** @type {(() => void) | null} */
     let wake = null;
@@ -281,6 +312,20 @@ function createPreviewFixturePaseo() {
       },
     },
     workspaces: {
+      async list() {
+        return { entries: [...workspaces], requestId: "preview", pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      async create(options) {
+        const ws = {
+          id: `preview-ws-${nextWorkspaceId++}`,
+          workspaceDirectory: options?.source?.kind === "directory" ? options.source.path : undefined,
+          background: Boolean(options?.background),
+          metadata: options?.metadata ?? {},
+          archivingAt: null,
+        };
+        workspaces.push(ws);
+        return { id: ws.id };
+      },
       ref() {
         return {
           agents: {
@@ -316,6 +361,9 @@ async function createHost(hostId) {
 
   const implemented = {
     handle: register,
+    addHook() {
+      return () => {};
+    },
     registerSettings(definition) {
       defineSettings(definition);
       if (definition.scope !== "host") throw new Error("Device settings belong to the client");

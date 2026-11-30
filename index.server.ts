@@ -38,7 +38,10 @@ export function createContribution(overrides: Omit<DepsOverrides, "policy" | "ai
     const aiSettingsReader = ai.createAiSettingsReader(server.registerSettings(aiSettings));
     const deps = createDeps({ ...overrides, policy, aiSettings: aiSettingsReader });
     for (const domain of DOMAINS) domain.register(server, deps);
-    return () => {};
+    const unhookAi = ai.registerLifecycleHooks(server);
+    return () => {
+      unhookAi();
+    };
   };
 }
 

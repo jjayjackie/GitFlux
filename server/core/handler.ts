@@ -27,10 +27,10 @@
 //   Registrar                                the part of PluginServerContext a domain's `register` uses.
 
 import type { PluginRpcContract, PluginSubscriptionContract } from "@getpaseo/plugin";
-import type { PluginHandlerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import { encodeGitError, gitErrorFrom, type GitErrorInfo } from "../../shared/errors.ts";
-import { LOCK_WAIT_MS } from "../../shared/limits.ts";
+import { AI_ARCHIVE_TIMEOUT_MS, AI_GENERATE_TIMEOUT_MS, LOCK_WAIT_MS } from "../../shared/limits.ts";
 import { DEFAULT_AI_COMMIT_SETTINGS, type AiCommitSettings, type SafetyPolicy } from "../../shared/settings.ts";
 import { GitError, capDetail } from "./errors.ts";
 import { DEFAULT_DEADLINES, bindTools, type Deadlines, type GitKind, type GitTools } from "./exec.ts";
@@ -48,6 +48,7 @@ export type ServerPaseoApi = PluginHandlerContext["paseo"];
  */
 export interface Registrar {
   handle(...args: never[]): unknown;
+  addHook?: PluginServerContext["addHook"];
 }
 
 /** What every handler depends on, supplied by index.server.ts (or by tests and the preview). */
@@ -60,6 +61,10 @@ export interface ServerDeps {
   deadlines: Readonly<Deadlines>;
   /** How long a write waits for its repository's queue before REPOSITORY_BUSY. Only tests shorten it. */
   lockWaitMs: number;
+  /** End-to-end deadline for an AI commit generation turn. Only tests shorten it. */
+  aiGenerateTimeoutMs: number;
+  /** Bound on AI agent archive cleanup. Only tests shorten it. */
+  aiArchiveTimeoutMs: number;
 }
 
 export interface DepsOverrides {
@@ -67,6 +72,8 @@ export interface DepsOverrides {
   aiSettings?: () => Promise<AiCommitSettings>;
   deadlines?: Partial<Deadlines>;
   lockWaitMs?: number;
+  aiGenerateTimeoutMs?: number;
+  aiArchiveTimeoutMs?: number;
 }
 
 export function createDeps(overrides: DepsOverrides = {}): ServerDeps {
@@ -75,6 +82,8 @@ export function createDeps(overrides: DepsOverrides = {}): ServerDeps {
     aiSettings: overrides.aiSettings ?? (async () => DEFAULT_AI_COMMIT_SETTINGS),
     deadlines: { ...DEFAULT_DEADLINES, ...overrides.deadlines },
     lockWaitMs: overrides.lockWaitMs ?? LOCK_WAIT_MS,
+    aiGenerateTimeoutMs: overrides.aiGenerateTimeoutMs ?? AI_GENERATE_TIMEOUT_MS,
+    aiArchiveTimeoutMs: overrides.aiArchiveTimeoutMs ?? AI_ARCHIVE_TIMEOUT_MS,
   };
 }
 

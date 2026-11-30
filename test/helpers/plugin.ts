@@ -37,6 +37,9 @@ export interface StartOptions {
   deadlines?: Partial<Deadlines>;
   /** A shorter wait for a repository's queue, for REPOSITORY_BUSY tests. */
   lockWaitMs?: number;
+  /** Shorter AI generation / archive deadlines for timeout tests. */
+  aiGenerateTimeoutMs?: number;
+  aiArchiveTimeoutMs?: number;
   /** Optional Paseo API double for AI integration tests. */
   paseo?: unknown;
 }
@@ -61,6 +64,8 @@ export interface Plugin {
   subscriptionNames(): string[];
   /** The settings documents registered, by id. */
   settings: Map<string, FakeSettings>;
+  /** Lifecycle hooks registered via `server.addHook`, by hook name. */
+  hooks: Map<string, Array<(payload: unknown, context: unknown) => Promise<unknown>>>;
   stop(): void;
 }
 
@@ -101,6 +106,7 @@ export function startPlugin(options: StartOptions = {}): Plugin {
   const handlers = new Map<string, { contract: PluginRpcContract; handler: RawHandler }>();
   const subscriptions = new Map<string, { contract: PluginSubscriptionContract; handler: RawHandler }>();
   const settings = new Map<string, FakeSettings>();
+  const hooks = new Map<string, Array<(payload: unknown, context: unknown) => Promise<unknown>>>();
   const paseo = options.paseo ?? unavailablePaseo;
   const known = {
     handle(contract: PluginRpcContract | PluginSubscriptionContract, handler: RawHandler) {
@@ -112,6 +118,18 @@ export function startPlugin(options: StartOptions = {}): Plugin {
       if (handlers.has(contract.name) || subscriptions.has(contract.name)) throw new Error(`Duplicate RPC handler: ${contract.name}`);
       if (isSub) subscriptions.set(contract.name, { contract: contract as PluginSubscriptionContract, handler });
       else handlers.set(contract.name, { contract: contract as PluginRpcContract, handler });
+    },
+    addHook(name: string, handler: (payload: unknown, context: unknown) => Promise<unknown>) {
+      const list = hooks.get(name) ?? [];
+      list.push(handler);
+      hooks.set(name, list);
+      return () => {
+        const current = hooks.get(name);
+        if (!current) return;
+        const next = current.filter((item) => item !== handler);
+        if (next.length === 0) hooks.delete(name);
+        else hooks.set(name, next);
+      };
     },
     registerSettings(definition: { id: string; scope: string }) {
       if (definition.scope !== "host") throw new Error(`Settings ${definition.id}: expected host scope`);
@@ -129,7 +147,12 @@ export function startPlugin(options: StartOptions = {}): Plugin {
     },
   }) as unknown as PluginServerContext;
 
-  const contribute = createContribution({ deadlines: options.deadlines, lockWaitMs: options.lockWaitMs });
+  const contribute = createContribution({
+    deadlines: options.deadlines,
+    lockWaitMs: options.lockWaitMs,
+    aiGenerateTimeoutMs: options.aiGenerateTimeoutMs,
+    aiArchiveTimeoutMs: options.aiArchiveTimeoutMs,
+  });
   const cleanup = contribute(server);
 
   return {
@@ -184,6 +207,7 @@ export function startPlugin(options: StartOptions = {}): Plugin {
     names: () => [...handlers.keys()],
     subscriptionNames: () => [...subscriptions.keys()],
     settings,
+    hooks,
     stop: () => {
       if (typeof cleanup === "function") cleanup();
     },

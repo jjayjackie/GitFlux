@@ -10,10 +10,10 @@
 
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { AI_ACTIVE_JOBS_MAX, AI_COLLECT_TIMEOUT_MS, AI_GENERATE_TIMEOUT_MS } from "../shared/limits.ts";
+import { AI_ACTIVE_JOBS_MAX, AI_COLLECT_TIMEOUT_MS } from "../shared/limits.ts";
 import {
   aiCatalogRpc,
   aiCommitContextRpc,
@@ -89,6 +89,23 @@ export function register(server: Registrar, deps: ServerDeps): void {
     };
   });
   handleSubscription(server, deps, aiGenerateCommitSub, { kind: "read" }, (input, ctx) => runGenerateSubscription(input, ctx));
+}
+
+/**
+ * Defense-in-depth lifecycle hook: strips host/plugin-contributed tools, MCP servers, and appended prompts from
+ * GitFlux's ephemeral commit-message agents on Paseo 0.18.1+.
+ */
+export function registerLifecycleHooks(server: Registrar): () => void {
+  if (typeof server.addHook !== "function") return () => {};
+  return server.addHook("agent.open.before", async ({ request }) => {
+    if (request.labels?.plugin !== "gitflux" || request.labels?.task !== "commit-message") return;
+    return {
+      ...request,
+      tools: [],
+      mcpServers: {},
+      appendSystemPrompt: [],
+    };
+  });
 }
 
 // --- Paseo provider catalog helpers --------------------------------------------------------------
@@ -335,12 +352,19 @@ async function resolveModelSelection(
       throw new GitError("AI_PROVIDER_NOT_FOUND", `Paseo provider '${explicitProvider}' is disabled on this host`);
     }
   } else {
+    // Auto-select ONLY among enabled providers whose underlying adapter supports verified tool-denial.
+    const enabledEntries = entries.filter((entry) => entry.enabled);
+    const adapters = await Promise.all(enabledEntries.map(async (entry) => ({ entry, adapter: await resolveAdapterFamily(paseo, entry.id) })));
+    const verified = adapters.filter(({ adapter }) => VERIFIED_TOOL_FREE_ADAPTERS.has(adapter)).map(({ entry }) => entry);
     providerEntry =
-      entries.find((entry) => entry.enabled && entry.status === "ready" && entry.models.length > 0) ??
-      entries.find((entry) => entry.enabled && entry.models.length > 0) ??
-      entries.find((entry) => entry.enabled && entry.status === "ready");
+      verified.find((entry) => entry.status === "ready" && entry.models.length > 0) ??
+      verified.find((entry) => entry.models.length > 0) ??
+      verified.find((entry) => entry.status === "ready");
     if (!providerEntry) {
-      throw new GitError("AI_UNAVAILABLE", "No enabled Paseo AI provider is ready on this host");
+      throw new GitError(
+        "AI_UNAVAILABLE",
+        "No enabled Paseo provider with verified tool-free isolation (Claude or OpenCode, or a custom provider extending them) is ready on this host",
+      );
     }
     providerId = providerEntry.id;
   }
@@ -396,6 +420,7 @@ const CLAUDE_DISALLOWED_TOOLS = [
   "Write",
   "MultiEdit",
   "NotebookEdit",
+  "NotebookRead",
   "Read",
   "Glob",
   "Grep",
@@ -406,13 +431,14 @@ const CLAUDE_DISALLOWED_TOOLS = [
   "Task",
   "Skill",
   "TodoWrite",
+  "ToolSearch",
 ];
 
-const SAFE_READONLY_MODE_RE = /^(?:read[-_]?only|plan|chat|ask)$/i;
+/** Adapters with verified, schema-enforced tool-denial across built-in and MCP tools on Paseo 0.18.1. */
+const VERIFIED_TOOL_FREE_ADAPTERS = new Set(["claude", "opencode"]);
 
 interface ProviderModeInfo {
   id: string;
-  isUnattended?: boolean;
 }
 
 /** Resolves the underlying Paseo adapter family for built-in or derived custom providers (`extends`). */
@@ -457,8 +483,9 @@ async function listProviderModes(paseo: PaseoApi, providerId: string, cwd: strin
 }
 
 /**
- * Constructs an enforceable non-writing / tool-disabled agent configuration for the selected Paseo provider.
- * Refuses with `AI_UNAVAILABLE` if an unknown provider cannot guarantee a restricted mode.
+ * Constructs a verified tool-denied agent configuration for the selected Paseo provider.
+ * Refuses adapters whose effective tool/filesystem restrictions cannot be established on Paseo 0.18.1
+ * (including Codex read-only mode, which still permits filesystem reads, and unknown adapters).
  */
 async function buildRestrictedAgentConfig(
   paseo: PaseoApi,
@@ -479,26 +506,21 @@ async function buildRestrictedAgentConfig(
     mcpServers: {},
   };
 
-  if (adapter === "codex") {
-    const readOnlyMode = modes.find((mode) => mode.id === "read-only");
-    return {
-      ...base,
-      ...(readOnlyMode ? { modeId: readOnlyMode.id } : {}),
-      options: {
-        sandbox_mode: "read-only",
-        approval_policy: "untrusted",
-        web_search: "disabled",
-      },
-    };
-  }
-
   if (adapter === "claude") {
     const planMode = modes.find((mode) => mode.id === "plan");
+    const defaultMode = modes.find((mode) => mode.id === "default");
     return {
       ...base,
-      ...(planMode ? { modeId: planMode.id } : {}),
+      ...(planMode ? { modeId: planMode.id } : defaultMode ? { modeId: defaultMode.id } : {}),
       options: {
+        allowedTools: [],
         disallowedTools: CLAUDE_DISALLOWED_TOOLS,
+        extraArgs: { tools: "", "strict-mcp-config": null },
+        settings: {
+          permissions: {
+            deny: ["*", "mcp__*", ...CLAUDE_DISALLOWED_TOOLS],
+          },
+        },
       },
     };
   }
@@ -513,19 +535,85 @@ async function buildRestrictedAgentConfig(
     };
   }
 
-  // Unknown / custom adapter: require an explicit non-unattended read-only/plan/chat/ask mode.
-  const safeMode = modes.find((mode) => mode.isUnattended !== true && SAFE_READONLY_MODE_RE.test(mode.id));
-  if (safeMode) {
-    return {
-      ...base,
-      modeId: safeMode.id,
-    };
-  }
-
   throw new GitError(
     "AI_UNAVAILABLE",
-    `Provider '${resolved.providerId}' does not expose an enforceable read-only or tool-free mode for safe commit message generation`,
+    `Provider '${resolved.providerId}' (adapter '${adapter}') does not expose verified tool-denial controls on Paseo 0.18.1; select a Claude or OpenCode provider (or a custom provider extending one of them)`,
   );
+}
+
+// --- owned isolated sandbox workspace (prevents workspaceAutoName prompt leaks & workspace accumulation) ---
+
+const SANDBOX_WORKSPACE_METADATA_KEY = "gitflux.aiSandbox";
+const sandboxWorkspaces = new WeakMap<object, { id?: string; pending?: Promise<string> }>();
+
+function sandboxDirectoryPath(): string {
+  const seed = process.env.PASEO_HOME ?? homedir();
+  const suffix = createHash("sha256").update(seed).digest("hex").slice(0, 12);
+  return join(tmpdir(), `gitflux-ai-sandbox-${suffix}`);
+}
+
+function clearCachedSandboxWorkspace(paseo: PaseoApi): void {
+  const state = sandboxWorkspaces.get(paseo);
+  if (state) state.id = undefined;
+}
+
+/**
+ * Ensures one persistent, explicitly owned background workspace over an empty temp directory.
+ * Creating this workspace with NO agent and NO prompt prevents Paseo's `workspaceAutoName.scheduleForDirectory`
+ * from ever sending commit evidence to a secondary metadata-generation provider, and reusing one workspace
+ * avoids accumulating host registry records across repeated generations.
+ */
+async function ensureSandboxWorkspace(paseo: PaseoApi, signal: AbortSignal, makeAbortError: () => GitError): Promise<string> {
+  if (!paseo.workspaces || typeof paseo.workspaces.ref !== "function" || typeof paseo.workspaces.create !== "function") {
+    throw new GitError("AI_UNAVAILABLE", "Paseo workspace isolation API is unavailable on this host");
+  }
+  const sandboxDir = sandboxDirectoryPath();
+  await mkdir(sandboxDir, { recursive: true, mode: 0o700 });
+
+  let state = sandboxWorkspaces.get(paseo);
+  if (!state) {
+    state = {};
+    sandboxWorkspaces.set(paseo, state);
+  }
+  if (state.id) return state.id;
+  if (state.pending) return raceAbort(state.pending, signal, makeAbortError);
+
+  const provision = (async () => {
+    if (typeof paseo.workspaces.list === "function") {
+      try {
+        const listed = await paseo.workspaces.list({ includeBackground: true });
+        const existing = listed?.entries?.find(
+          (ws) =>
+            ws.metadata?.[SANDBOX_WORKSPACE_METADATA_KEY] === true &&
+            !ws.archivingAt &&
+            ws.workspaceDirectory === sandboxDir,
+        );
+        if (existing?.id) {
+          state.id = existing.id;
+          return existing.id;
+        }
+      } catch {
+        // fall through to creating the owned sandbox workspace
+      }
+    }
+    const created = await paseo.workspaces.create({
+      source: { kind: "directory", path: sandboxDir },
+      background: true,
+      title: "GitFlux AI Sandbox",
+      metadata: { [SANDBOX_WORKSPACE_METADATA_KEY]: true },
+    });
+    if (!created?.id) {
+      throw new GitError("AI_UNAVAILABLE", "Paseo did not return an ID for the isolated GitFlux AI sandbox workspace");
+    }
+    state.id = created.id;
+    return created.id;
+  })().finally(() => {
+    if (state.pending === provision) state.pending = undefined;
+  });
+
+  state.pending = provision;
+  provision.catch(() => {});
+  return raceAbort(provision, signal, makeAbortError);
 }
 
 // --- timeline text extraction fallback -----------------------------------------------------------
@@ -546,13 +634,13 @@ function extractLastAssistantText(payload: PaseoTimelinePayload | null | undefin
 
 // --- abortable race helper -----------------------------------------------------------------------
 
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, makeAbortError: () => GitError): Promise<T> {
   if (signal.aborted) {
     promise.catch(() => {});
-    return Promise.reject(new GitError("AI_CANCELLED", "Commit message generation was cancelled"));
+    return Promise.reject(makeAbortError());
   }
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new GitError("AI_CANCELLED", "Commit message generation was cancelled"));
+    const onAbort = () => reject(makeAbortError());
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => {
@@ -647,94 +735,40 @@ async function executeGeneration(
   signal: AbortSignal,
   emit: (event: AiGenerateEvent) => Promise<void>,
 ): Promise<AiGenerateEvent> {
-  const deadlineAt = Date.now() + AI_GENERATE_TIMEOUT_MS;
+  const generateTimeoutMs = ctx.deps.aiGenerateTimeoutMs;
+  const archiveTimeoutMs = ctx.deps.aiArchiveTimeoutMs;
+  const deadlineAt = Date.now() + generateTimeoutMs;
+
+  // Arm a single end-to-end deadline signal at admission so stalled SDK calls (including agents.create with
+  // timeout: 0, timeline.refetch, or workspace provisioning) are interrupted cleanly when the deadline expires.
+  const runController = new AbortController();
+  let timedOut = false;
+  const makeAbortError = (): GitError =>
+    timedOut
+      ? new GitError("TIMEOUT", "Commit message generation timed out")
+      : new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+  const onOuterAbort = () => runController.abort();
+  if (signal.aborted) {
+    runController.abort();
+  } else {
+    signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const deadlineTimer = setTimeout(() => {
+    timedOut = true;
+    runController.abort();
+  }, generateTimeoutMs);
+  deadlineTimer.unref?.();
+
   const remainingMs = (): number => {
-    if (signal.aborted) throw new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+    if (runController.signal.aborted) throw makeAbortError();
     const left = deadlineAt - Date.now();
-    if (left <= 0) throw new GitError("TIMEOUT", "Commit message generation timed out");
+    if (left <= 0) {
+      timedOut = true;
+      runController.abort();
+      throw new GitError("TIMEOUT", "Commit message generation timed out");
+    }
     return left;
   };
-
-  const paseo = ctx.paseo;
-  if (!providersOf(paseo) || !paseo) {
-    throw new GitError("AI_UNAVAILABLE", "Paseo AI providers are unavailable on this host");
-  }
-
-  const saved = await ctx.deps.aiSettings();
-  if (!saved.enabled) {
-    throw new GitError("AI_UNAVAILABLE", "AI commit message generation is turned off in GitFlux settings");
-  }
-
-  // Enforce the daemon's saved privacy restriction: a stale/loading client can never opt into untracked content
-  // when the host saved `includeUntrackedContent: false`.
-  const includeUntrackedContent = saved.includeUntrackedContent && (input.includeUntrackedContent ?? true);
-  await emit({ type: "progress", phase: "collecting" });
-
-  const collected = await collectAiCommitContext(ctx, {
-    scope: input.scope ?? saved.defaultScope,
-    amend: input.amend,
-    includeUntrackedContent,
-    timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, remainingMs()),
-    signal,
-    includePatches: true,
-  });
-
-  remainingMs();
-
-  if (!collected.hasChanges && !input.amend) {
-    throw new GitError("NOTHING_TO_COMMIT", `No changes found in scope '${collected.resolvedScope}'`);
-  }
-
-  await emit({
-    type: "progress",
-    phase: "resolving-model",
-    resolvedScope: collected.resolvedScope,
-    fileCount: collected.totalFiles,
-  });
-
-  const resolvedModel = await raceAbort(
-    resolveModelSelection(paseo, ctx.cwd, {
-      providerId: input.providerId !== undefined ? input.providerId : saved.providerId,
-      modelId: input.modelId !== undefined ? input.modelId : saved.modelId,
-      thinkingOptionId: input.thinkingOptionId !== undefined ? input.thinkingOptionId : saved.thinkingOptionId,
-    }),
-    signal,
-  );
-
-  remainingMs();
-
-  const prompt = buildCommitPrompt({
-    branch: collected.branch,
-    resolvedScope: collected.resolvedScope,
-    amend: input.amend,
-    style: input.style ?? saved.style,
-    language: input.language ?? saved.language,
-    uiLocale: input.uiLocale,
-    customPrompt: input.customPrompt !== undefined ? input.customPrompt : saved.customPrompt,
-    draftMessage: input.draftMessage ? redactContent(input.draftMessage) : undefined,
-    previousCommitMessage: collected.previousCommitMessage,
-    recentCommits: collected.recentCommits,
-    files: collected.files,
-    diffEvidence: collected.diffEvidence,
-    truncated: collected.truncated,
-    sensitiveSkipped: collected.sensitiveSkipped,
-  });
-
-  const agentConfig = await raceAbort(buildRestrictedAgentConfig(paseo, ctx.cwd, resolvedModel, prompt.systemPrompt), signal);
-  remainingMs();
-
-  await emit({
-    type: "progress",
-    phase: "generating",
-    resolvedScope: collected.resolvedScope,
-    fileCount: collected.totalFiles,
-    provider: resolvedModel.providerId,
-    model: resolvedModel.modelId,
-  });
-
-  // Always run the background commit-message agent in an isolated empty directory so it cannot inspect or mutate
-  // the user's real workspace or nested repository outside the collected, redacted diff evidence.
-  const sandboxDir = await mkdtemp(join(tmpdir(), "gitflux-ai-"));
 
   let handle: PaseoAgentHandle | null = null;
   let archived = false;
@@ -758,33 +792,134 @@ async function executeGeneration(
     archiveInFlight = run;
     await run;
   };
-  const onAbort = () => {
+  const onRunAbort = () => {
     void archiveHandle(handle);
   };
-  signal.addEventListener("abort", onAbort, { once: true });
+  runController.signal.addEventListener("abort", onRunAbort, { once: true });
 
   try {
-    const createPromise = paseo.agents.create({
-      cwd: sandboxDir,
-      background: true,
-      autoArchive: true,
-      idempotencyKey: `gitflux:commit-msg:${input.requestId}`,
-      title: "GitFlux commit message",
-      labels: { plugin: "gitflux", task: "commit-message" },
-      config: agentConfig,
-      prompt: prompt.userPrompt,
-      outputSchema: AI_COMMIT_OUTPUT_SCHEMA,
+    const paseo = ctx.paseo;
+    if (!providersOf(paseo) || !paseo) {
+      throw new GitError("AI_UNAVAILABLE", "Paseo AI providers are unavailable on this host");
+    }
+
+    const saved = await raceAbort(ctx.deps.aiSettings(), runController.signal, makeAbortError);
+    if (!saved.enabled) {
+      throw new GitError("AI_UNAVAILABLE", "AI commit message generation is turned off in GitFlux settings");
+    }
+
+    // Enforce the daemon's saved privacy restriction: a stale/loading client can never opt into untracked content
+    // when the host saved `includeUntrackedContent: false`.
+    const includeUntrackedContent = saved.includeUntrackedContent && (input.includeUntrackedContent ?? true);
+    await emit({ type: "progress", phase: "collecting" });
+
+    let collected;
+    try {
+      collected = await collectAiCommitContext(ctx, {
+        scope: input.scope ?? saved.defaultScope,
+        amend: input.amend,
+        includeUntrackedContent,
+        timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, remainingMs()),
+        signal: runController.signal,
+        includePatches: true,
+      });
+    } catch (error) {
+      if (runController.signal.aborted && timedOut) throw makeAbortError();
+      throw error;
+    }
+
+    remainingMs();
+
+    if (!collected.hasChanges && !input.amend) {
+      throw new GitError("NOTHING_TO_COMMIT", `No changes found in scope '${collected.resolvedScope}'`);
+    }
+
+    await emit({
+      type: "progress",
+      phase: "resolving-model",
+      resolvedScope: collected.resolvedScope,
+      fileCount: collected.totalFiles,
     });
 
-    // Even if aborted while create() is still pending, archive the handle once it settles.
+    const resolvedModel = await raceAbort(
+      resolveModelSelection(paseo, ctx.cwd, {
+        providerId: input.providerId !== undefined ? input.providerId : saved.providerId,
+        modelId: input.modelId !== undefined ? input.modelId : saved.modelId,
+        thinkingOptionId: input.thinkingOptionId !== undefined ? input.thinkingOptionId : saved.thinkingOptionId,
+      }),
+      runController.signal,
+      makeAbortError,
+    );
+
+    remainingMs();
+
+    const prompt = buildCommitPrompt({
+      branch: collected.branch,
+      resolvedScope: collected.resolvedScope,
+      amend: input.amend,
+      style: input.style ?? saved.style,
+      language: input.language ?? saved.language,
+      uiLocale: input.uiLocale,
+      customPrompt: input.customPrompt !== undefined ? input.customPrompt : saved.customPrompt,
+      draftMessage: input.draftMessage ? redactContent(input.draftMessage) : undefined,
+      previousCommitMessage: collected.previousCommitMessage,
+      recentCommits: collected.recentCommits,
+      files: collected.files,
+      diffEvidence: collected.diffEvidence,
+      truncated: collected.truncated,
+      sensitiveSkipped: collected.sensitiveSkipped,
+    });
+
+    const agentConfig = await raceAbort(
+      buildRestrictedAgentConfig(paseo, ctx.cwd, resolvedModel, prompt.systemPrompt),
+      runController.signal,
+      makeAbortError,
+    );
+    remainingMs();
+
+    const sandboxWorkspaceId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError);
+    remainingMs();
+
+    await emit({
+      type: "progress",
+      phase: "generating",
+      resolvedScope: collected.resolvedScope,
+      fileCount: collected.totalFiles,
+      provider: resolvedModel.providerId,
+      model: resolvedModel.modelId,
+    });
+
+    const createInWorkspace = (wsId: string) =>
+      paseo.workspaces.ref(wsId).agents.create({
+        background: true,
+        autoArchive: true,
+        idempotencyKey: `gitflux:commit-msg:${input.requestId}`,
+        title: "GitFlux commit message",
+        labels: { plugin: "gitflux", task: "commit-message" },
+        config: agentConfig,
+        prompt: prompt.userPrompt,
+        outputSchema: AI_COMMIT_OUTPUT_SCHEMA,
+      });
+
+    const createPromise = createInWorkspace(sandboxWorkspaceId).catch(async (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/workspace .* not found/i.test(msg) && !runController.signal.aborted) {
+        clearCachedSandboxWorkspace(paseo);
+        const recreatedId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError);
+        return createInWorkspace(recreatedId);
+      }
+      throw error;
+    });
+
+    // Even if aborted or timed out while create() is still pending, archive the handle once it settles.
     createPromise
       .then((created) => {
-        if (signal.aborted) void archiveHandle(created);
+        if (runController.signal.aborted) void archiveHandle(created);
       })
       .catch(() => {});
 
-    handle = await raceAbort(createPromise, signal);
-    const waitResult = await raceAbort(handle.waitForFinish(remainingMs()), signal);
+    handle = await raceAbort(createPromise, runController.signal, makeAbortError);
+    const waitResult = await raceAbort(handle.waitForFinish(remainingMs()), runController.signal, makeAbortError);
     remainingMs();
 
     if (waitResult.status === "permission") {
@@ -809,9 +944,14 @@ async function executeGeneration(
     let rawText = waitResult.lastMessage?.trim() ?? "";
     if (!rawText && handle.timeline && typeof handle.timeline.refetch === "function") {
       try {
-        const timeline = await raceAbort(handle.timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true }), signal);
+        const timeline = await raceAbort(
+          handle.timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true }),
+          runController.signal,
+          makeAbortError,
+        );
         rawText = extractLastAssistantText(timeline).trim();
-      } catch {
+      } catch (error) {
+        if (runController.signal.aborted) throw error;
         // handled by parseAiCommitOutput below
       }
     }
@@ -832,9 +972,21 @@ async function executeGeneration(
       sensitiveSkipped: collected.sensitiveSkipped,
     };
   } finally {
-    signal.removeEventListener("abort", onAbort);
-    await archiveHandle(handle);
-    await rm(sandboxDir, { recursive: true, force: true }).catch(() => {});
+    clearTimeout(deadlineTimer);
+    signal.removeEventListener("abort", onOuterAbort);
+    runController.signal.removeEventListener("abort", onRunAbort);
+    // Bound cleanup separately so a hung archive RPC cannot permanently wedge active job capacity.
+    if (handle) {
+      let archiveTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        archiveHandle(handle),
+        new Promise<void>((resolveTimer) => {
+          archiveTimer = setTimeout(resolveTimer, archiveTimeoutMs);
+          archiveTimer.unref?.();
+        }),
+      ]);
+      if (archiveTimer !== undefined) clearTimeout(archiveTimer);
+    }
   }
 }
 
@@ -868,6 +1020,9 @@ async function runGenerateSubscription(
     if (job.inputHash !== inputHash) {
       throw new GitError("INVALID_ARGUMENT", "requestId is already running with different generation inputs");
     }
+    if (job.cancelled) {
+      throw new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+    }
     job.subscribers.add(pushToSubscriber);
   } else {
     if (activeJobs.size >= AI_ACTIVE_JOBS_MAX) {
@@ -891,22 +1046,34 @@ async function runGenerateSubscription(
     activeJobs.set(key, created);
     created.done = executeGeneration(input, ctx, controller.signal, emit)
       .then(async (resultEvent) => {
-        if (activeJobs.get(key) === created) activeJobs.delete(key);
         if (!controller.signal.aborted && !created.cancelled) {
           settledJobs.set(key, { inputHash, result: resultEvent, error: null, updatedAt: Date.now() });
           pruneSettledLedger();
           await Promise.all([...created.subscribers].map((push) => push(resultEvent).catch(() => {})));
+        } else {
+          const cancelError = new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+          created.cancelled = true;
+          created.error = cancelError;
+          settledJobs.set(key, { inputHash, result: null, error: cancelError, updatedAt: Date.now() });
+          pruneSettledLedger();
         }
       })
       .catch((error) => {
-        if (activeJobs.get(key) === created) activeJobs.delete(key);
         if (controller.signal.aborted || created.cancelled) {
+          const cancelError = new GitError("AI_CANCELLED", "Commit message generation was cancelled");
           created.cancelled = true;
+          created.error = cancelError;
+          settledJobs.set(key, { inputHash, result: null, error: cancelError, updatedAt: Date.now() });
+          pruneSettledLedger();
         } else {
           created.error = error;
           settledJobs.set(key, { inputHash, result: null, error, updatedAt: Date.now() });
           pruneSettledLedger();
         }
+      })
+      .finally(() => {
+        // Release active capacity ONLY after executeGeneration's bounded cleanup finishes.
+        if (activeJobs.get(key) === created) activeJobs.delete(key);
       });
     job = created;
   }
@@ -915,7 +1082,6 @@ async function runGenerateSubscription(
     job.subscribers.delete(pushToSubscriber);
     if (job.subscribers.size === 0 && activeJobs.get(key) === job) {
       job.cancelled = true;
-      activeJobs.delete(key);
       job.controller.abort();
     }
   };
@@ -926,7 +1092,7 @@ async function runGenerateSubscription(
   }
 
   try {
-    if (job.lastProgress && activeJobs.get(key) === job) {
+    if (job.lastProgress && activeJobs.get(key) === job && !job.cancelled) {
       await ctx.push(job.lastProgress);
     }
     await job.done;
