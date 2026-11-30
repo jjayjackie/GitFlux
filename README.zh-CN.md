@@ -11,7 +11,7 @@
 
 [![CI](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjayjackie/GitFlux?sort=semver)](https://github.com/jjayjackie/GitFlux/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.14.0-5b6cff)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.18.1-5b6cff)](https://paseo.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [English](README.md) · **简体中文**
@@ -35,8 +35,8 @@ GitFlux 在工作区所属的主机上（无论本地还是远程）调用系统
       嵌套仓库、子模块和关联工作树集中在同一个导航中，各自显示分支、领先 / 落后的提交数和状态；分支、远程、标签、储藏、工作树和子模块也都在旁边。
     </td>
     <td width="50%" valign="top">
-      <h3>✏️ 精确暂存</h3>
-      按文件、文件夹、代码块或单行暂存、取消暂存或放弃更改。提交、修补、签收、提交并推送、提交并同步，每个仓库各自保留草稿。
+      <h3>✏️ 精确暂存与 AI 提交消息</h3>
+      按文件、文件夹、代码块或单行暂存、取消暂存或放弃更改。提交、修补、签收、提交并推送、提交并同步，按仓库保留草稿，并可调用 Paseo 已配置的任意提供商或自定义模型生成提交消息（支持切换暂存区 / 工作区范围及自定义提示词注入）。
     </td>
   </tr>
   <tr>
@@ -107,6 +107,7 @@ GitFlux 在工作区所属的主机上（无论本地还是远程）调用系统
 | 按键 | 操作 |
 | --- | --- |
 | <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> | 提交 |
+| <kbd>Alt</kbd> + <kbd>G</kbd> | AI 生成提交消息 |
 | <kbd>Alt</kbd> + <kbd>B</kbd> | 切换分支 |
 | <kbd>Alt</kbd> + <kbd>E</kbd> | 显示或隐藏导航 |
 | <kbd>F7</kbd> / <kbd>Shift</kbd> + <kbd>F7</kbd> | 差异中的下一处 / 上一处更改 |
@@ -116,7 +117,7 @@ GitFlux 在工作区所属的主机上（无论本地还是远程）调用系统
 
 ## 安装
 
-**环境要求：** Paseo 0.14.0 或更高版本；运行插件的每台主机上，守护进程的 `PATH` 中需要有 `git` 2.35+ 和 `npm`。
+**环境要求：** Paseo 0.18.1 或更高版本；运行插件的每台主机上，守护进程的 `PATH` 中需要有 `git` 2.35+ 和 `npm`。
 
 **从 Git 安装**（推荐）：
 
@@ -137,7 +138,7 @@ paseo plugin install "$(pwd)/gitflux-<版本>"
 打开一个工作区：**GitFlux** 会作为标签页出现，也会出现在资源管理器中，它的命令在命令中心里。
 
 > [!IMPORTANT]
-> **从 0.2.0 或更早版本（当时名为“高级 Git”）升级：** 插件 ID 已从 `advanced-git` 改为 `gitflux`，Paseo 会把 GitFlux 当作新插件。请先卸载 `advanced-git`，再安装 GitFlux，并重新开启安全设置。改名前的安全快照仍保存在各仓库的 `refs/advanced-git/snapshots/` 下，但不再列出。
+> **从 0.2.0 或更早版本（当时名为“高级 Git”）升级：** 插件 ID 已从 `advanced-git` 改为 `gitflux`，Paseo 会把 GitFlux 当作新插件。请先卸载 `advanced-git`，再安装 GitFlux，并重新开启安全设置。改名前保存在 `refs/advanced-git/snapshots/` 下的安全快照仍会在“安全快照”对话框中列出并支持恢复。
 
 ## 默认安全
 
@@ -159,7 +160,7 @@ paseo plugin install "$(pwd)/gitflux-<版本>"
 <br>
 
 - Git 在没有终端的情况下运行，无法回答密码或主机密钥提示：请在主机上配置 SSH 代理或凭据助手。
-- 设置按主机保存（Paseo 0.14 没有按设备保存的设置），因此同一主机上的所有人共享视图偏好。
+- 设置按主机保存，因此同一主机上的所有人共享视图、安全与 AI 提交偏好。
 - 键盘快捷键和“打开文件”仅在桌面应用和浏览器中可用，iOS 和 Android 应用中不可用。
 - 交互式变基支持 pick、reword、edit、squash、fixup 和 drop，不支持 `exec`、`break` 和 `--rebase-merges`。
 - 未在 CI 中验证：使用真实凭据访问真实代码托管平台、通过真实网络连接的远程主机、iOS / Android 原生渲染，以及 macOS。详见 [docs/design.md](docs/design.md) 和 [docs/development.md](docs/development.md)。

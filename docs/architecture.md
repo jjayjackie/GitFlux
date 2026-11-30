@@ -23,7 +23,7 @@ Upstream code is reused wherever it fits: keep its file headers and third-party 
    whatever the daemon host's Git already has (credential helper, ssh-agent, `~/.ssh`). Nothing that may contain a
    secret is logged or returned unredacted (see §6).
 5. **Destructive operations are denied by default** and need both a host setting and a per-call confirmation (see §5).
-6. **Only verified SDK APIs.** Target `@getpaseo/plugin` 0.14.0 typings (the minimum supported host, pinned in
+6. **Only verified SDK APIs.** Target `@getpaseo/plugin` 0.18.1 typings (the minimum supported host, pinned in
    `package.json`). If an API is not in those typings, it does not exist for this plugin. The SDK source is the
    authority; never invent an interface.
 7. **Every user-visible string is translated** (see §8). No literal UI text in components.
@@ -44,17 +44,17 @@ Upstream code is reused wherever it fits: keep its file headers and third-party 
 | Plugin id | `gitflux` |
 | Display name | `GitFlux`, in every language (the zh-CN listing uses it too) |
 | Icon | `assets/icon.png`, a 512 × 512 PNG named by the manifest `icon` and packaged through `files` |
-| Contribution icon | `client/icon.ts`: the app icon's three nodes as inline SVG on Lucide's grid, for the panel, the settings screen and the "Open" Command Center item |
-| `requirements.paseo` | `>=0.14.0` |
-| Panels | `gitflux` (locations `workspace` and `explorer`) |
-| Settings documents | `safety` and `view`, both scope `host` (SDK 0.14 has no device scope; per-tab layout lives in `useTabState`) |
+| Contribution icon | `client/icon.ts`: the app icon's three nodes as inline SVG on Lucide's grid, for the panel, workspace row badge, settings screen and branch Command Center items |
+| `requirements.paseo` | `>=0.18.1` |
+| Panels & badges | `gitflux` workspace panel (locations `workspace` and `explorer`) and `gitflux-status` workspace row badge |
+| Settings documents | `safety`, `view`, and `ai`, all scope `host` (per-tab layout lives in `useTabState`) |
 | Query-key prefix | `"gitflux"` |
 | Runtime dependencies (daemon half only) | `vscode-diff`, `strip-json-comments`, `prismjs` |
 
 Up to 0.2.0 the plugin was `advanced-git`, shown as "Advanced Git" (高级 Git in zh-CN). The rename changed every
 identifier above together with the snapshot namespace (`refs/gitflux/`), the rebase folder (`<git dir>/gitflux/`) and
-the error wire tag. Nothing reads or migrates the old names: Paseo installs GitFlux as a new plugin, and snapshots under
-`refs/advanced-git/snapshots/` stay in their repositories, unlisted.
+the error wire tag. Paseo installs GitFlux as a new plugin, while existing snapshots under
+`refs/advanced-git/snapshots/` remain readable and restorable alongside `refs/gitflux/snapshots/`.
 
 ## 3. Layout and ownership
 
@@ -240,7 +240,7 @@ command-line length chunks, max buffer per command. Past a bound the result says
 ## 8. Internationalisation
 
 - Official API only: `defineTranslations`, `useTranslation`, `messages.message(key)` for host-rendered labels and
-  `client.i18n.t` in callbacks (shipped in Paseo 0.13; present in the 0.14.0 typings this plugin targets).
+  `client.i18n.t` in callbacks (shipped in Paseo 0.13; present in the 0.18.1 typings this plugin targets).
 - `client/i18n/locales/en.json` is canonical; `zh-CN.json` mirrors every key. Any other language falls back to English
   (the SDK's behaviour). The app's language wins, including "System".
 - Keys are nested by area (`nav.branches.title`, `dialog.reset.hard.warning`, `error.AUTH_FAILED.title`). Plurals use

@@ -11,7 +11,7 @@ on any host Paseo reaches, from a desktop to a phone.
 
 [![CI](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjayjackie/GitFlux?sort=semver)](https://github.com/jjayjackie/GitFlux/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.14.0-5b6cff)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.18.1-5b6cff)](https://paseo.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -38,9 +38,10 @@ where it does not.
       counts and state. Branches, remotes, tags, stashes, worktrees and submodules sit beside them.
     </td>
     <td width="50%" valign="top">
-      <h3>✏️ Precise staging</h3>
+      <h3>✏️ Precise staging &amp; AI commits</h3>
       Stage, unstage or discard a file, a folder, a hunk or a single line. Commit, amend, sign off, commit &amp; push
-      or commit &amp; sync, with a draft kept per repository.
+      or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by any configured Paseo
+      provider or custom model, scoped to staged or working-tree changes with custom prompt injection.
     </td>
   </tr>
   <tr>
@@ -118,6 +119,7 @@ the text, and mark the file resolved when no markers are left.
 | Key | Action |
 | --- | --- |
 | <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> | Commit |
+| <kbd>Alt</kbd> + <kbd>G</kbd> | Generate AI commit message |
 | <kbd>Alt</kbd> + <kbd>B</kbd> | Switch branch |
 | <kbd>Alt</kbd> + <kbd>E</kbd> | Show or hide the navigator |
 | <kbd>F7</kbd> / <kbd>Shift</kbd> + <kbd>F7</kbd> | Next / previous change in a diff |
@@ -128,7 +130,7 @@ Shortcuts work in the desktop app and in a browser. Every action is also a butto
 
 ## Install
 
-**Requirements:** Paseo 0.14.0 or later. On each host that runs the plugin: `git` 2.35 or later and `npm` on the
+**Requirements:** Paseo 0.18.1 or later. On each host that runs the plugin: `git` 2.35 or later and `npm` on the
 daemon's `PATH`.
 
 **From Git** (recommended):
@@ -154,8 +156,8 @@ Then open a workspace: **GitFlux** appears as a tab and in the Explorer, and its
 > [!IMPORTANT]
 > **Upgrading from Advanced Git (0.2.0 or earlier).** The plugin ID changed from `advanced-git` to `gitflux`, so
 > Paseo sees GitFlux as a new plugin. Uninstall `advanced-git`, install GitFlux, then turn your safety settings on
-> again. Snapshots taken before the rename stay in each repository under `refs/advanced-git/snapshots/` but are no
-> longer listed.
+> again. Existing snapshots under `refs/advanced-git/snapshots/` remain readable and restorable from the Safety
+> Snapshots dialog alongside new `refs/gitflux/snapshots/` entries.
 
 ## Safe by default
 
@@ -178,7 +180,7 @@ Then open a workspace: **GitFlux** appears as a tab and in the Explorer, and its
 
 - Git runs without a terminal and cannot answer a password or host-key prompt: set up an SSH agent or a credential
   helper on the host.
-- Settings are per host (Paseo 0.14 has no per-device settings), so view preferences are shared by everyone on a host.
+- Settings are per host, so view, safety and AI commit preferences are shared by everyone on a host.
 - Keyboard shortcuts and "Open file" work on desktop and in a browser, not in the iOS and Android apps.
 - Interactive rebase offers pick, reword, edit, squash, fixup and drop; not `exec`, `break` or `--rebase-merges`.
 - Not verified in CI: real forges with real credentials, remote hosts over a real network, native iOS / Android

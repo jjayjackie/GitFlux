@@ -21,7 +21,7 @@ in the folder's `.vscode/settings.json` (`git.autoRepositoryDetection`, `git.rep
 `git.repositoryScanIgnoredFolders`, `git.scanRepositories`, `git.ignoredRepositories`,
 `git.openRepositoryInParentFolders`). Each row shows the branch, the commits to pull and to push, and marks for changed,
 staged and conflicted files and for a merge or rebase under way. Selecting one shows it in the rest of the panel.
-A repository git cannot read is listed with the reason. The list is read again every ten seconds.
+A repository git cannot read is listed with the reason. The list is refreshed periodically and cached by folder topology. In Paseo's workspace list, GitFlux also adds a compact workspace row badge showing the branch, dirty indicator, and sync state at a glance.
 
 ## Changes
 
@@ -36,6 +36,13 @@ A repository git cannot read is listed with the reason. The list is read again e
   staged only, commit all (staging everything first), amend, add a sign-off, commit and push, commit and sync.
   Amending a commit that is already pushed asks first, since it then needs a force push. Hooks always run. ⌘Enter /
   Ctrl+Enter commits.
+- **AI commit message generation.** An inline AI bar inside the composer generates commit messages through any Paseo
+  provider or custom model (including slash-separated model IDs and thinking effort options). A scope selector lets you
+  explicitly choose **Auto** (staged changes when present, otherwise all changes), **Staged**, **All**, or
+  **Unstaged** changes. You can inject custom prompt instructions (prefixes, ticket tags, tone, team conventions), pick
+  style (`Conventional`, `Concise`, `Detailed`) and language (`Follow UI`, `English`, `简体中文`), cancel in-flight
+  generations, and review suggestions in a non-destructive preview card before applying. Sensitive files (`.env`, keys,
+  credentials) are withheld and diff evidence is redacted and isolated from instructions. Alt+G triggers generation.
 - **Operations under way.** During a merge, rebase, cherry-pick or revert, a banner says what is happening (step 3 of
   7, the commit being applied) with Continue, Skip and Abort. Continue waits until no file is in conflict; Abort says
   what it discards and takes a snapshot first.
@@ -127,6 +134,9 @@ Per host, in Paseo's settings under GitFlux:
   safety snapshots (on), and the protected branches (`main`, `master`, `develop`, `release/*`).
 - **View**: diff layout, word wrap, folding unchanged regions, whitespace, syntax colours, code font size, graph scope,
   relative or absolute dates, auto-fetch and its interval, and whether discarding asks first.
+- **AI Commit Message**: enable/disable AI bar, Paseo provider and catalog or custom model ID, thinking effort, default
+  scope (`auto`, `staged`, `all`, `unstaged`), commit style, output language, custom prompt injection, and whether to
+  include untracked file contents.
 
 ## Language
 
