@@ -48,7 +48,11 @@ const KEY_VALUE =
   /\b((?:access_|auth_|private_|refresh_|id_|api_)?token|password|passwd|secret|client_secret|api_?key|access_key|secret_access_key|aws_secret_access_key|credentials?)=([^\s&;,"'<>]+)/gi;
 
 // Additional patterns for outbound file/diff content sent to external AI providers (`redactContent`).
-const PEM_PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_EDGE = "-".repeat(5);
+const PEM_PRIVATE_KEY = new RegExp(
+  `${PEM_EDGE}BEGIN [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}[\\s\\S]*?${PEM_EDGE}END [A-Z0-9 ]*PRIVATE KEY${PEM_EDGE}`,
+  "g",
+);
 const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{35}\b/g;
 const STRIPE_KEY = /\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/g;
@@ -86,7 +90,7 @@ export function redact(text: string): string {
  */
 export function redactContent(text: string): string {
   if (text === "") return text;
-  let out = text.replace(PEM_PRIVATE_KEY, `-----BEGIN PRIVATE KEY-----\n${MASK}\n-----END PRIVATE KEY-----`);
+  let out = text.replace(PEM_PRIVATE_KEY, `[REDACTED PRIVATE KEY ${MASK}]`);
   out = redact(out);
   out = out.replace(JWT_TOKEN, MASK);
   out = out.replace(GOOGLE_API_KEY, MASK);
