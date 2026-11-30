@@ -277,3 +277,15 @@ test("a workspace folder that is not there is refused", async (t) => {
   assert.equal(gitTry(at("."), ["rev-parse", "--git-dir"]), false);
   assert.deepEqual(await discover(at(".")), { repositories: [], parent: null, truncated: false });
 });
+
+test("refresh: true rescans nested repositories immediately even within the topology cache TTL", async (t) => {
+  const { repo, top, list } = workspace(t);
+  repo("a");
+  assert.deepEqual(await list("."), { listed: ["a"], offered: null });
+
+  // Create a nested repository inside subfolder `a/nested` (top-level folder mtime does not change).
+  repo("a/nested");
+  const refreshed = await plugin.call(repoDiscoverRpc, { cwd: top, includeParent: true, refresh: true });
+  const names = refreshed.repositories.map((entry) => entry.name).sort();
+  assert.deepEqual(names, ["a", "nested"]);
+});

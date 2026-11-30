@@ -132,11 +132,9 @@ function isWorkingDiffKey(key: readonly unknown[]): boolean {
   return source === undefined || source.kind === "changes" || source.kind === "staged";
 }
 
-/** Whether a repo query caches immutable commit content (a specific commit hash's details or commit diff). */
+/** Whether a repo query caches immutable commit file diff content (unlike git.history.show, whose %D refs move). */
 function isImmutableCommitQuery(key: readonly unknown[]): boolean {
-  const rpc = key[4];
-  if (rpc === "git.history.show") return true;
-  if (rpc === "git.diff.file") {
+  if (key[4] === "git.diff.file") {
     const params = key[5];
     const source = params && typeof params === "object" ? (params as { source?: { kind?: string } }).source : undefined;
     return source?.kind === "commit";

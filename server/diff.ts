@@ -37,6 +37,8 @@ const OPTIONS = { maxComputationTimeMs: 5000, computeMoves: false };
 /** Where one side of a file is read: a revision of it ("" being the index), or the working tree. */
 export type Side = { revision: string; path: string; fallback?: string } | { worktree: string };
 
+type ReadSide = Side | { oid: string; path: string };
+
 /** The two sides VS Code compares for a file; null where the file is not on that side. */
 export function sides(source: DiffSource, file: FileChange): [Side | null, Side | null] {
   const { path, status } = file;
@@ -65,13 +67,16 @@ export function sides(source: DiffSource, file: FileChange): [Side | null, Side 
 
 type Content = { kind: "text"; bytes: Buffer } | { kind: "too-large"; size: number };
 
-async function readRevision(tools: GitTools, revision: string, path: string): Promise<Content> {
-  const spec = `${revision}:${path}`;
+async function readBlob(tools: GitTools, spec: string, label: string): Promise<Content> {
   const size = Number((await tools.read(["cat-file", "-s", spec])).trim());
-  if (!Number.isFinite(size)) throw new GitError("UNKNOWN", `git cat-file -s answered no size for ${path}`);
+  if (!Number.isFinite(size)) throw new GitError("UNKNOWN", `git cat-file -s answered no size for ${label}`);
   if (size > DIFF_MAX_BYTES) return { kind: "too-large", size };
   const { stdout } = await tools.buffer(["cat-file", "blob", spec], { kind: "read", maxBytes: DIFF_MAX_BYTES + 1 });
   return { kind: "text", bytes: stdout };
+}
+
+async function readRevision(tools: GitTools, revision: string, path: string): Promise<Content> {
+  return readBlob(tools, `${revision}:${path}`, path);
 }
 
 async function readWorktree(root: string, path: string): Promise<Content> {
@@ -96,8 +101,9 @@ async function readWorktree(root: string, path: string): Promise<Content> {
   }
 }
 
-async function read(tools: GitTools, side: Side): Promise<Content> {
+async function read(tools: GitTools, side: ReadSide): Promise<Content> {
   if ("worktree" in side) return readWorktree(tools.cwd, side.worktree);
+  if ("oid" in side) return readBlob(tools, side.oid, side.path);
   try {
     return await readRevision(tools, side.revision, side.path);
   } catch (error) {
@@ -116,14 +122,29 @@ export interface DiffOptions {
 
 const DIFF_CACHE_MAX = 48;
 const DIFF_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const DIFF_CACHE_TOTAL_MAX_BYTES = 16 * 1024 * 1024;
 const HASH_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const diffCache = new Map<string, FileDiff>();
+const diffCache = new Map<string, { value: FileDiff; bytes: number }>();
+let diffCacheTotalBytes = 0;
 const inFlightDiff = new Map<string, Promise<FileDiff>>();
 
+function approxTokenBytes(tokens: Tokens | undefined): number {
+  if (!tokens) return 0;
+  let total = 0;
+  for (const line of tokens) total += 32 + line.length * 48;
+  return total;
+}
+
 function approxDiffBytes(diff: FileDiff): number {
-  if (diff.kind === "binary" || diff.kind === "too-large") return 64;
-  if (diff.kind === "file") return diff.lines.reduce((sum, line) => sum + line.length, 0);
-  return diff.original.reduce((sum, line) => sum + line.length, 0) + diff.modified.reduce((sum, line) => sum + line.length, 0);
+  if (diff.kind === "binary" || diff.kind === "too-large") return 128;
+  if (diff.kind === "file") {
+    const textBytes = diff.lines.reduce((sum, line) => sum + 32 + line.length * 2, 0);
+    return textBytes + approxTokenBytes(diff.tokens);
+  }
+  const origBytes = diff.original.reduce((sum, line) => sum + 32 + line.length * 2, 0);
+  const modBytes = diff.modified.reduce((sum, line) => sum + 32 + line.length * 2, 0);
+  const tokenBytes = diff.tokens ? approxTokenBytes(diff.tokens.original) + approxTokenBytes(diff.tokens.modified) : 0;
+  return origBytes + modBytes + tokenBytes + diff.changes.length * 128;
 }
 
 function cacheGet(key: string): FileDiff | undefined {
@@ -131,46 +152,71 @@ function cacheGet(key: string): FileDiff | undefined {
   if (hit === undefined) return undefined;
   diffCache.delete(key);
   diffCache.set(key, hit);
-  return hit;
+  return hit.value;
 }
 
 function cacheSet(key: string, value: FileDiff): void {
-  if (approxDiffBytes(value) > DIFF_CACHE_MAX_BYTES) return;
-  diffCache.delete(key);
-  if (diffCache.size >= DIFF_CACHE_MAX) {
-    const oldest = diffCache.keys().next();
-    if (!oldest.done) diffCache.delete(oldest.value);
+  const bytes = approxDiffBytes(value);
+  if (bytes > DIFF_CACHE_MAX_BYTES) return;
+  const previous = diffCache.get(key);
+  if (previous !== undefined) {
+    diffCacheTotalBytes -= previous.bytes;
+    diffCache.delete(key);
   }
-  diffCache.set(key, value);
+  while (diffCache.size >= DIFF_CACHE_MAX || diffCacheTotalBytes + bytes > DIFF_CACHE_TOTAL_MAX_BYTES) {
+    const oldest = diffCache.entries().next();
+    if (oldest.done) break;
+    diffCache.delete(oldest.value[0]);
+    diffCacheTotalBytes -= oldest.value[1].bytes;
+  }
+  diffCache.set(key, { value, bytes });
+  diffCacheTotalBytes += bytes;
 }
 
-/** Fast immutable key when both sides are fixed commit hashes or exact staged blob OIDs. */
-async function preReadCacheKey(tools: GitTools, source: DiffSource, file: FileChange, options: DiffOptions, from: Side | null, to: Side | null): Promise<string | null> {
+/**
+ * Resolves an immutable cache key when both sides are fixed commit hashes or resolved staged blob OIDs.
+ * For staged diffs, returns OID-pinned ReadSides so reading never races against concurrent index or HEAD updates.
+ */
+async function prepareDiffSides(
+  tools: GitTools,
+  source: DiffSource,
+  file: FileChange,
+  options: DiffOptions,
+  from: Side | null,
+  to: Side | null,
+): Promise<{ key: string | null; readFrom: ReadSide | null; readTo: ReadSide | null }> {
   const suffix = `${options.highlight ? "1" : "0"}:${options.whitespace}:${file.path}:${file.from ?? ""}:${file.status}`;
   if ((source.kind === "commit" || source.kind === "stash") && HASH_RE.test(source.hash)) {
-    return `${tools.cwd}\0${source.kind}:${source.hash}\0${suffix}`;
+    return { key: `${tools.cwd}\0${source.kind}:${source.hash}\0${suffix}`, readFrom: from, readTo: to };
   }
   if ((source.kind === "incoming" || source.kind === "outgoing" || source.kind === "compare") && HASH_RE.test(source.from) && HASH_RE.test(source.to)) {
-    return `${tools.cwd}\0${source.kind}:${source.from}:${source.to}\0${suffix}`;
+    return { key: `${tools.cwd}\0${source.kind}:${source.from}:${source.to}\0${suffix}`, readFrom: from, readTo: to };
   }
   if (source.kind === "staged") {
-    const oidOf = async (side: Side | null): Promise<string | null> => {
-      if (side === null) return "none";
+    const resolveSide = async (side: Side | null): Promise<{ keyPart: string; readSide: ReadSide | null } | null> => {
+      if (side === null) return { keyPart: "none", readSide: null };
       if ("worktree" in side) return null;
       const oid = (await tools.read(["rev-parse", "--verify", "--quiet", `${side.revision}:${side.path}`], [1])).trim();
-      return oid !== "" ? oid : null;
+      if (!HASH_RE.test(oid)) return null;
+      return { keyPart: oid, readSide: { oid, path: side.path } };
     };
-    const [fromOid, toOid] = await Promise.all([oidOf(from), oidOf(to)]);
-    if (fromOid !== null && toOid !== null) return `${tools.cwd}\0staged:${fromOid}:${toOid}\0${suffix}`;
+    const [resolvedFrom, resolvedTo] = await Promise.all([resolveSide(from), resolveSide(to)]);
+    if (resolvedFrom !== null && resolvedTo !== null) {
+      return {
+        key: `${tools.cwd}\0staged:${resolvedFrom.keyPart}:${resolvedTo.keyPart}\0${suffix}`,
+        readFrom: resolvedFrom.readSide,
+        readTo: resolvedTo.readSide,
+      };
+    }
   }
-  return null;
+  return { key: null, readFrom: from, readTo: to };
 }
 
 const bytesDigest = (bytes: Buffer | null) => (bytes === null ? "null" : createHash("sha1").update(bytes).digest("hex"));
 
 export async function diffFile(tools: GitTools, source: DiffSource, file: FileChange, options: DiffOptions): Promise<FileDiff> {
   const [from, to] = sides(source, file);
-  const key = await preReadCacheKey(tools, source, file, options, from, to);
+  const { key, readFrom, readTo } = await prepareDiffSides(tools, source, file, options, from, to);
   if (key !== null) {
     const cached = cacheGet(key);
     if (cached !== undefined) return cached;
@@ -178,7 +224,7 @@ export async function diffFile(tools: GitTools, source: DiffSource, file: FileCh
     if (inflight !== undefined) return inflight;
   }
 
-  const run = computeDiffFile(tools, file, options, from, to).then((result) => {
+  const run = computeDiffFile(tools, file, options, readFrom, readTo).then((result) => {
     if (key !== null) cacheSet(key, result);
     return result;
   });
@@ -191,7 +237,7 @@ export async function diffFile(tools: GitTools, source: DiffSource, file: FileCh
   }
 }
 
-async function computeDiffFile(tools: GitTools, file: FileChange, options: DiffOptions, from: Side | null, to: Side | null): Promise<FileDiff> {
+async function computeDiffFile(tools: GitTools, file: FileChange, options: DiffOptions, from: ReadSide | null, to: ReadSide | null): Promise<FileDiff> {
   const [original, modified] = await Promise.all([from && read(tools, from), to && read(tools, to)]);
   const present = [original, modified].filter((side): side is Content => side !== null);
   const large = present.filter((side): side is { kind: "too-large"; size: number } => side.kind === "too-large");

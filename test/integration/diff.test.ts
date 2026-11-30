@@ -124,3 +124,21 @@ test("with highlight, both sides come with one token line per line, and the lang
   const unknown = await diff(repo, { kind: "changes" }, { path: "notes.unknownext", status: "?" }, { highlight: true });
   assert.deepEqual(unknown, { kind: "file", lines: ["text", ""], truncated: false });
 });
+
+test("staged diff reads exact resolved blob OIDs and reflects index updates immediately", async (t) => {
+  const repo = repository(t);
+  repo.write("item.ts", "export const v = 1;\n");
+  repo.commit("first");
+
+  const file: FileChange = { path: "item.ts", status: "M" };
+  repo.write("item.ts", "export const v = 2;\n");
+  repo.git("add", "item.ts");
+  assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 2;\n"]);
+  // Second read hits the OID-keyed cache cleanly.
+  assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 2;\n"]);
+
+  // Updating the index produces a new staged OID and never returns the stale cached diff.
+  repo.write("item.ts", "export const v = 3;\n");
+  repo.git("add", "item.ts");
+  assert.deepEqual(sidesOf(await diff(repo, { kind: "staged" }, file, { highlight: true })), ["export const v = 1;\n", "export const v = 3;\n"]);
+});

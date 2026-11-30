@@ -9,14 +9,16 @@
 // Views never edit this file: they fill their slot component's body.
 
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useWorkspace } from "@getpaseo/plugin/client";
+import { useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Loading } from "@getpaseo/plugin/client/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
 import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
+import { keys } from "../state/keys.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
 import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
 import { deliver } from "../state/selectionStore.ts";
@@ -102,6 +104,8 @@ function Repositories({ directory }: { directory: string }) {
   const [chosen, choose] = useSelectedRepository();
   const [detail, setDetail] = useDetail();
   const invalidateRepo = useInvalidateRepo();
+  const queryClient = useQueryClient();
+  const callDiscover = useRpc(repoDiscoverRpc);
   const discovery = useGitQuery(repoDiscoverRpc, { cwd: directory, includeParent: true }, { refetchInterval: DISCOVERY_REFRESH_MS, keepPrevious: true });
 
   const data = discovery.data;
@@ -110,8 +114,15 @@ function Repositories({ directory }: { directory: string }) {
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
 
   useCommand(["refresh"], () => {
-    if (selected) void invalidateRepo(selected.root);
-    else void discovery.refetch();
+    void callDiscover({ cwd: directory, includeParent: true, refresh: true })
+      .then((fresh) => {
+        queryClient.setQueryData(keys.repositories(host.id, directory, { includeParent: true }), fresh);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (selected) void invalidateRepo(selected.root);
+        else void discovery.refetch();
+      });
   });
 
   const banner =

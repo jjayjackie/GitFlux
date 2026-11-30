@@ -10,6 +10,7 @@
 // The pane folds: `usePane("graph")` says whether, and the heading toggles it. The graph's scope, search and filters are
 // kept with the tab in `useView().view.graph`.
 
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { View } from "react-native";
@@ -22,6 +23,8 @@ import { SnapshotsDialog } from "../../dialogs/history/SnapshotsDialog.tsx";
 import { useT } from "../../i18n/messages.ts";
 import { useLayoutMode, usePane } from "../../layout/pane.ts";
 import { useFormatTime } from "../../state/format.ts";
+import { useHost } from "../../state/host.ts";
+import { keys } from "../../state/keys.ts";
 import { usePrefs } from "../../state/prefs.ts";
 import { useGitQuery, useInvalidateRepo } from "../../state/rpc.ts";
 import { useCommand, useDetail, useDispatch } from "../../state/selection.ts";
@@ -97,6 +100,8 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   const { view, setView } = useView();
   const { prefs } = usePrefs();
   const dialogs = useDialogs();
+  const host = useHost();
+  const queryClient = useQueryClient();
   const invalidateRepo = useInvalidateRepo();
   const formatTime = useFormatTime();
   const [detail, setDetail] = useDetail();
@@ -132,8 +137,15 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
 
   // Incremental skip-based paging: each "Load more" reads only the next LOG_PAGE commits instead of re-fetching 0..N.
   const [page, setPage] = useState(0);
-  const [accumulated, setAccumulated] = useState<{ key: string; commits: readonly Commit[]; sync: Log["sync"]; more: boolean }>({
+  const [accumulated, setAccumulated] = useState<{
+    key: string;
+    pages: ReadonlyMap<number, readonly Commit[]>;
+    commits: readonly Commit[];
+    sync: Log["sync"];
+    more: boolean;
+  }>({
     key: "",
+    pages: new Map(),
     commits: NONE,
     sync: null,
     more: false,
@@ -145,40 +157,63 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
 
   const log = useGitQuery(historyLogRpc, ready ? { cwd, scope: logScope, limit: LOG_PAGE, skip: page * LOG_PAGE, filter } : null, { keepPrevious: true });
 
-  // Read page 0 again whenever HEAD or any ref moves.
+  // Whenever HEAD or any ref moves, drop cached tail pages (skip > 0) so paging into the new history can never
+  // splice pre-rewrite commits from TanStack Query's cache, and re-read page 0 against the new snapshot.
   const lastStamp = useRef(stamp);
+  const epochStartedAt = useRef(0);
   const refetch = log.refetch;
   useEffect(() => {
     if (lastStamp.current === stamp) return;
+    const hadPrevious = lastStamp.current !== "\u0000" && lastStamp.current !== "";
     lastStamp.current = stamp;
-    if (page !== 0) setPage(0);
-    else if (ready) void refetch();
-  }, [stamp, page, ready, refetch]);
+    if (hadPrevious) {
+      epochStartedAt.current = Date.now();
+      queryClient.removeQueries({
+        queryKey: keys.log(host.id, cwd),
+        predicate: (query) => {
+          const params = query.queryKey[5] as { skip?: number } | undefined;
+          return (params?.skip ?? 0) > 0;
+        },
+      });
+    }
+    if (page !== 0) {
+      setPage(0);
+      if (hadPrevious) void queryClient.invalidateQueries({ queryKey: keys.log(host.id, cwd) });
+    } else if (ready) {
+      void refetch();
+    }
+  }, [stamp, page, ready, refetch, queryClient, host.id, cwd]);
 
-  // Merge newly arrived pages into the accumulated list for the active epoch.
+  // Merge newly arrived pages into the ordered page map for the active epoch.
   useEffect(() => {
     if (!ready || !log.data || log.isPlaceholderData) return;
+    if (log.isFetching && log.dataUpdatedAt < epochStartedAt.current) return;
+    if (page > 0 && log.dataUpdatedAt < epochStartedAt.current) return;
     const incoming = log.data;
-    if (page === 0) {
-      setAccumulated({ key: queryEpochKey, commits: incoming.commits, sync: incoming.sync, more: incoming.more });
-      return;
-    }
     setAccumulated((prev) => {
-      if (prev.key !== queryEpochKey) {
-        return { key: queryEpochKey, commits: incoming.commits, sync: incoming.sync, more: incoming.more };
+      const nextPages = page === 0 || prev.key !== queryEpochKey ? new Map<number, readonly Commit[]>() : new Map(prev.pages);
+      nextPages.set(page, incoming.commits);
+      const seen = new Set<string>();
+      const merged: Commit[] = [];
+      const orderedKeys = [...nextPages.keys()].sort((a, b) => a - b);
+      for (const pageIndex of orderedKeys) {
+        for (const commit of nextPages.get(pageIndex) ?? NONE) {
+          if (seen.has(commit.hash)) continue;
+          seen.add(commit.hash);
+          merged.push(commit);
+        }
       }
-      const seen = new Set(prev.commits.map((commit) => commit.hash));
-      const added = incoming.commits.filter((commit) => !seen.has(commit.hash));
       return {
         key: queryEpochKey,
-        commits: added.length > 0 ? [...prev.commits, ...added] : prev.commits,
-        sync: prev.sync,
+        pages: nextPages,
+        commits: merged,
+        sync: page === 0 || prev.key !== queryEpochKey ? incoming.sync : prev.sync,
         more: incoming.more,
       };
     });
-  }, [ready, log.data, log.isPlaceholderData, page, queryEpochKey]);
+  }, [ready, log.data, log.isPlaceholderData, log.isFetching, log.dataUpdatedAt, page, queryEpochKey]);
 
-  const useAccumulated = accumulated.key === queryEpochKey && (accumulated.commits.length > 0 || page > 0);
+  const useAccumulated = accumulated.key === queryEpochKey && accumulated.pages.size > 0;
   const commits = useAccumulated ? accumulated.commits : (log.data?.commits ?? NONE);
   const sync = useAccumulated ? accumulated.sync : (log.data?.sync ?? null);
   const more = useAccumulated ? accumulated.more : (log.data?.more ?? false);

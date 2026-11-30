@@ -25,17 +25,21 @@ function BadgeInner({ workspaceId }: { workspaceId: string }) {
   const { t } = useT();
   const workspace = useWorkspace(workspaceId);
   const cwd = workspace && workspace.projectKind === "git" && workspace.directory ? workspace.directory : null;
-  const query = useGitQuery(repoStatusRpc, cwd ? { cwd } : null, { staleTime: 30_000 });
+  const query = useGitQuery(repoStatusRpc, cwd ? { cwd } : null, { staleTime: 25_000, refetchInterval: 30_000 });
   const status = query.data;
   if (!status) return null;
 
   const conflicts = status.conflicts.length;
-  const dirty = status.staged.length + status.changes.length;
+  const dirtyPaths = new Set<string>();
+  for (const file of status.staged) dirtyPaths.add(file.path);
+  for (const file of status.changes) dirtyPaths.add(file.path);
+  const dirty = dirtyPaths.size;
   if (conflicts === 0 && dirty === 0 && status.ahead === 0 && status.behind === 0) return null;
 
+  const plus = status.cutAt !== null ? "+" : "";
   const parts: string[] = [];
-  if (conflicts > 0) parts.push(`${conflicts}!`);
-  else if (dirty > 0) parts.push(`${dirty}*`);
+  if (conflicts > 0) parts.push(`${conflicts}${plus}!`);
+  else if (dirty > 0) parts.push(`${dirty}${plus}*`);
   if (status.ahead > 0) parts.push(`↑${status.ahead}`);
   if (status.behind > 0) parts.push(`↓${status.behind}`);
 

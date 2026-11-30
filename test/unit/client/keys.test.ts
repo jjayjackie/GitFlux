@@ -119,6 +119,6 @@ test("invalidateMutation narrows working-tree mutations and preserves immutable 
   assert.ok(isCommitHit({ queryKey: keys.status("a", CWD) }));
   assert.ok(isCommitHit({ queryKey: keys.log("a", CWD) }));
   assert.ok(isCommitHit({ queryKey: keys.branches("a", CWD) }));
-  assert.ok(!isCommitHit({ queryKey: keys.commit("a", CWD, { hash: "a".repeat(40) }) }));
+  assert.ok(isCommitHit({ queryKey: keys.commit("a", CWD, { hash: "a".repeat(40) }) }));
   assert.ok(!isCommitHit({ queryKey: keys.diff("a", CWD, { source: { kind: "commit", hash: "a".repeat(40) } }) }));
 });

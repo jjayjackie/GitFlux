@@ -37,7 +37,7 @@ import { redact } from "./core/sanitize.ts";
 import { realOrSelf, repoDirs, samePathText, within, withinReal } from "./core/validate.ts";
 
 export function register(server: Registrar, deps: ServerDeps): void {
-  handle(server, deps, repoDiscoverRpc, { kind: "read", cwd: "workspace" }, (input, ctx) => discover(ctx, input.includeParent));
+  handle(server, deps, repoDiscoverRpc, { kind: "read", cwd: "workspace" }, (input, ctx) => discover(ctx, input.includeParent, Boolean(input.refresh)));
   handle(server, deps, repoStatusRpc, { kind: "read" }, (_input, ctx) => status(ctx));
 }
 
@@ -675,25 +675,32 @@ interface TopologyCacheEntry {
 const TOPOLOGY_CACHE_MS = 60_000;
 const TOPOLOGY_CACHE_MAX = 32;
 const topologyCache = new Map<string, TopologyCacheEntry>();
+let topologyGeneration = 0;
 const inFlightDiscover = new Map<string, Promise<{ repositories: Repository[]; parent: Repository | null; truncated: boolean }>>();
 
-/** Drops cached folder-scan topology (called after worktree/submodule mutations). */
+/** Drops cached folder-scan topology (called after worktree/submodule mutations or manual refresh). */
 export function invalidateDiscoveryTopology(): void {
+  topologyGeneration += 1;
   topologyCache.clear();
 }
 
-function discover(ctx: HandlerContext, includeParent: boolean) {
+function discover(ctx: HandlerContext, includeParent: boolean, forceRefresh = false) {
   const key = `${ctx.cwd}\u0000${includeParent ? "1" : "0"}`;
+  if (forceRefresh) {
+    invalidateDiscoveryTopology();
+    return discoverNow(ctx, includeParent, true);
+  }
   const existing = inFlightDiscover.get(key);
   if (existing) return existing;
-  const pending = discoverNow(ctx, includeParent).finally(() => {
+  const pending = discoverNow(ctx, includeParent, false).finally(() => {
     if (inFlightDiscover.get(key) === pending) inFlightDiscover.delete(key);
   });
   inFlightDiscover.set(key, pending);
   return pending;
 }
 
-async function discoverNow(ctx: HandlerContext, includeParent: boolean) {
+async function discoverNow(ctx: HandlerContext, includeParent: boolean, forceRefresh: boolean) {
+  const generation = topologyGeneration;
   const folder = await realOrSelf(ctx.cwd);
   const settings = await readSettings(folder);
   const settingsKey = JSON.stringify(settings);
@@ -702,7 +709,7 @@ async function discoverNow(ctx: HandlerContext, includeParent: boolean) {
     .catch(() => -1);
   const cacheKey = `${folder}\u0000${includeParent ? "1" : "0"}`;
   const now = Date.now();
-  const cached = topologyCache.get(cacheKey);
+  const cached = forceRefresh ? undefined : topologyCache.get(cacheKey);
 
   let wanted: string[];
   let truncated: boolean;
@@ -741,11 +748,14 @@ async function discoverNow(ctx: HandlerContext, includeParent: boolean) {
         ? aboveReal
         : null;
 
-    if (topologyCache.size >= TOPOLOGY_CACHE_MAX) {
-      const oldest = topologyCache.keys().next();
-      if (!oldest.done) topologyCache.delete(oldest.value);
+    // Only populate the topology cache if no invalidation occurred while this scan was in flight.
+    if (generation === topologyGeneration) {
+      if (topologyCache.size >= TOPOLOGY_CACHE_MAX) {
+        const oldest = topologyCache.keys().next();
+        if (!oldest.done) topologyCache.delete(oldest.value);
+      }
+      topologyCache.set(cacheKey, { expiresAt: now + TOPOLOGY_CACHE_MS, settingsKey, folderMtime, wanted, truncated, offeredRoot });
     }
-    topologyCache.set(cacheKey, { expiresAt: now + TOPOLOGY_CACHE_MS, settingsKey, folderMtime, wanted, truncated, offeredRoot });
   }
 
   // Read them, then what they lead to (submodules, worktrees), until nothing new turns up or the bound is reached.

@@ -64,7 +64,7 @@ export function tidyMenu(items: readonly MenuItem[]): MenuItem[] {
 export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const th = useTheme();
   const { t } = useT();
-  const detail = useGitQuery(historyShowRpc, { cwd, hash }, { staleTime: Infinity });
+  const detail = useGitQuery(historyShowRpc, { cwd, hash }, { staleTime: 30_000 });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [infoSize, setInfoSize] = useSplitSize("detail.commitInfo");
   const [filesSize, setFilesSize] = useSplitSize("detail.commitFiles");
