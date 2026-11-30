@@ -617,7 +617,7 @@ test("context menu: right-clicking another commit seamlessly switches menus with
   const rows = page.locator(
     '[data-testid="ag-graph-list"] [role="option"]:not([data-testid="ag-graph-row-incoming"]):not([data-testid="ag-graph-row-outgoing"])',
   );
-  await expect(rows.nth(2)).toBeVisible();
+  await expect(rows.nth(3)).toBeVisible();
 
   await page.evaluate(() => {
     const win = window as unknown as { __ctxDefaultPrevented?: boolean[] };
@@ -634,29 +634,40 @@ test("context menu: right-clicking another commit seamlessly switches menus with
   });
 
   const box0 = await rows.nth(0).boundingBox();
-  const box2 = await rows.nth(2).boundingBox();
+  const box1 = await rows.nth(1).boundingBox();
+  const box3 = await rows.nth(3).boundingBox();
   expect(box0).not.toBeNull();
-  expect(box2).not.toBeNull();
+  expect(box1).not.toBeNull();
+  expect(box3).not.toBeNull();
 
-  // 1. Right-click a lower commit row -> opens GitFlux context menu below it (leaving row 0 above uncovered).
-  await page.mouse.click(box2!.x + box2!.width * 0.5, box2!.y + box2!.height / 2, { button: "right" });
+  // 1. Right-click commit row 1 -> opens GitFlux context menu.
+  await page.mouse.click(box1!.x + box1!.width * 0.5, box1!.y + box1!.height / 2, { button: "right" });
   const menu = page.getByTestId("ag-menu");
-  await expect(menu).toBeVisible();
-  const menuBox0 = await menu.boundingBox();
-  expect(menuBox0).not.toBeNull();
-
-  // 2. While the first menu is still open, right-click row 0 above it -> switches directly to row 0's menu.
-  await page.mouse.click(box0!.x + box0!.width * 0.5, box0!.y + box0!.height / 2, { button: "right" });
   await expect(menu).toBeVisible();
   const menuBox1 = await menu.boundingBox();
   expect(menuBox1).not.toBeNull();
-  expect(Math.abs(menuBox1!.y - menuBox0!.y)).toBeGreaterThan(20);
 
-  // 3. Right-click directly on the open menu itself -> native menu suppressed, GitFlux menu remains open.
-  await page.mouse.click(menuBox1!.x + 20, menuBox1!.y + 20, { button: "right" });
+  // 2. While the first menu is open, right-click an uncovered commit row (row 3 below if menu opened upward, else row 0 above).
+  const targetBox = menuBox1!.y + menuBox1!.height <= box3!.y + 2 ? box3! : box0!;
+  await page.mouse.click(targetBox.x + targetBox.width * 0.5, targetBox.y + targetBox.height / 2, { button: "right" });
+  await expect
+    .poll(async () => Math.abs(((await menu.boundingBox())?.y ?? menuBox1!.y) - menuBox1!.y))
+    .toBeGreaterThan(20);
+
+  // 3. While the commit menu is still open, right-click a repository row in the left Navigator -> switches menus across panes.
+  const repoRow = page.getByTestId("ag-repository-tools");
+  const repoBox = await repoRow.boundingBox();
+  expect(repoBox).not.toBeNull();
+  await page.mouse.click(repoBox!.x + repoBox!.width / 2, repoBox!.y + repoBox!.height / 2, { button: "right" });
+  await expect.poll(async () => (await menu.boundingBox())?.x ?? menuBox1!.x).toBeLessThan(menuBox1!.x - 50);
+  const menuBoxRepo = await menu.boundingBox();
+  expect(menuBoxRepo).not.toBeNull();
+
+  // 4. Right-click directly on the open menu itself -> native menu suppressed, GitFlux menu remains open.
+  await page.mouse.click(menuBoxRepo!.x + 20, menuBoxRepo!.y + 20, { button: "right" });
   await expect(menu).toBeVisible();
 
-  // 4. Right-click toolbar (non-context-menu area) -> native menu suppressed and GitFlux menu closes cleanly.
+  // 5. Right-click toolbar (non-context-menu area) -> native menu suppressed and GitFlux menu closes cleanly.
   const toolbar = page.getByTestId("ag-toolbar-repository");
   const toolbarBox = await toolbar.boundingBox();
   expect(toolbarBox).not.toBeNull();
@@ -665,7 +676,7 @@ test("context menu: right-clicking another commit seamlessly switches menus with
 
   // Verify every single contextmenu event had defaultPrevented === true (zero native menus!).
   const prevented = await page.evaluate(() => (window as unknown as { __ctxDefaultPrevented?: boolean[] }).__ctxDefaultPrevented ?? []);
-  expect(prevented.length).toBeGreaterThanOrEqual(4);
+  expect(prevented.length).toBeGreaterThanOrEqual(5);
   expect(prevented.every(Boolean)).toBe(true);
   expect(problems).toEqual([]);
 });
