@@ -31,7 +31,7 @@ import { FileDiffView } from "../diff/FileDiffView.tsx";
 export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   const th = useTheme();
   const { t } = useT();
-  const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
+  const { diffPlacement, viewerTarget, openFileDiff, openBlame } = useOpenViewer();
   const [limit, setLimit] = useState(LOG_PAGE);
   const [selected, setSelected] = useState<string | null>(null);
   const [size, setSize] = useSplitSize("detail.historyList");
@@ -39,13 +39,14 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   const commits = history.data?.commits ?? [];
   const more = history.data?.more ?? false;
   const workspaceMode = diffPlacement === "workspace";
-  const liveHash =
-    workspaceMode &&
-    viewerTarget?.kind === "file" &&
-    viewerTarget.cwd === cwd &&
-    viewerTarget.source.kind === "commit" &&
-    commits.some((entry) => entry.hash === viewerTarget.source.hash && entry.path === viewerTarget.file.path)
+  const liveSourceHash =
+    workspaceMode && viewerTarget?.kind === "file" && viewerTarget.cwd === cwd && viewerTarget.source.kind === "commit"
       ? viewerTarget.source.hash
+      : null;
+  const liveSourcePath = viewerTarget?.kind === "file" ? viewerTarget.file.path : null;
+  const liveHash =
+    liveSourceHash !== null && commits.some((entry) => entry.hash === liveSourceHash && entry.path === liveSourcePath)
+      ? liveSourceHash
       : null;
   const activeHash = workspaceMode ? liveHash : selected;
   const shown = commits.find((commit) => commit.hash === activeHash) ?? null;
@@ -87,7 +88,15 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
         data={commits}
         keyOf={(commit) => commit.hash}
         selectedKey={activeHash}
-        renderRow={(commit, info) => <HistoryRow cwd={cwd} path={path} commit={commit} selected={info.selected} onPress={() => openHistoryCommit(commit)} />}
+        renderRow={(commit, info) => (
+          <HistoryRow
+            path={path}
+            commit={commit}
+            selected={info.selected}
+            onPress={() => openHistoryCommit(commit)}
+            onBlame={(commitPath, commitHash) => openBlame(cwd, commitPath, commitHash)}
+          />
+        )}
         loading={history.isPending}
         error={history.error ?? undefined}
         onRetry={() => void history.refetch()}
@@ -136,12 +145,23 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   );
 }
 
-function HistoryRow({ cwd, path, commit, selected, onPress }: { cwd: string; path: string; commit: FileCommit; selected: boolean; onPress: () => void }) {
+function HistoryRow({
+  path,
+  commit,
+  selected,
+  onPress,
+  onBlame,
+}: {
+  path: string;
+  commit: FileCommit;
+  selected: boolean;
+  onPress: () => void;
+  onBlame: (commitPath: string, commitHash: string) => void;
+}) {
   const th = useTheme();
   const { t } = useT();
   const formatTime = useFormatTime();
   const [, setDetail] = useDetail();
-  const { openBlame } = useOpenViewer();
   const copy = useCopy();
   const [hovered, setHovered] = useState(false);
   const items = (): MenuItem[] => [
@@ -151,7 +171,7 @@ function HistoryRow({ cwd, path, commit, selected, onPress }: { cwd: string; pat
       label: t("detail.commitPane.blameAt"),
       disabled: commit.status === "D",
       reason: commit.status === "D" ? t("detail.commitPane.deleted") : null,
-      onPress: () => openBlame(cwd, commit.path, commit.hash),
+      onPress: () => onBlame(commit.path, commit.hash),
     },
     { id: "copy-hash", label: t("graph.menu.copyHash"), icon: codicon.copy, onPress: () => copy(commit.hash, t("graph.copiedHash")) },
   ];

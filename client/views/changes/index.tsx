@@ -19,7 +19,7 @@ import { useT } from "../../i18n/messages.ts";
 import { usePane } from "../../layout/pane.ts";
 import { useHost } from "../../state/host.ts";
 import { useOpenViewer } from "../../state/diffTab.ts";
-import { buildFileSiblings, MAX_SIBLINGS } from "../../state/diffTabStore.ts";
+import { buildConflictSiblings, buildFileSiblings } from "../../state/diffTabStore.ts";
 import { useGitQuery } from "../../state/rpc.ts";
 import { useCommand, useDispatch } from "../../state/selection.ts";
 import { useCollapsed, useViewExtra } from "../../state/view.ts";
@@ -221,9 +221,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
     openConflict(
       cwd,
       file.path,
-      diffPlacement === "workspace"
-        ? conflicts.slice(0, MAX_SIBLINGS).map((entry) => ({ kind: "conflict" as const, cwd, path: entry.path }))
-        : undefined,
+      diffPlacement === "workspace" ? buildConflictSiblings(cwd, conflicts, file.path) : undefined,
     );
   const common = (file: FileChange, history: boolean): MenuItem[] => [
     ...(openFile && file.status !== "D"

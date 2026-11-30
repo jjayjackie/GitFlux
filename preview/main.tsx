@@ -182,7 +182,7 @@ const implemented = {
     const targetLocation = options.location ?? "workspace";
     const current = view.get();
     if (current.kind === "panel" && current.location === "explorer" && targetLocation === "workspace") {
-      companionWorkspacePanel.set(id === current.id ? null : id);
+      companionWorkspacePanel.set(id);
       return;
     }
     companionWorkspacePanel.set(null);

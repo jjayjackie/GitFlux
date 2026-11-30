@@ -23,7 +23,7 @@ import { keys } from "../state/keys.ts";
 import { usePrefs } from "../state/prefs.ts";
 import { useGitQuery, useInvalidateRepo } from "../state/rpc.ts";
 import { NO_DETAIL, ScopeProvider, useCommand, useDetail, useScope, useSelectedRepository } from "../state/selection.ts";
-import { deliver } from "../state/selectionStore.ts";
+import { deliver, syncInitialRepository } from "../state/selectionStore.ts";
 import { useView, ViewProvider } from "../state/view.ts";
 import { Banner } from "../ui/Banner.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -121,6 +121,14 @@ function Repositories({ directory }: { directory: string }) {
   const wanted = chosen ?? view.repository;
   const selected = list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
   const selectedRoot = selected?.root ?? null;
+
+  // Publish the resolved initial repository into the shared selection store so a sibling Diff tab can validate
+  // any reloaded persisted target against this workspace's current repository.
+  useEffect(() => {
+    if (selectedRoot !== null && chosen === null) {
+      syncInitialRepository(hostId, workspaceId, selectedRoot);
+    }
+  }, [selectedRoot, chosen, hostId, workspaceId]);
 
   // When switching from inline "panel" mode to "workspace" mode while a file/conflict/blame is open in `detail`,
   // promote it to the main-window Diff tab and clear the inline pane.

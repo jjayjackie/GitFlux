@@ -49,33 +49,46 @@ export function useOpenViewer(): ViewerOpener {
     (cwd: string, source: DiffSource, file: FileChange, siblings?: readonly ViewerTarget[]) => {
       if (diffPlacement === "workspace") {
         openWorkspaceViewer(hostId, workspaceId, { kind: "file", cwd, source, file }, siblings);
+      } else if (inDiffTab) {
+        storeRepository(hostId, workspaceId, cwd);
+        storeDetail(hostId, workspaceId, { kind: "file", source, file });
+        openMainWorkspacePanel(workspaceId);
       } else {
         setDetail({ kind: "file", source, file });
       }
     },
-    [diffPlacement, hostId, workspaceId, setDetail],
+    [diffPlacement, hostId, workspaceId, inDiffTab, setDetail],
   );
 
   const openConflict = useCallback(
     (cwd: string, path: string, siblings?: readonly ViewerTarget[]) => {
       if (diffPlacement === "workspace") {
         openWorkspaceViewer(hostId, workspaceId, { kind: "conflict", cwd, path }, siblings);
+      } else if (inDiffTab) {
+        storeRepository(hostId, workspaceId, cwd);
+        storeDetail(hostId, workspaceId, { kind: "conflict", path });
+        openMainWorkspacePanel(workspaceId);
       } else {
         setDetail({ kind: "conflict", path });
       }
     },
-    [diffPlacement, hostId, workspaceId, setDetail],
+    [diffPlacement, hostId, workspaceId, inDiffTab, setDetail],
   );
 
   const openBlame = useCallback(
     (cwd: string, path: string, rev?: string) => {
+      const next = rev === undefined ? ({ kind: "blame", path } as const) : ({ kind: "blame", path, rev } as const);
       if (diffPlacement === "workspace") {
         openWorkspaceViewer(hostId, workspaceId, rev === undefined ? { kind: "blame", cwd, path } : { kind: "blame", cwd, path, rev });
+      } else if (inDiffTab) {
+        storeRepository(hostId, workspaceId, cwd);
+        storeDetail(hostId, workspaceId, next);
+        openMainWorkspacePanel(workspaceId);
       } else {
-        setDetail(rev === undefined ? { kind: "blame", path } : { kind: "blame", path, rev });
+        setDetail(next);
       }
     },
-    [diffPlacement, hostId, workspaceId, setDetail],
+    [diffPlacement, hostId, workspaceId, inDiffTab, setDetail],
   );
 
   const openCommit = useCallback(

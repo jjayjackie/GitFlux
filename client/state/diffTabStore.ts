@@ -64,6 +64,14 @@ export function sameViewerTarget(a: ViewerTarget | null, b: ViewerTarget | null)
   return false;
 }
 
+function windowAround<Item>(items: readonly Item[], match: (item: Item) => boolean): readonly Item[] {
+  if (items.length <= MAX_SIBLINGS) return items;
+  const center = Math.max(0, items.findIndex(match));
+  const half = Math.floor(MAX_SIBLINGS / 2);
+  const start = Math.max(0, Math.min(items.length - MAX_SIBLINGS, center - half));
+  return items.slice(start, start + MAX_SIBLINGS);
+}
+
 /** Builds a bounded sibling list (windowed around `activePath` for huge changesets) for Prev / Next stepping. */
 export function buildFileSiblings(
   cwd: string,
@@ -72,17 +80,13 @@ export function buildFileSiblings(
   activePath: string,
 ): ViewerTarget[] {
   if (files.length === 0) return [];
-  let slice: readonly FileChange[] = files;
-  if (files.length > MAX_SIBLINGS) {
-    const center = Math.max(
-      0,
-      files.findIndex((file) => file.path === activePath),
-    );
-    const half = Math.floor(MAX_SIBLINGS / 2);
-    const start = Math.max(0, Math.min(files.length - MAX_SIBLINGS, center - half));
-    slice = files.slice(start, start + MAX_SIBLINGS);
-  }
-  return slice.map((file) => ({ kind: "file", cwd, source, file }));
+  return windowAround(files, (file) => file.path === activePath).map((file) => ({ kind: "file", cwd, source, file }));
+}
+
+/** Builds a bounded conflict sibling list centered on `activePath` so clicking conflict #1001+ keeps Prev/Next navigation. */
+export function buildConflictSiblings(cwd: string, files: readonly FileChange[], activePath: string): ViewerTarget[] {
+  if (files.length === 0) return [];
+  return windowAround(files, (file) => file.path === activePath).map((file) => ({ kind: "conflict", cwd, path: file.path }));
 }
 
 function writeViewerEntry(key: string, next: ViewerState): void {
@@ -177,6 +181,18 @@ export function stepWorkspaceViewer(hostId: string, workspaceId: string, delta: 
     index: nextIndex,
     seq: ++seqCounter,
   });
+  emit();
+  return true;
+}
+
+/**
+ * Hydrates a validated persisted target into the shared viewer store after reload, without stealing focus or
+ * overriding any live open/clear that already occurred in this session.
+ */
+export function hydrateWorkspaceViewer(hostId: string, workspaceId: string, target: ViewerTarget): boolean {
+  const key = scopeKey(hostId, workspaceId);
+  if (viewers.has(key)) return false;
+  writeViewerEntry(key, { target, siblings: [], index: -1, seq: ++seqCounter });
   emit();
   return true;
 }

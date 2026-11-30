@@ -4,11 +4,13 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import {
   bindWorkspacePanels,
+  buildConflictSiblings,
   buildFileSiblings,
   clearAllWorkspaceViewers,
   clearWorkspaceViewer,
   evictWorkspaceViewer,
   getWorkspaceViewer,
+  hydrateWorkspaceViewer,
   MAX_SIBLING_WORKSPACES,
   MAX_SIBLINGS,
   MAX_VIEWER_WORKSPACES,
@@ -119,4 +121,29 @@ test("workspace viewer trims siblings on inactive workspaces, evicts LRU entries
   const windowed = buildFileSiblings("/repo", { kind: "changes" }, huge, `file-${MAX_SIBLINGS}.ts`);
   assert.equal(windowed.length, MAX_SIBLINGS);
   assert.ok(windowed.some((entry) => entry.kind === "file" && entry.file.path === `file-${MAX_SIBLINGS}.ts`));
+
+  // Huge conflict lists are likewise centered on the clicked conflict path (#1001+ stays navigable).
+  const hugeConflicts = Array.from({ length: MAX_SIBLINGS + 50 }, (_, i) => ({ path: `conflict-${i}.txt`, status: "U" as const }));
+  const conflictWindow = buildConflictSiblings("/repo", hugeConflicts, `conflict-${MAX_SIBLINGS + 10}.txt`);
+  assert.equal(conflictWindow.length, MAX_SIBLINGS);
+  assert.ok(conflictWindow.some((entry) => entry.kind === "conflict" && entry.path === `conflict-${MAX_SIBLINGS + 10}.txt`));
+});
+
+test("hydrateWorkspaceViewer restores reload target without focusing or overriding live state", () => {
+  const opened: string[] = [];
+  const unbind = bindWorkspacePanels({
+    openDiffTab: (ws) => opened.push(`diff:${ws}`),
+    openMainPanel: (ws) => opened.push(`main:${ws}`),
+  });
+  const saved = fileTarget("restored.ts");
+  assert.equal(hydrateWorkspaceViewer("host-a", "ws-reload", saved), true);
+  assert.equal(opened.length, 0);
+  assert.deepEqual(getWorkspaceViewer("host-a", "ws-reload").target, saved);
+
+  // Subsequent hydrate must not override an existing live entry or an explicit clear.
+  assert.equal(hydrateWorkspaceViewer("host-a", "ws-reload", fileTarget("other.ts")), false);
+  clearWorkspaceViewer("host-a", "ws-reload");
+  assert.equal(hydrateWorkspaceViewer("host-a", "ws-reload", saved), false);
+  assert.equal(getWorkspaceViewer("host-a", "ws-reload").target, null);
+  unbind();
 });

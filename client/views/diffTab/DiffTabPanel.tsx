@@ -9,11 +9,11 @@ import { useT } from "../../i18n/messages.ts";
 import { LayoutModeContext } from "../../layout/pane.ts";
 import { allowedInInput, findShortcut } from "../../shortcuts.ts";
 import { DiffTabSurfaceContext, useWorkspaceViewer } from "../../state/diffTab.ts";
-import { clearWorkspaceViewer, openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
+import { clearWorkspaceViewer, getWorkspaceViewer, hydrateWorkspaceViewer, openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
 import { HostProvider, useReconnectRefresh } from "../../state/host.ts";
 import { usePrefs } from "../../state/prefs.ts";
-import { ScopeProvider, useScope } from "../../state/selection.ts";
-import { deliver, setDetail as storeDetail, setRepository as storeRepository } from "../../state/selectionStore.ts";
+import { ScopeProvider, useScope, useSelectedRepository } from "../../state/selection.ts";
+import { deliver, getSelection, setDetail as storeDetail, setRepository as storeRepository } from "../../state/selectionStore.ts";
 import { useView, ViewProvider } from "../../state/view.ts";
 import { Button } from "../../ui/Button.tsx";
 import { DialogHost } from "../../ui/Dialog.tsx";
@@ -82,12 +82,38 @@ function DiffTabBody() {
   const { t } = useT();
   const { hostId, workspaceId } = useScope();
   const { setPref } = usePrefs();
+  const [selectedRepo] = useSelectedRepository();
   const { view, setView } = useView();
   const live = useWorkspaceViewer();
   const lastSavedSeq = useRef(0);
   const switchingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
   useReconnectRefresh();
   useDiffTabShortcuts();
+
+  // Validate any persisted reload target against the workspace's active repository; if the user switched repos while
+  // this tab was unmounted and reloaded, discard the stale saved target instead of reviving the old repo's diff.
+  const staleSaved = view.viewerTarget !== null && selectedRepo !== null && view.viewerTarget.cwd !== selectedRepo;
+  const savedTarget = staleSaved ? null : view.viewerTarget;
+
+  useEffect(() => {
+    if (live.seq === 0 && staleSaved) {
+      setView({ viewerTarget: null });
+    }
+  }, [live.seq, staleSaved, setView]);
+
+  // Hydrate a validated reload target into the shared viewer store once so Explorer highlights the active file.
+  useEffect(() => {
+    if (live.seq === 0 && savedTarget !== null) {
+      hydrateWorkspaceViewer(hostId, workspaceId, savedTarget);
+    }
+  }, [live.seq, savedTarget, hostId, workspaceId]);
 
   useEffect(() => {
     if (live.seq > 0 && live.seq !== lastSavedSeq.current) {
@@ -98,20 +124,26 @@ function DiffTabBody() {
     }
   }, [live.seq, live.target, view.viewerTarget, setView]);
 
-  const target = live.seq > 0 ? live.target : view.viewerTarget;
+  const target = live.seq > 0 ? live.target : savedTarget;
   const hasSiblings = live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
 
   const switchToPanelMode = async () => {
     if (switchingRef.current) return;
     switchingRef.current = true;
+    const seqBefore = live.seq;
+    const targetBefore = target;
     try {
       const ok = await setPref("diffPlacement", "panel");
-      if (!ok) return;
-      if (target) {
-        storeRepository(hostId, workspaceId, target.cwd);
-        if (target.kind === "file") storeDetail(hostId, workspaceId, { kind: "file", source: target.source, file: target.file });
-        else if (target.kind === "conflict") storeDetail(hostId, workspaceId, { kind: "conflict", path: target.path });
-        else storeDetail(hostId, workspaceId, target.rev === undefined ? { kind: "blame", path: target.path } : { kind: "blame", path: target.path, rev: target.rev });
+      if (!ok || !mountedRef.current) return;
+      // Abort handoff if the user opened another diff, switched repositories, or cleared the viewer while saving.
+      if (getWorkspaceViewer(hostId, workspaceId).seq !== seqBefore) return;
+      const currentRepo = getSelection(hostId, workspaceId).repository;
+      if (targetBefore !== null && currentRepo !== null && currentRepo !== targetBefore.cwd) return;
+      if (targetBefore) {
+        storeRepository(hostId, workspaceId, targetBefore.cwd);
+        if (targetBefore.kind === "file") storeDetail(hostId, workspaceId, { kind: "file", source: targetBefore.source, file: targetBefore.file });
+        else if (targetBefore.kind === "conflict") storeDetail(hostId, workspaceId, { kind: "conflict", path: targetBefore.path });
+        else storeDetail(hostId, workspaceId, targetBefore.rev === undefined ? { kind: "blame", path: targetBefore.path } : { kind: "blame", path: targetBefore.path, rev: targetBefore.rev });
       }
       clearWorkspaceViewer(hostId, workspaceId);
       setView({ viewerTarget: null });

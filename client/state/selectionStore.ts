@@ -65,6 +65,11 @@ export function setRepository(hostId: string, workspaceId: string, root: string 
   update(hostId, workspaceId, (current) => (current.repository === root ? current : { repository: root, detail: NO_DETAIL }));
 }
 
+/** Records the panel's initial resolved repository without clearing any detail target that was already set. */
+export function syncInitialRepository(hostId: string, workspaceId: string, root: string): void {
+  update(hostId, workspaceId, (current) => (current.repository !== null ? current : { ...current, repository: root }));
+}
+
 /** Shows something in the detail column; `{ kind: "none" }` closes it. */
 export function setDetail(hostId: string, workspaceId: string, detail: DetailTarget): void {
   update(hostId, workspaceId, (current) => (sameDetail(current.detail, detail) ? current : { ...current, detail }));

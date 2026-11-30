@@ -45,6 +45,7 @@ export function BlameView({ cwd, path, rev }: { cwd: string; path: string; rev?:
   const th = useTheme();
   const { t } = useT();
   const { prefs } = usePrefs();
+  const { openBlame, openCommit } = useOpenViewer();
   const narrow = useLayoutMode() === "narrow";
   const blame = useGitQuery(historyBlameRpc, rev === undefined ? { cwd, path } : { cwd, path, rev }, { staleTime: rev === undefined ? undefined : Infinity });
   const data = blame.data;
@@ -94,9 +95,11 @@ export function BlameView({ cwd, path, rev }: { cwd: string; path: string; rev?:
               digits={digits}
               cwd={cwd}
               path={path}
+              openBlame={openBlame}
+              openCommit={openCommit}
             />
           )}
-          extraData={[levels, narrow, rowHeight]}
+          extraData={[levels, narrow, rowHeight, openBlame, openCommit]}
           loading={blame.isPending}
           error={blame.error ?? undefined}
           onRetry={() => void blame.refetch()}
@@ -118,14 +121,15 @@ interface BlameRowProps {
   digits: number;
   cwd: string;
   path: string;
+  openBlame: (cwd: string, path: string, rev?: string) => void;
+  openCommit: (cwd: string, hash: string) => void;
 }
 
-function BlameRow({ row, commit, level, height, gutter, digits, cwd, path }: BlameRowProps) {
+function BlameRow({ row, commit, level, height, gutter, digits, cwd, path, openBlame, openCommit }: BlameRowProps) {
   const th = useTheme();
   const { t } = useT();
   const { prefs } = usePrefs();
   const formatTime = useFormatTime();
-  const { openBlame, openCommit } = useOpenViewer();
   const copy = useCopy();
   const hash = row.line.hash;
   const uncommitted = isZeroHash(hash);

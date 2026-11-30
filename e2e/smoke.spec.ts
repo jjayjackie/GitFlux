@@ -74,10 +74,16 @@ test("an unsupported language falls back to English", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(address({ lang: "en", chrome: "0" }));
   await settle(page, "preview-panel");
+  await expect(page.getByTestId("ag-graph-list")).toBeVisible();
+  await expect(page.getByTestId("ag-nav-stash-0")).toBeVisible();
+  await page.waitForLoadState("networkidle");
   const english = await page.getByTestId("preview-panel").innerText();
 
   await page.goto(address({ lang: "fr", chrome: "0" }));
   await settle(page, "preview-panel");
+  await expect(page.getByTestId("ag-graph-list")).toBeVisible();
+  await expect(page.getByTestId("ag-nav-stash-0")).toBeVisible();
+  await page.waitForLoadState("networkidle");
   const french = await page.getByTestId("preview-panel").innerText();
 
   expect(english.trim().length).toBeGreaterThan(0);
