@@ -77,6 +77,8 @@ const YAML_KEY_PREFIX_RE = new RegExp(
 const YAML_BLOCK_HEADER_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$/;
 const YAML_MAPPING_KEY_LINE = /^[ \t]*(?:-[ \t]+)?(?:["'`][^"'`\r\n]+["'`]|[A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]|$)/;
 const DIFF_HEADER_LINE = /^(?:diff --git |index |--- |\+\+\+ |@@ |\\ No newline)/;
+const TS_TYPE_UNION =
+  /^(?:string|number|boolean|null|undefined|unknown|never|any|void)(?:[ \t]*\|[ \t]*(?:string|number|boolean|null|undefined|unknown|never|any|void))*$/i;
 
 type QuoteDelimiter = '"""' | "'''" | '"' | "'" | "`";
 
@@ -227,10 +229,45 @@ function hasIndentedPlainContinuation(
 }
 
 /**
+ * Forward-only scan of quoted / triple-quoted credential assignments in a single line (or the tail remaining after
+ * a closing multiline quote), including optional YAML tags/anchors. Redacts closed quoted values immediately when
+ * recognized and reports `enteredQuote` if an unclosed quoted credential begins on this slice.
+ */
+function scanQuotedAssignments(input: string): { text: string; enteredQuote: QuoteDelimiter | null } {
+  SECRET_ASSIGNMENT_RE.lastIndex = 0;
+  let working = input;
+  let aMatch = SECRET_ASSIGNMENT_RE.exec(working);
+  while (aMatch) {
+    const afterOp = aMatch.index + aMatch[0].length;
+    const { pos: qStart } = skipYamlNodeProperties(working, afterOp, false);
+    const quote = readQuoteAt(working, qStart);
+    if (!quote) {
+      SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
+      aMatch = SECRET_ASSIGNMENT_RE.exec(working);
+      continue;
+    }
+    const valStart = qStart + quote.length;
+    const closeIdx = findClosingQuoteIndex(working, valStart, quote);
+    if (closeIdx === -1) {
+      return { text: `${working.slice(0, valStart)}${MASK}`, enteredQuote: quote };
+    }
+    const inner = working.slice(valStart, closeIdx);
+    if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
+      working = `${working.slice(0, valStart)}${MASK}${quote}${working.slice(closeIdx + quote.length)}`;
+      SECRET_ASSIGNMENT_RE.lastIndex = valStart + MASK.length + quote.length;
+    } else {
+      SECRET_ASSIGNMENT_RE.lastIndex = closeIdx + quote.length;
+    }
+    aMatch = SECRET_ASSIGNMENT_RE.exec(working);
+  }
+  return { text: working, enteredQuote: null };
+}
+
+/**
  * Linear-time 1-to-1 line-preserving multiline secret redactor covering:
  * - YAML block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2`, optional tags/anchors/comments),
- * - YAML plain-scalar continuations across blank lines (YAML 1.2.2 folding rules) and tagged/anchored plain scalars,
- * - Single-line and multiline quoted/triple-quoted credential values (including after YAML tags/anchors),
+ * - YAML plain-scalar continuations across blank lines (YAML 1.2.2 folding rules) and multi-word single-line YAML scalars,
+ * - Single-line and multiline quoted/triple-quoted credential values (including after YAML tags/anchors and on closing lines),
  * - Unterminated values truncated at EOF/clip boundaries.
  * Always returns an array of the exact same length as `rawLines`.
  */
@@ -290,8 +327,11 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
       const closeIdx = findClosingQuoteIndex(body, 0, state.quote);
       if (closeIdx !== -1) {
         const tail = body.slice(closeIdx + state.quote.length);
-        outLines.push(`${marker}${ws}${MASK}${state.quote}${tail}${cr}`);
-        state = { kind: "none" };
+        const scannedTail = scanQuotedAssignments(tail);
+        outLines.push(`${marker}${ws}${MASK}${state.quote}${scannedTail.text}${cr}`);
+        state = scannedTail.enteredQuote
+          ? { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker }
+          : { kind: "none" };
       } else {
         outLines.push(`${marker}${ws}${MASK}${cr}`);
       }
@@ -304,7 +344,7 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
       const keyIndent = yamlKeyIndent(body);
       const afterColon = yamlKeyMatch[0].length;
       const nextIsIndented = hasIndentedPlainContinuation(rawLines, lineIdx, keyIndent, isDiff, marker);
-      const { pos: valStart, sawProperty } = skipYamlNodeProperties(body, afterColon, nextIsIndented);
+      const { pos: valStart } = skipYamlNodeProperties(body, afterColon, nextIsIndented);
       const rest = body.slice(valStart);
 
       if (YAML_BLOCK_HEADER_RE.test(rest)) {
@@ -319,13 +359,15 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
       }
       if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest) && !/[{}[\]();]/.test(rest)) {
         const trimmed = rest.trim();
-        if (!SAFE_PLACEHOLDER_VALUE.test(trimmed)) {
+        if (!SAFE_PLACEHOLDER_VALUE.test(trimmed) && !TS_TYPE_UNION.test(trimmed)) {
           if (nextIsIndented) {
             outLines.push(`${marker}${body.slice(0, valStart)}${MASK}${cr}`);
             state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
             continue;
           }
-          if (sawProperty && trimmed.length >= 4) {
+          // Mask complete single-line YAML plain scalars (including multi-word passphrases with spaces)
+          // while skipping JS/TS object literal properties ending with `,`.
+          if (!trimmed.endsWith(",") && trimmed.length >= 4) {
             outLines.push(`${marker}${body.slice(0, valStart)}${MASK}${cr}`);
             continue;
           }
@@ -333,41 +375,14 @@ function redactMultilineLines(rawLines: readonly string[], isDiff: boolean): str
       }
     }
 
-    // Forward-only scan for quoted / triple-quoted credential assignments (including after YAML tags/anchors),
-    // redacting closed quoted values immediately when recognized and entering `quoted` state when unclosed.
-    SECRET_ASSIGNMENT_RE.lastIndex = 0;
-    let workingBody = body;
-    let enteredQuoted = false;
-    let aMatch = SECRET_ASSIGNMENT_RE.exec(workingBody);
-    while (aMatch) {
-      const afterOp = aMatch.index + aMatch[0].length;
-      const { pos: qStart } = skipYamlNodeProperties(workingBody, afterOp, false);
-      const quote = readQuoteAt(workingBody, qStart);
-      if (!quote) {
-        SECRET_ASSIGNMENT_RE.lastIndex = afterOp;
-        aMatch = SECRET_ASSIGNMENT_RE.exec(workingBody);
-        continue;
-      }
-      const valStart = qStart + quote.length;
-      const closeIdx = findClosingQuoteIndex(workingBody, valStart, quote);
-      if (closeIdx === -1) {
-        outLines.push(`${marker}${workingBody.slice(0, valStart)}${MASK}${cr}`);
-        state = { kind: "quoted", quote, sourceMarker: marker };
-        enteredQuoted = true;
-        break;
-      }
-      const inner = workingBody.slice(valStart, closeIdx);
-      if (inner.length >= 4 && !SAFE_PLACEHOLDER_VALUE.test(inner.trim())) {
-        workingBody = `${workingBody.slice(0, valStart)}${MASK}${quote}${workingBody.slice(closeIdx + quote.length)}`;
-        SECRET_ASSIGNMENT_RE.lastIndex = valStart + MASK.length + quote.length;
-      } else {
-        SECRET_ASSIGNMENT_RE.lastIndex = closeIdx + quote.length;
-      }
-      aMatch = SECRET_ASSIGNMENT_RE.exec(workingBody);
+    const scanned = scanQuotedAssignments(body);
+    if (scanned.enteredQuote) {
+      outLines.push(`${marker}${scanned.text}${cr}`);
+      state = { kind: "quoted", quote: scanned.enteredQuote, sourceMarker: marker };
+      continue;
     }
-    if (enteredQuoted) continue;
 
-    outLines.push(workingBody !== body ? `${marker}${workingBody}${cr}` : rawLine);
+    outLines.push(scanned.text !== body ? `${marker}${scanned.text}${cr}` : rawLine);
   }
 
   return outLines;

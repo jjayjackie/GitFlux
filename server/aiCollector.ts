@@ -183,6 +183,9 @@ type DiffSideSpec = { kind: "empty" } | { kind: "revision"; rev: string } | { ki
 
 const DIFF_CONTEXT_SCAN_MAX_BYTES = 256 * 1024;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const COMBINED_DIFF_LINE = /^(?:diff --cc |diff --combined |@@@)/;
+const SAFE_METADATA_DIFF_LINE =
+  /^(?:diff --git |old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |Binary files |index |--- |\+\+\+ )/;
 
 interface ScannedSide {
   rawLines: string[];
@@ -287,7 +290,11 @@ function redactUnifiedDiffWithSides(
   let i = 0;
 
   while (i < diffLines.length && !diffLines[i]!.startsWith("@@ ")) {
-    out.push(redactContent(diffLines[i]!));
+    const line = diffLines[i]!;
+    if (COMBINED_DIFF_LINE.test(line) || !SAFE_METADATA_DIFF_LINE.test(line)) {
+      return { lines: ["... [hunk omitted: combined or unverified diff format]"], omittedHunk: true };
+    }
+    out.push(redactContent(line));
     i += 1;
   }
 
@@ -349,7 +356,19 @@ function redactUnifiedDiffWithSides(
         }
         const oldRed = oldSide.redactedLines[oldLine - 1]!;
         const newRed = newSide.redactedLines[newLine - 1]!;
-        const chosen = oldRed !== raw && newRed === raw ? oldRed : newRed;
+        let chosen: string;
+        if (oldRed === newRed) {
+          chosen = newRed;
+        } else if (oldRed === raw) {
+          chosen = newRed;
+        } else if (newRed === raw) {
+          chosen = oldRed;
+        } else {
+          // Both sides masked different portions of this context line; mask the entire line body so text
+          // masked by either side never leaks.
+          const lead = /^[\t ]*/.exec(raw)?.[0] ?? "";
+          chosen = `${lead}***`;
+        }
         safeBody.push(` ${chosen}`);
         oldLine += 1;
         newLine += 1;
@@ -382,9 +401,19 @@ async function streamFilePatch(
   charCap: number,
   remainingMs: () => number,
   signal?: AbortSignal,
-): Promise<{ text: string; truncated: boolean }> {
+): Promise<{ text: string; truncated: boolean; rawDigest: string }> {
   const literalPaths = entry.from && entry.from !== entry.path ? [entry.from, entry.path] : [entry.path];
-  const args = ["-c", "core.quotepath=false", "--literal-pathspecs", ...diffBaseArgs, "-U3", "--", ...literalPaths];
+  const args = [
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "--literal-pathspecs",
+    ...diffBaseArgs,
+    "-U3",
+    "--",
+    ...literalPaths,
+  ];
   const readBudget = charCap + 2_048;
   const lines: string[] = [];
   let chars = 0;
@@ -417,11 +446,18 @@ async function streamFilePatch(
       throw error;
     }
   }
-  if (lines.length === 0) return { text: "", truncated: clipped };
+  if (lines.length === 0) return { text: "", truncated: clipped, rawDigest: "" };
+  // Daemon-local digest of the bounded raw streamed patch (never sent to the model) so same-length edits
+  // inside omitted hunks still invalidate stale suggestions on Apply.
+  const rawDigest = createHash("sha1").update(lines.join("\n")).digest("hex");
 
   let safeText: string;
   let omittedHunk = false;
-  if (lines.some((line) => line.startsWith("@@ "))) {
+  const isCombinedOrConflict = entry.status === "U" || lines.some((line) => COMBINED_DIFF_LINE.test(line));
+  if (isCombinedOrConflict) {
+    omittedHunk = true;
+    safeText = `diff --git a/${entry.from ?? entry.path} b/${entry.path}\n... [hunk omitted: combined or unverified diff format]`;
+  } else if (lines.some((line) => line.startsWith("@@ "))) {
     const effectiveOldSide: DiffSideSpec = entry.status === "A" ? { kind: "empty" } : diffSides.oldSide;
     const effectiveNewSide: DiffSideSpec = entry.status === "D" ? { kind: "empty" } : diffSides.newSide;
     const [oldScanned, newScanned] = await Promise.all([
@@ -431,12 +467,15 @@ async function streamFilePatch(
     const rebuilt = redactUnifiedDiffWithSides(lines, oldScanned, newScanned);
     omittedHunk = rebuilt.omittedHunk;
     safeText = rebuilt.lines.join("\n").trimEnd();
-  } else {
+  } else if (lines.every((line) => SAFE_METADATA_DIFF_LINE.test(line))) {
     safeText = lines.map((line) => redactContent(line)).join("\n").trimEnd();
+  } else {
+    omittedHunk = true;
+    safeText = `diff --git a/${entry.from ?? entry.path} b/${entry.path}\n... [hunk omitted: combined or unverified diff format]`;
   }
-  if (!safeText) return { text: "", truncated: clipped || omittedHunk };
+  if (!safeText) return { text: "", truncated: clipped || omittedHunk, rawDigest };
   const result = clipRedactedText(safeText, charCap);
-  return { text: result.text, truncated: clipped || omittedHunk || result.clipped };
+  return { text: result.text, truncated: clipped || omittedHunk || result.clipped, rawDigest };
 }
 
 const OPEN_NOFOLLOW_FLAGS =
@@ -853,6 +892,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   }
 
   const diffBlocks: string[] = [];
+  const rawPatchDigests: string[] = [];
   let remainingBudget = AI_DIFF_MAX_CHARS;
   let filesIncluded = 0;
 
@@ -901,6 +941,7 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
         }
         const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
         const streamed = await streamFilePatch(tools, diffBaseArgs, diffSides, entry, cap, remainingMs, signal);
+        if (streamed.rawDigest) rawPatchDigests.push(`${entry.path}:${streamed.rawDigest}`);
         if (streamed.truncated) truncated = true;
         if (!streamed.text) {
           if ((entry.additions ?? 0) > 0 || (entry.deletions ?? 0) > 0) {
@@ -920,9 +961,9 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   }
 
   const diffEvidence = diffBlocks.join("\n\n");
-  // Fold the exact bounded evidence into the fingerprint so same-length edits to a middle hunk of a large tracked
-  // file always invalidate stale suggestions even when head/tail bytes and file size are unchanged.
-  fingerprintHash.update(`\0E:${diffEvidence}`);
+  // Fold both the bounded evidence and daemon-local raw patch digests into the fingerprint so same-length edits
+  // inside middle hunks OR inside omitted hunks (>256 KiB / combined conflicts) always invalidate stale suggestions.
+  fingerprintHash.update(`\0E:${diffEvidence}\0R:${rawPatchDigests.join("\0")}`);
 
   const recentCommits = recentOut.stdout
     .split(/\r?\n/)

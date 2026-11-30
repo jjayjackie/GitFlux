@@ -320,6 +320,33 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.equal(redactedLines[6]?.includes("line-a-secret"), false);
   assert.equal(redactedLines[7]?.includes("line-b-secret"), false);
   assert.equal(redactedLines[8], "footer: keep");
+
+  // Closing line of a multiline quoted credential containing a second credential AND single-line YAML passphrase
+  // with spaces must both be redacted completely while preserving adjacent public fields.
+  const closingAndPassphrase = [
+    'const cfg = { client_secret: "multiline-head-secret',
+    '  multiline-end-secret", api_key: "CLOSING_LINE_SECOND_KEY_999", public_closing: "KEEP_CLOSING_PUBLIC" };',
+    "app:",
+    "  password: correct horse battery staple passphrase",
+    "  public_after_pass: KEEP_AFTER_PASS",
+    "  type_hint: string | null",
+  ].join("\n");
+  const cpOut = redactContent(closingAndPassphrase);
+  for (const leaked of [
+    "multiline-head-secret",
+    "multiline-end-secret",
+    "CLOSING_LINE_SECOND_KEY_999",
+    "correct",
+    "horse",
+    "battery",
+    "staple",
+    "passphrase",
+  ]) {
+    assert.equal(cpOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${cpOut}`);
+  }
+  assert.ok(cpOut.includes('public_closing: "KEEP_CLOSING_PUBLIC"'));
+  assert.ok(cpOut.includes("public_after_pass: KEEP_AFTER_PASS"));
+  assert.equal(redactContent(cpOut), cpOut, "closing-line and passphrase redaction must be idempotent");
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

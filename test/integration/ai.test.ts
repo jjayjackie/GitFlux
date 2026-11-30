@@ -2044,3 +2044,187 @@ test("ai Round 6 hardening: per-side diff redaction for existing multiline edits
     pBounded.stop();
   }
 });
+
+test("ai Round 7 hardening: combined conflict diff omission, context-line dual-redaction union, closing-line & passphrase redaction, >256KiB raw-hunk fingerprint, and diff.suppressBlankEmpty", async (t) => {
+  // 1. P0 #1: Unresolved merge conflict inside an existing multiline credential (combined `@@@` diff in unstaged scope)
+  //    must be omitted fail-closed so neither branch's secret bytes leak into the outbound prompt.
+  const conflictRepo = repository(t);
+  const conflictBaseLines = Array.from({ length: 16 }, (_, i) => `    CONFLICT_BASE_LINE_${String(i + 1).padStart(2, "0")}_SECRET`);
+  conflictRepo.write("config/conflict.yaml", ["app:", "  client_secret: |-", ...conflictBaseLines, "  ok: true"].join("\n") + "\n");
+  conflictRepo.commit("base");
+
+  conflictRepo.git("switch", "--quiet", "--create", "side");
+  conflictRepo.write(
+    "config/conflict.yaml",
+    [
+      "app:",
+      "  client_secret: |-",
+      ...conflictBaseLines.map((l, idx) => (idx === 10 ? "    SIDE_BRANCH_CONFLICT_SECRET_111" : l)),
+      "  ok: true",
+    ].join("\n") + "\n",
+  );
+  conflictRepo.commit("side edit");
+
+  conflictRepo.git("switch", "--quiet", "main");
+  conflictRepo.write(
+    "config/conflict.yaml",
+    [
+      "app:",
+      "  client_secret: |-",
+      ...conflictBaseLines.map((l, idx) => (idx === 10 ? "    MAIN_BRANCH_CONFLICT_SECRET_222" : l)),
+      "  ok: true",
+    ].join("\n") + "\n",
+  );
+  conflictRepo.commit("main edit");
+  assert.equal(conflictRepo.tryGit("merge", "side"), false, "expected merge conflict on line 11");
+
+  const fakeConflict = createFakePaseo();
+  const pConflict = startPlugin({ paseo: fakeConflict.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = pConflict.subscribe(aiGenerateCommitSub, {
+      cwd: conflictRepo.cwd,
+      requestId: "req-r7-conflict",
+      scope: "unstaged",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+    });
+    await sub.done;
+    const conflictPrompt = String(fakeConflict.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "SIDE_BRANCH_CONFLICT_SECRET_111",
+      "MAIN_BRANCH_CONFLICT_SECRET_222",
+      "CONFLICT_BASE_LINE_10_SECRET",
+      "CONFLICT_BASE_LINE_12_SECRET",
+    ]) {
+      assert.equal(conflictPrompt.includes(leaked), false, `expected ${leaked} to stay out of unstaged conflict prompt`);
+    }
+  } finally {
+    pConflict.stop();
+  }
+
+  // 2. P0 #2 (context line where old & new mask different portions) + P0 #3 (closing-line second credential +
+  //    single-line YAML passphrase with spaces) + P2 (diff.suppressBlankEmpty=true).
+  const repo = repository(t);
+  repo.git("config", "diff.suppressBlankEmpty", "true");
+  repo.write(
+    "config/context-union.yaml",
+    [
+      "app:",
+      "  client_secret: |-",
+      "    OLD_SECRET_PREFIX_999 token=OLD_TOKEN_SECRET_888",
+      "    plain_line_two",
+      "  footer: ok",
+    ].join("\n") + "\n",
+  );
+  repo.write("src/blank.ts", "export const before = 1;\n\nexport const after = 2;\n");
+  // >280 KiB tracked file with a middle edit at ~270 KiB (beyond 256 KiB scan budget, well before the final 4 KiB).
+  const headFiller = Array.from({ length: 4_500 }, (_, i) => `head_${String(i).padStart(4, "0")}: "${"h".repeat(46)}"`).join("\n");
+  const tailFiller = Array.from({ length: 220 }, (_, i) => `tail_${String(i).padStart(4, "0")}: "${"t".repeat(46)}"`).join("\n");
+  repo.write(
+    "config/beyond256k.yaml",
+    `app:\n${headFiller}\n  client_secret: |-\n    BEYOND_SCAN_BASE_LINE_000000000000\n${tailFiller}\n`,
+  );
+  repo.commit("seed");
+
+  // Edit header above context line so oldSide masks the whole line while newSide masks only `token=...`.
+  repo.write(
+    "config/context-union.yaml",
+    [
+      "app:",
+      "  note: |-",
+      "    OLD_SECRET_PREFIX_999 token=OLD_TOKEN_SECRET_888",
+      "    plain_line_two",
+      "  footer: ok",
+    ].join("\n") + "\n",
+  );
+  // Edit adjacent to a blank line while `diff.suppressBlankEmpty=true`.
+  repo.write("src/blank.ts", "export const before = 1;\n\nexport const after = 999; // BLANK_ADJACENT_SURVIVES\n");
+  // Untracked file with closing-line second credential & multi-word YAML passphrase + adjacent public fields.
+  repo.write(
+    "config/closing-pass.yaml",
+    [
+      'const cfg = { client_secret: "FIRST_MULTILINE_SECRET',
+      '  END_MULTILINE_SECRET", api_key: "CLOSING_SECOND_CRED_777", public_closing: "KEEP_CLOSING_PUBLIC" };',
+      "service:",
+      "  password: correct horse battery staple passphrase",
+      "  public_after_pass: KEEP_AFTER_PASS",
+    ].join("\n") + "\n",
+  );
+  // First same-length edit beyond 256 KiB and before the final 4 KiB.
+  repo.write(
+    "config/beyond256k.yaml",
+    `app:\n${headFiller}\n  client_secret: |-\n    BEYOND_SCAN_EDIT_AAA_SECRET_111111\n${tailFiller}\n`,
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const ctx1 = await plugin.call(aiCommitContextRpc, {
+      cwd: repo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+
+    const sub1 = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r7-main-1",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub1.done;
+    const prompt1 = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "OLD_SECRET_PREFIX_999",
+      "OLD_TOKEN_SECRET_888",
+      "FIRST_MULTILINE_SECRET",
+      "END_MULTILINE_SECRET",
+      "CLOSING_SECOND_CRED_777",
+      "correct",
+      "horse",
+      "battery",
+      "staple",
+      "passphrase",
+      "BEYOND_SCAN_BASE_LINE_000000000000",
+      "BEYOND_SCAN_EDIT_AAA_SECRET_111111",
+    ]) {
+      assert.equal(prompt1.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    assert.ok(prompt1.includes("KEEP_CLOSING_PUBLIC"), "adjacent public field on closing line must survive");
+    assert.ok(prompt1.includes("KEEP_AFTER_PASS"), "adjacent public field after YAML passphrase must survive");
+    assert.ok(prompt1.includes("BLANK_ADJACENT_SURVIVES"), "edit near blank line must survive with diff.suppressBlankEmpty=true");
+
+    // P1: Same-length edit beyond 256 KiB (and before final 4 KiB) MUST change commit-context fingerprint
+    // while keeping the omitted hunk text completely out of the prompt!
+    repo.write(
+      "config/beyond256k.yaml",
+      `app:\n${headFiller}\n  client_secret: |-\n    BEYOND_SCAN_EDIT_BBB_SECRET_222222\n${tailFiller}\n`,
+    );
+    const ctx2 = await plugin.call(aiCommitContextRpc, {
+      cwd: repo.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+    assert.notEqual(ctx2.fingerprint, ctx1.fingerprint, "same-length worktree edit inside omitted >256KiB hunk must invalidate fingerprint");
+
+    const sub2 = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r7-main-2",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub2.done;
+    const prompt2 = String(fake.calls[1]?.options.prompt ?? "");
+    assert.equal(prompt2.includes("BEYOND_SCAN_EDIT_BBB_SECRET_222222"), false, "omitted >256KiB hunk must still stay out of prompt");
+  } finally {
+    plugin.stop();
+  }
+});
