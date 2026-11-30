@@ -194,18 +194,19 @@ function AiSection() {
 
 function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
   const th = useTheme();
-  const { t } = useT();
+  const { t, tx } = useT();
   const values = settings.values;
+  const normalizedProviderId = values.providerId.trim();
   const catalog = useGitQuery(aiCatalogRpc, {}, { staleTime: 30_000 });
   const providers = useMemo(() => catalog.data?.providers ?? [], [catalog.data]);
   const selectedProvider = useMemo(
-    () => providers.find((entry) => entry.id === values.providerId) ?? null,
-    [providers, values.providerId],
+    () => providers.find((entry) => entry.id === normalizedProviderId) ?? null,
+    [providers, normalizedProviderId],
   );
-  const needLiveModels = Boolean(catalog.data?.available && values.providerId !== "" && (selectedProvider?.models.length ?? 0) === 0);
+  const needLiveModels = Boolean(catalog.data?.available && normalizedProviderId !== "" && (selectedProvider?.models.length ?? 0) === 0);
   const liveModels = useGitQuery(
     aiModelsRpc,
-    needLiveModels ? { providerId: values.providerId } : null,
+    needLiveModels ? { providerId: normalizedProviderId } : null,
     { staleTime: 30_000 },
   );
   const models: readonly AiModelEntry[] = useMemo(() => {
@@ -326,7 +327,11 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
         {selectedProvider && !selectedProvider.commitEligible && (
           <SettingsRow
             label={t("settings.ai.providerId.unsupportedBadge", { name: selectedProvider.label })}
-            hint={selectedProvider.ineligibleReason ?? t("settings.ai.providerId.ineligibleHint")}
+            hint={
+              selectedProvider.ineligibleCode
+                ? tx(`settings.ai.providerId.ineligibleReason.${selectedProvider.ineligibleCode}`, { name: selectedProvider.label })
+                : (selectedProvider.ineligibleReason ?? t("settings.ai.providerId.ineligibleHint"))
+            }
             testID="ag-setting-ai-provider-ineligible"
           />
         )}

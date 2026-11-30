@@ -36,9 +36,11 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
   staged only, commit all (staging everything first), amend, add a sign-off, commit and push, commit and sync.
   Amending a commit that is already pushed asks first, since it then needs a force push. Hooks always run. ⌘Enter /
   Ctrl+Enter commits.
-- **AI commit message generation.** An inline AI bar inside the composer generates commit messages through any Paseo
-  provider or custom model (including slash-separated model IDs and thinking effort options). A scope selector lets you
-  explicitly choose **Auto** (staged changes when present, otherwise all changes), **Staged**, **All**, or
+- **AI commit message generation.** An inline AI bar inside the composer generates commit messages through Paseo's
+  `claude` provider or any custom Paseo provider extending `claude` (including slash-separated custom model IDs and
+  thinking effort options), where tool denial, non-managed hook suppression, and single-model execution are verified on
+  Paseo 0.18.1+ (organization-managed Claude policy hooks follow Claude Code's documented precedence). A scope selector
+  lets you explicitly choose **Auto** (staged changes when present, otherwise all changes), **Staged**, **All**, or
   **Unstaged** changes. You can inject custom prompt instructions (prefixes, ticket tags, tone, team conventions), pick
   style (`Conventional`, `Concise`, `Detailed`) and language (`Follow UI`, `English`, `简体中文`), cancel in-flight
   generations, and review suggestions in a non-destructive preview card before applying. Sensitive files (`.env`, keys,

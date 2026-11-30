@@ -8,7 +8,7 @@
 //   - Preview card showing the generated subject/body, model tag, truncation/sensitive-omitted badges, stale indicator
 //     if the working tree changed since generation, and explicit Apply / Regenerate / Dismiss actions.
 
-import { useSubscription } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
 import { gitErrorFrom } from "../../../shared/errors.ts";
@@ -99,8 +99,10 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const [phase, setPhase] = useState<AiGenerateProgressPhase>("collecting");
   const [liveModel, setLiveModel] = useState<string>("");
   const [suggestion, setSuggestion] = useState<AiSuggestion | null>(null);
+  const [verifiedStale, setVerifiedStale] = useState(false);
   const [aiError, setAiError] = useState<unknown>(null);
   const [checkingApply, setCheckingApply] = useState(false);
+  const callCommitContext = useRpc(aiCommitContextRpc);
   const lastApplied = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const applyTokenRef = useRef(0);
@@ -126,25 +128,27 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     applyTokenRef.current += 1;
     setActiveRequest(null);
     setSuggestion(null);
+    setVerifiedStale(false);
     setAiError(null);
     lastApplied.current = null;
   }, [cwd]);
 
-  // When git status was truncated at STATUS_LIMIT and no staged files appeared in the prefix, the UI cannot tell
-  // whether staged changes exist beyond the cutoff. Query the daemon's authoritative index check, never trust cached
-  // probe data while refetching or after a refetch error, and always send both requested & displayed scopes so the
-  // daemon rejects any index drift with STALE_STATE before collecting outbound evidence.
+  // When AI is enabled and git status was truncated at STATUS_LIMIT with no staged files in the prefix, perform a
+  // lightweight scope-only index/count probe (`scopeOnly: true`, no diff collection or file hashing). Never run
+  // background probes when AI is disabled, never trust cached probe data while refetching or after an error, and
+  // always send both requested & displayed scopes so the daemon rejects any index drift with STALE_STATE.
   const needsTruncatedProbe =
-    (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
+    ai.enabled && (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
 
   const truncatedProbe = useGitQuery(
     aiCommitContextRpc,
-    needsTruncatedProbe && ready
+    ai.enabled && needsTruncatedProbe && ready
       ? {
           cwd,
           scope: activeScope,
           amend: false,
           includeUntrackedContent: ai.includeUntrackedContent,
+          scopeOnly: true,
         }
       : null,
     { staleTime: 5_000 },
@@ -173,12 +177,13 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
 
   const liveContext = useGitQuery(
     aiCommitContextRpc,
-    suggestion !== null && ready
+    ai.enabled && suggestion !== null && ready
       ? {
           cwd,
           scope: suggestion.resolvedScope === "amend" ? "staged" : suggestion.resolvedScope,
           amend: suggestion.resolvedScope === "amend",
           includeUntrackedContent: ai.includeUntrackedContent,
+          scopeOnly: false,
         }
       : null,
     { staleTime: 5_000 },
@@ -254,6 +259,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       } else {
         applyTokenRef.current += 1;
         setSuggestion({ ...event, statusSignature: currentSignature, receivedAt: Date.now() });
+        setVerifiedStale(false);
         setActiveRequest(null);
         setAiError(null);
       }
@@ -295,12 +301,19 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         if (!host.online || !ready) {
           verifyFailed = true;
         } else {
-          const latest = await liveContext.refetch({ throwOnError: true });
+          // Always issue a distinct post-click RPC rather than `liveContext.refetch()`, which TanStack Query can
+          // satisfy with an earlier in-flight promise started before the user clicked Apply.
+          const latest = await callCommitContext({
+            cwd: targetCwd,
+            scope: target.resolvedScope === "amend" ? "staged" : target.resolvedScope,
+            amend: target.resolvedScope === "amend",
+            includeUntrackedContent: ai.includeUntrackedContent,
+            scopeOnly: false,
+          });
           if (!isStillValid()) return;
-          if (latest.isError || latest.error !== null || !latest.data) {
-            verifyFailed = true;
-          } else if (latest.data.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
+          if (latest.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
             stale = true;
+            setVerifiedStale(true);
           }
         }
       }
@@ -343,6 +356,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     lastApplied.current = target.message;
     onApplyMessage(target.message, draftRevBeforeReplace);
     setSuggestion(null);
+    setVerifiedStale(false);
   };
 
   const effectiveStagedCount = needsTruncatedProbe && probeFresh && truncatedProbe.data ? truncatedProbe.data.stagedCount : stagedCount;
@@ -409,7 +423,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     liveContext.data !== undefined &&
     liveContext.dataUpdatedAt >= suggestion.receivedAt &&
     liveContext.data.fingerprint !== suggestion.fingerprint;
-  const isStale = suggestion !== null && (suggestion.statusSignature !== currentSignature || fingerprintStale);
+  const isStale = suggestion !== null && (verifiedStale || suggestion.statusSignature !== currentSignature || fingerprintStale);
 
   return (
     <View style={{ gap: th.space.xs }} testID="ag-ai-bar">

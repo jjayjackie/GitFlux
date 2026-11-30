@@ -27,7 +27,7 @@ export interface AiSettingsDialogProps {
 
 export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSettingsDialogProps) {
   const th = useTheme();
-  const { t } = useT();
+  const { t, tx } = useT();
   const { ai, ready, revision, saveError, saveAll } = useAiSettings();
   const [draft, setDraft] = useState<AiCommitSettings>(ai);
   const [baseRevision, setBaseRevision] = useState<string | null>(ready ? revision : null);
@@ -45,14 +45,15 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
 
   const catalog = useGitQuery(aiCatalogRpc, { cwd }, { staleTime: 30_000 });
   const providers = useMemo(() => catalog.data?.providers ?? [], [catalog.data]);
+  const normalizedProviderId = draft.providerId.trim();
   const selectedProvider = useMemo(
-    () => providers.find((entry) => entry.id === draft.providerId) ?? null,
-    [providers, draft.providerId],
+    () => providers.find((entry) => entry.id === normalizedProviderId) ?? null,
+    [providers, normalizedProviderId],
   );
-  const needLiveModels = Boolean(catalog.data?.available && draft.providerId !== "" && (selectedProvider?.models.length ?? 0) === 0);
+  const needLiveModels = Boolean(catalog.data?.available && normalizedProviderId !== "" && (selectedProvider?.models.length ?? 0) === 0);
   const liveModels = useGitQuery(
     aiModelsRpc,
-    needLiveModels ? { cwd, providerId: draft.providerId } : null,
+    needLiveModels ? { cwd, providerId: normalizedProviderId } : null,
     { staleTime: 30_000 },
   );
   const models: readonly AiModelEntry[] = useMemo(() => {
@@ -89,7 +90,22 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
   };
 
   const promptTooLong = draft.customPrompt.length > AI_PROMPT_MAX;
-  const selectedIneligible = selectedProvider !== null && !selectedProvider.commitEligible;
+  const knownBuiltinIneligibleCode =
+    normalizedProviderId.toLowerCase() === "opencode"
+      ? "opencode_auto_title"
+      : normalizedProviderId.toLowerCase() === "codex"
+        ? "codex_no_tool_denial"
+        : null;
+  const selectedIneligible =
+    (selectedProvider !== null && !selectedProvider.commitEligible) ||
+    (selectedProvider === null && knownBuiltinIneligibleCode !== null);
+  const selectedIneligibleText = selectedIneligible
+    ? selectedProvider?.ineligibleCode
+      ? tx(`settings.ai.providerId.ineligibleReason.${selectedProvider.ineligibleCode}`, { name: selectedProvider.label })
+      : knownBuiltinIneligibleCode
+        ? tx(`settings.ai.providerId.ineligibleReason.${knownBuiltinIneligibleCode}`, { name: normalizedProviderId })
+        : (selectedProvider?.ineligibleReason ?? t("settings.ai.providerId.ineligibleHint"))
+    : null;
   const hasIneligibleProviders = providers.some((provider) => !provider.commitEligible);
 
   return (
@@ -145,7 +161,7 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: th.space.xs }} testID="ag-ai-dialog-providers">
           <Chip
             label={t("settings.ai.providerId.auto")}
-            selected={draft.providerId === ""}
+            selected={normalizedProviderId === ""}
             onPress={() => selectProvider("")}
             testID="ag-ai-dialog-provider-auto"
           />
@@ -155,7 +171,7 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
               <Chip
                 key={provider.id}
                 label={provider.commitEligible ? baseLabel : t("settings.ai.providerId.unsupportedBadge", { name: provider.label })}
-                selected={draft.providerId === provider.id}
+                selected={normalizedProviderId === provider.id}
                 disabled={!provider.enabled || !provider.commitEligible}
                 onPress={() => selectProvider(provider.id)}
                 testID={`ag-ai-dialog-provider-${provider.id}`}
@@ -163,8 +179,8 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
             );
           })}
         </View>
-        {selectedIneligible && selectedProvider.ineligibleReason && (
-          <Banner tone="warning" text={selectedProvider.ineligibleReason} testID="ag-ai-dialog-provider-ineligible" />
+        {selectedIneligible && selectedIneligibleText && (
+          <Banner tone="warning" text={selectedIneligibleText} testID="ag-ai-dialog-provider-ineligible" />
         )}
         {hasIneligibleProviders && (
           <T size={th.small} tone="muted" testID="ag-ai-dialog-eligibility-note">

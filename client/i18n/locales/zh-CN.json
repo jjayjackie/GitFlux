@@ -470,6 +470,12 @@
         "customBadge": "{{name}}（自定义）",
         "unsupportedBadge": "{{name}}（暂不支持）",
         "ineligibleHint": "在 Paseo 0.18.1 上，提交信息生成仅支持具备已验证工具拒绝与钩子隔离能力的提供商（Claude 或继承自 Claude 的自定义提供商）。",
+        "ineligibleReason": {
+          "opencode_auto_title": "Paseo 0.18.1 上的 {{name}} 会执行原生会话自动命名，可能将差异发送到次级模型（small_model）；请选择 Claude 或继承自 Claude 的自定义提供商。",
+          "codex_no_tool_denial": "Paseo 0.18.1 上的 {{name}} 未提供可由 Schema 强制执行的工具拒绝控制；请选择 Claude 或继承自 Claude 的自定义提供商。",
+          "unsupported_host_override": "{{name}} 配置了 GitFlux 无法安全覆盖的主机 extraArgs，无法保证隔离生成提交信息。",
+          "unsupported_provider": "Paseo 0.18.1 上的 {{name}} 未提供已验证的工具拒绝与钩子隔离能力；请选择 Claude 或继承自 Claude 的自定义提供商。"
+        },
         "customInput": "提供商 ID（可选覆盖）",
         "placeholder": "例如 claude、openrouter"
       },

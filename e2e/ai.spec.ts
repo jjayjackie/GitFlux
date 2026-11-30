@@ -229,15 +229,63 @@ test("ai: confirms before applying when context validation fails despite cached 
   expect(problems).toEqual([]);
 });
 
+test("ai: issues a fresh post-click fingerprint RPC even while initial context fetch is pending", async ({ page }) => {
+  const problems = watchProblems(page);
+  let markFirstPending!: () => void;
+  const firstPending = new Promise<void>((resolve) => {
+    markFirstPending = resolve;
+  });
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  let contextCalls = 0;
+  await page.route("**/rpc/e2e-ai-pending-apply/git.ai.commit-context", async (route) => {
+    contextCalls += 1;
+    const callNo = contextCalls;
+    if (callNo === 1) {
+      // Hold the initial post-generation liveContext request pending while the user clicks Apply.
+      markFirstPending();
+      await firstGate;
+      await route.continue();
+      return;
+    }
+    // The distinct post-click Apply RPC observes the updated fingerprint immediately.
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+    if (body.ok && body.value) {
+      body.value.fingerprint = "post-click-mutated-fingerprint";
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
+  await openAi(page, "e2e-ai-pending-apply");
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await firstPending;
+
+  // Click Apply while the first commit-context request is STILL pending.
+  await page.getByTestId("ag-ai-apply").click();
+  await expect(page.getByTestId("ag-ai-suggestion-stale")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-stale-confirm")).toBeVisible();
+  expect(contextCalls).toBeGreaterThanOrEqual(2);
+
+  releaseFirst();
+  await page.getByTestId("ag-ai-stale-confirm-confirm").click();
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue(/feat\(app\): update staged changes/);
+  expect(problems).toEqual([]);
+});
+
 test("ai: probes authoritative auto scope when status is truncated with no staged prefix entries", async ({ page }) => {
   const problems = watchProblems(page);
-  const contextScopes: string[] = [];
+  const contextPayloads: Array<{ scope?: string; scopeOnly?: boolean }> = [];
   const generatePayloads: Array<{ scope?: string; expectedResolvedScope?: string }> = [];
 
   page.on("request", (req) => {
     if (req.url().includes("/rpc/e2e-ai-truncated-auto/git.ai.commit-context")) {
-      const payload = req.postDataJSON() as { scope?: string } | null;
-      if (payload?.scope) contextScopes.push(payload.scope);
+      const payload = req.postDataJSON() as { scope?: string; scopeOnly?: boolean } | null;
+      if (payload) contextPayloads.push({ scope: payload.scope, scopeOnly: payload.scopeOnly });
     } else if (req.url().includes("/sub/e2e-ai-truncated-auto/git.ai.generate-commit")) {
       const payload = req.postDataJSON() as { scope?: string; expectedResolvedScope?: string } | null;
       if (payload) generatePayloads.push({ scope: payload.scope, expectedResolvedScope: payload.expectedResolvedScope });
@@ -259,7 +307,7 @@ test("ai: probes authoritative auto scope when status is truncated with no stage
 
   await openAi(page, "e2e-ai-truncated-auto");
   await expect(page.getByTestId("ag-ai-scope")).toContainText(/Staged · [1-9]/);
-  expect(contextScopes).toContain("auto");
+  expect(contextPayloads.some((item) => item.scope === "auto" && item.scopeOnly === true)).toBe(true);
 
   await page.getByTestId("ag-ai-generate").click();
   await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
@@ -393,7 +441,12 @@ test("ai: shows provider eligibility and disables unsupported providers in setti
   await expect(page.getByTestId("ag-ai-dialog-provider-opencode")).toHaveAttribute("aria-disabled", "true");
   await expect(page.getByTestId("ag-ai-dialog-eligibility-note")).toBeVisible();
 
-  // Typing an ineligible provider ID shows its warning banner and blocks saving (clicking Save leaves the dialog open).
+  // Typing an ineligible provider ID (including trailing whitespace) shows its warning banner and blocks saving.
+  await page.getByTestId("ag-ai-dialog-provider-input").fill("codex ");
+  await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toBeVisible();
+  await page.getByTestId("ag-ai-settings-dialog-submit").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
+
   await page.getByTestId("ag-ai-dialog-provider-input").fill("opencode");
   await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toBeVisible();
   await page.getByTestId("ag-ai-settings-dialog-submit").click();
@@ -404,6 +457,47 @@ test("ai: shows provider eligibility and disables unsupported providers in setti
   await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toHaveCount(0);
   await page.getByTestId("ag-ai-settings-dialog-submit").click();
   await expect(page.getByTestId("ag-ai-settings-dialog")).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
+test("ai: does not send background commit-context probes when AI is disabled", async ({ page }) => {
+  const problems = watchProblems(page);
+  let contextRequests = 0;
+
+  page.on("request", (req) => {
+    if (req.url().includes("/rpc/e2e-ai-disabled/git.ai.commit-context")) {
+      contextRequests += 1;
+    }
+  });
+
+  // Force AI disabled in host settings and simulate a truncated status with no staged prefix entries.
+  await page.route("**/rpc/e2e-ai-disabled/settings.ai.read", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: { status?: string; values?: Record<string, unknown> } };
+    if (body.ok && body.value?.values) {
+      body.value.values.enabled = false;
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+  await page.route("**/rpc/e2e-ai-disabled/git.repo.status", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+    if (body.ok && body.value) {
+      body.value.cutAt = 10_000;
+      body.value.staged = [];
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(
+    `/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", aiFixture: "1", host: "e2e-ai-disabled" }).toString()}`,
+  );
+  await expect(page.getByTestId("ag-shell")).toBeVisible();
+  await expect(page.getByTestId("ag-commit-message")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-bar")).toHaveCount(0);
+  await page.waitForTimeout(250);
+  expect(contextRequests).toBe(0);
   expect(problems).toEqual([]);
 });
 

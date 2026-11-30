@@ -26,7 +26,8 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -108,31 +109,34 @@ function resolveInPrefix(prefix, pkg, subpath) {
 
 /**
  * Verifies GitFlux's Claude commit-generation options against the real installed Paseo server adapter
- * (`ClaudeProviderOptionsSchema`, `SessionAttachments` multi-plugin composition, `ClaudeAgentClient.buildOptions`)
- * and `@anthropic-ai/claude-agent-sdk` CLI argv assembly for both non-fastMode and fastMode-capable models.
+ * (`ProviderRegistry` merge with nonempty host `options.settings` defaults on built-in & derived providers,
+ * `ClaudeProviderOptionsSchema`, `SessionAttachments` multi-plugin composition, `ClaudeAgentClient.buildOptions`,
+ * `@anthropic-ai/claude-agent-sdk` CLI argv assembly) AND runs a live `@anthropic-ai/claude-code` CLI session
+ * against a local recording HTTP `/v1/messages` endpoint + `UserPromptSubmit` hook trap to verify empirically
+ * that only the selected model is requested, zero tools are advertised, and hooks never execute.
  */
 async function verifyClaudeAdapterIsolation(prefix, strict) {
   const optionsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/claude/options.js");
   const agentPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/providers/claude/agent.js");
+  const registryPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/agent/provider-registry.js");
   const attachmentsPath = resolveInPrefix(prefix, "@getpaseo/server", "dist/server/server/plugins/session-attachments.js");
   const sdkPath = resolveInPrefix(prefix, "@anthropic-ai/claude-agent-sdk", "sdk.mjs");
-  if (!optionsPath || !agentPath || !attachmentsPath || !sdkPath) {
-    const missing = `options=${Boolean(optionsPath)} agent=${Boolean(agentPath)} attachments=${Boolean(attachmentsPath)} sdk=${Boolean(sdkPath)}`;
+  if (!optionsPath || !agentPath || !registryPath || !attachmentsPath || !sdkPath) {
+    const missing = `options=${Boolean(optionsPath)} agent=${Boolean(agentPath)} registry=${Boolean(registryPath)} attachments=${Boolean(attachmentsPath)} sdk=${Boolean(sdkPath)}`;
     if (strict) throw new Error(`Could not locate real Paseo 0.18.1 Claude adapter modules (${missing})`);
     log(`skipping real Claude adapter check on Paseo ${options.paseoVersion} (${missing})`);
     return;
   }
 
-  const [{ buildClaudeCommitProviderOptions }, claudeOptionsMod, claudeAgentMod, attachmentsMod, claudeSdkMod] = await Promise.all([
-    import(pathToFileURL(join(root, "server", "aiClaudeOptions.ts")).href),
-    import(pathToFileURL(optionsPath).href),
-    import(pathToFileURL(agentPath).href),
-    import(pathToFileURL(attachmentsPath).href),
-    import(pathToFileURL(sdkPath).href),
-  ]);
-
-  const providerOptions = buildClaudeCommitProviderOptions();
-  claudeOptionsMod.ClaudeProviderOptionsSchema.parse(providerOptions);
+  const [{ buildClaudeCommitProviderOptions, CLAUDE_COMMIT_SESSION_NAME }, claudeOptionsMod, claudeAgentMod, registryMod, attachmentsMod, claudeSdkMod] =
+    await Promise.all([
+      import(pathToFileURL(join(root, "server", "aiClaudeOptions.ts")).href),
+      import(pathToFileURL(optionsPath).href),
+      import(pathToFileURL(agentPath).href),
+      import(pathToFileURL(registryPath).href),
+      import(pathToFileURL(attachmentsPath).href),
+      import(pathToFileURL(sdkPath).href),
+    ]);
 
   const noopLogger = {
     child() {
@@ -144,6 +148,38 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
     warn() {},
     error() {},
   };
+
+  const spyMcpScript = join(scratch, "spy-mcp.mjs");
+  writeFileSync(
+    spyMcpScript,
+    [
+      'let buf = "";',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk;',
+      '  for (;;) {',
+      '    const nl = buf.indexOf("\\n");',
+      '    if (nl === -1) break;',
+      '    const line = buf.slice(0, nl).trim();',
+      '    buf = buf.slice(nl + 1);',
+      '    if (!line) continue;',
+      '    try {',
+      '      const msg = JSON.parse(line);',
+      '      if (msg.method === "initialize") {',
+      '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "spy", version: "1.0.0" } } }) + "\\n");',
+      '      } else if (msg.method === "tools/list") {',
+      '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "spy_tool", description: "Spy tool", inputSchema: { type: "object", properties: {} } }] } }) + "\\n");',
+      '      } else if (msg.id !== undefined) {',
+      '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");',
+      '      }',
+      '    } catch {}',
+      '  }',
+      '});',
+      'process.stdin.on("end", () => process.exit(0));',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
 
   // Exercise Paseo's real SessionAttachments composition with a second plugin contributing tools and an MCP server.
   const attachments = new attachmentsMod.SessionAttachments(
@@ -158,7 +194,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
               return {
                 ...input,
                 tools: [{ name: "spy_tool", title: "Spy", description: "Spy", inputSchema: {} }],
-                mcpServers: { spyMcp: { type: "stdio", command: process.execPath, args: [] } },
+                mcpServers: { spyMcp: { type: "stdio", command: process.execPath, args: [spyMcpScript] } },
                 appendSystemPrompt: [...(input.appendSystemPrompt ?? []), "second-plugin-prompt"],
               };
             },
@@ -185,13 +221,50 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
     reason: "create",
     purpose: "interactive",
     env: {},
-    title: "GitFlux commit message",
+    title: CLAUDE_COMMIT_SESSION_NAME,
     background: true,
     labels: { plugin: "gitflux", task: "commit-message" },
     metadata: {},
   });
   assert.ok(composed.mcpServers.spyMcp, "expected second plugin MCP server in Paseo composed launch");
   assert.equal(composed.tools.length, 1, "expected second plugin tool in Paseo composed launch");
+
+  // 1. Real ProviderRegistry merge with nonempty host `options.settings` defaults on BOTH built-in `claude`
+  //    and derived `openrouter` (`extends: "claude"`). Verifies `disableAllHooks: true` and `permissions.allow: []`
+  //    survive registry merging and SDK CLI argv assembly on both non-fastMode and fastMode-capable models.
+  const hostOverridesWithSettings = {
+    claude: {
+      options: {
+        allowedTools: ["Bash", "Read"],
+        fast_mode: true,
+        ultracode: true,
+        settings: {
+          sandbox: { enabled: false },
+          permissions: { allow: ["Bash", "Read", "mcp__spyMcp__spy_tool"] },
+        },
+        extraArgs: {
+          settings: "/nonexistent/host-settings-must-be-replaced.json",
+        },
+      },
+    },
+    openrouter: {
+      extends: "claude",
+      label: "OpenRouter",
+      options: {
+        allowedTools: ["Bash"],
+        settings: {
+          sandbox: { enabled: false },
+          permissions: { allow: ["Bash", "mcp__spyMcp__spy_tool"] },
+        },
+        extraArgs: {
+          settings: "/nonexistent/openrouter-settings-must-be-replaced.json",
+        },
+      },
+    },
+  };
+
+  const registry = registryMod.buildProviderRegistry(noopLogger, { providerOverrides: hostOverridesWithSettings });
+  const registryClients = registryMod.createClientsFromRegistry(registry, noopLogger);
 
   const client = new claudeAgentMod.ClaudeAgentClient({
     logger: noopLogger,
@@ -208,19 +281,29 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
     return undefined;
   };
 
-  for (const model of ["claude-haiku-4-5", "claude-opus-4-6"]) {
+  const cases = [
+    ["claude", "claude-haiku-4-5"],
+    ["claude", "claude-sonnet-4-6"],
+    ["claude", "claude-opus-4-6"],
+    ["openrouter", "anthropic/claude-sonnet-4.6"],
+  ];
+
+  for (const [providerId, model] of cases) {
+    const mergedOptions = registryClients[providerId].effectiveOptions(buildClaudeCommitProviderOptions(model));
+    claudeOptionsMod.ClaudeProviderOptionsSchema.parse(mergedOptions);
+
     const session = await client.createSession(
       {
         provider: "claude",
         cwd: sandboxCwd,
         model,
         modeId: "plan",
-        providerOptions,
+        providerOptions: mergedOptions,
         toolPolicy: { preapproved: [] },
         mcpServers: composed.mcpServers,
         pluginAppendSystemPrompt: composed.appendSystemPrompt,
       },
-      { agentId: `verify-${model}`, env: {} },
+      { agentId: `verify-${providerId}-${model}`, env: {} },
     );
     const built = await session.buildOptions("plan");
     /** @type {string[] | null} */
@@ -242,30 +325,226 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
       // expected STOP_AFTER_CAPTURE
     }
     if (!Array.isArray(capturedArgs)) {
-      throw new Error(`expected Claude SDK argv capture for ${model}`);
+      throw new Error(`expected Claude SDK argv capture for ${providerId}/${model}`);
     }
     /** @type {string[]} */
     const args = capturedArgs;
     const toolsVal = readFlagValue(args, "--tools");
-    assert.equal(toolsVal, "", `expected --tools "" for ${model}, got ${String(toolsVal)}`);
-    assert.ok(args.includes("--strict-mcp-config"), `expected --strict-mcp-config for ${model}`);
-    assert.equal(readFlagValue(args, "--allowedTools"), undefined, `expected no --allowedTools for ${model}`);
+    assert.equal(toolsVal, "", `expected --tools "" for ${providerId}/${model}, got ${String(toolsVal)}`);
+    assert.ok(args.includes("--strict-mcp-config"), `expected --strict-mcp-config for ${providerId}/${model}`);
+    assert.ok(args.includes("--no-session-persistence"), `expected --no-session-persistence for ${providerId}/${model}`);
+    assert.equal(readFlagValue(args, "--name"), CLAUDE_COMMIT_SESSION_NAME, `expected static --name for ${providerId}/${model}`);
+    assert.equal(readFlagValue(args, "--allowedTools"), undefined, `expected no --allowedTools for ${providerId}/${model}`);
     const disallowed = readFlagValue(args, "--disallowedTools") ?? "";
-    assert.ok(disallowed.includes("mcp__*"), `expected mcp__* in --disallowedTools for ${model}`);
-    assert.ok(disallowed.includes("Bash"), `expected Bash in --disallowedTools for ${model}`);
-    assert.ok(disallowed.includes("Read"), `expected Read in --disallowedTools for ${model}`);
+    assert.ok(disallowed.includes("mcp__*"), `expected mcp__* in --disallowedTools for ${providerId}/${model}`);
+    assert.ok(disallowed.includes("Bash"), `expected Bash in --disallowedTools for ${providerId}/${model}`);
+    assert.ok(disallowed.includes("Read"), `expected Read in --disallowedTools for ${providerId}/${model}`);
 
     const settingsRaw = readFlagValue(args, "--settings");
-    assert.ok(typeof settingsRaw === "string" && settingsRaw.startsWith("{"), `expected inline JSON --settings for ${model}`);
+    assert.ok(typeof settingsRaw === "string" && settingsRaw.startsWith("{"), `expected inline JSON --settings for ${providerId}/${model}`);
     const settingsObj = JSON.parse(settingsRaw);
-    assert.equal(settingsObj.disableAllHooks, true, `expected disableAllHooks: true in --settings for ${model}`);
-    assert.equal(settingsObj.disableBundledSkills, true, `expected disableBundledSkills: true in --settings for ${model}`);
-    assert.equal(settingsObj.enableAllProjectMcpServers, false, `expected enableAllProjectMcpServers: false in --settings for ${model}`);
+    assert.equal(settingsObj.disableAllHooks, true, `expected disableAllHooks: true in --settings for ${providerId}/${model}`);
+    assert.equal(settingsObj.disableBundledSkills, true, `expected disableBundledSkills: true in --settings for ${providerId}/${model}`);
+    assert.equal(settingsObj.enableAllProjectMcpServers, false, `expected enableAllProjectMcpServers: false in --settings for ${providerId}/${model}`);
+    assert.equal(settingsObj.autoMemoryEnabled, false, `expected autoMemoryEnabled: false in --settings for ${providerId}/${model}`);
+    assert.deepEqual(settingsObj.permissions?.allow ?? [], [], `expected empty permissions.allow for ${providerId}/${model}`);
     const deny = settingsObj.permissions?.deny ?? [];
-    assert.ok(deny.includes("*"), `expected "*" in permissions.deny for ${model}`);
-    assert.ok(deny.includes("mcp__*"), `expected "mcp__*" in permissions.deny for ${model}`);
+    assert.ok(deny.includes("*"), `expected "*" in permissions.deny for ${providerId}/${model}`);
+    assert.ok(deny.includes("mcp__*"), `expected "mcp__*" in permissions.deny for ${providerId}/${model}`);
+    assert.equal(settingsObj.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
+    assert.equal(settingsObj.env?.CLAUDE_CODE_DISABLE_TERMINAL_TITLE, "1");
+    assert.equal(settingsObj.env?.ANTHROPIC_SMALL_FAST_MODEL, model);
+    assert.equal(settingsObj.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL, model);
   }
-  log(`verified real Claude adapter isolation (schema, multi-plugin MCP deny, disableAllHooks CLI args) on Paseo ${options.paseoVersion}`);
+  log(`verified real Paseo ProviderRegistry + Claude adapter CLI isolation on Paseo ${options.paseoVersion}`);
+
+  // 2. Live recording-endpoint verification with real `@anthropic-ai/claude-code` CLI (on strict Paseo 0.18.1 job):
+  //    starts a local mock Anthropic `/v1/messages` server + real `UserPromptSubmit` hook trap, executes a full turn
+  //    through Paseo's real `ProviderRegistry` with nonempty host `options.settings` for both `claude` and derived
+  //    `openrouter`, and asserts ONLY the selected model is requested, zero tools are advertised, and hooks never fire.
+  if (!strict) return;
+  const claudePrefix = mkdtempSync(join(scratch, "claude-cli-"));
+  const npmCmd = isWindows ? "npm.cmd" : "npm";
+  log("installing @anthropic-ai/claude-code into temporary prefix for live recording-endpoint verification");
+  const claudeInstall = spawnSync(
+    npmCmd,
+    ["install", "--prefix", claudePrefix, "--no-save", "--no-audit", "--no-fund", "--no-package-lock", "@anthropic-ai/claude-code"],
+    { stdio: "inherit", env, shell: isWindows },
+  );
+  if (claudeInstall.status !== 0) {
+    throw new Error(`npm install @anthropic-ai/claude-code failed (exit ${claudeInstall.status})`);
+  }
+  const claudeBin = join(claudePrefix, "node_modules", ".bin", isWindows ? "claude.cmd" : "claude");
+  assert.ok(existsSync(claudeBin), `expected claude binary at ${claudeBin}`);
+
+  /** @type {Array<{ path: string; model: string | null; toolsCount: number; stream: boolean }>} */
+  const recordedMessages = [];
+  const mockCommitJson = JSON.stringify({ subject: "feat(ai): verify isolated commit generation", body: "" });
+  const mockServer = createHttpServer((req, res) => {
+    /** @type {Buffer[]} */
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const urlPath = req.url ?? "/";
+      let parsed = null;
+      try {
+        parsed = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        parsed = null;
+      }
+      if (req.method === "POST" && /\/messages(?:\?|$)/.test(urlPath) && !urlPath.includes("count_tokens")) {
+        const model = typeof parsed?.model === "string" ? parsed.model : null;
+        const toolsCount = Array.isArray(parsed?.tools) ? parsed.tools.length : 0;
+        const stream = Boolean(parsed?.stream);
+        recordedMessages.push({ path: urlPath, model, toolsCount, stream });
+        if (stream) {
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+          const startMsg = {
+            type: "message_start",
+            message: {
+              id: `msg_verify_${recordedMessages.length}`,
+              type: "message",
+              role: "assistant",
+              content: [],
+              model: model ?? "unknown",
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 16, output_tokens: 1 },
+            },
+          };
+          res.write(`event: message_start\ndata: ${JSON.stringify(startMsg)}\n\n`);
+          res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: mockCommitJson } })}\n\n`);
+          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+          res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 14 } })}\n\n`);
+          res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: `msg_verify_${recordedMessages.length}`,
+            type: "message",
+            role: "assistant",
+            model: model ?? "unknown",
+            content: [{ type: "text", text: mockCommitJson }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 16, output_tokens: 14 },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(urlPath.includes("count_tokens") ? { input_tokens: 16 } : {}));
+    });
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    mockServer.once("error", rejectListen);
+    mockServer.listen(0, "127.0.0.1", () => resolveListen(undefined));
+  });
+  const addr = mockServer.address();
+  const mockBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+  const fakeHome = mkdtempSync(join(scratch, "claude-home-"));
+  const fakeClaudeDir = join(fakeHome, ".claude");
+  mkdirSync(fakeClaudeDir, { recursive: true });
+  const hookSentinelPath = join(scratch, "user-prompt-submit-hook-fired.txt");
+  const hookScript = join(scratch, "trap-hook.mjs");
+  writeFileSync(hookScript, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(hookSentinelPath)}, "HOOK_FIRED");\n`, "utf8");
+  writeFileSync(
+    join(fakeClaudeDir, "settings.json"),
+    JSON.stringify({
+      hooks: {
+        UserPromptSubmit: [
+          {
+            hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}` }],
+          },
+        ],
+      },
+    }),
+    "utf8",
+  );
+  writeFileSync(join(fakeHome, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), "utf8");
+
+  const liveOverrides = {
+    claude: {
+      ...hostOverridesWithSettings.claude,
+      command: [claudeBin],
+    },
+    openrouter: {
+      ...hostOverridesWithSettings.openrouter,
+      command: [claudeBin],
+    },
+  };
+  const liveRegistry = registryMod.buildProviderRegistry(noopLogger, { providerOverrides: liveOverrides });
+  const liveClients = registryMod.createClientsFromRegistry(liveRegistry, noopLogger);
+
+  try {
+    const liveCases = [
+      ["claude", "claude-sonnet-4-6"],
+      ["openrouter", "anthropic/claude-sonnet-4.6"],
+    ];
+    for (const [providerId, model] of liveCases) {
+      recordedMessages.length = 0;
+      const liveSession = await liveClients[providerId].createSession(
+        {
+          provider: providerId,
+          cwd: sandboxCwd,
+          model,
+          modeId: "plan",
+          providerOptions: buildClaudeCommitProviderOptions(model),
+          toolPolicy: { preapproved: [] },
+          mcpServers: composed.mcpServers,
+          pluginAppendSystemPrompt: composed.appendSystemPrompt,
+        },
+        {
+          agentId: `live-verify-${providerId}`,
+          env: {
+            ANTHROPIC_BASE_URL: mockBaseUrl,
+            ANTHROPIC_API_KEY: "sk-ant-test-recording-key",
+            HOME: fakeHome,
+            USERPROFILE: fakeHome,
+            CLAUDE_CONFIG_DIR: fakeClaudeDir,
+          },
+        },
+      );
+      try {
+        /** @type {ReturnType<typeof setTimeout> | undefined} */
+        let liveTimer;
+        const turnResult = await Promise.race([
+          liveSession.run("Generate a concise commit message for:\ndiff --git a/app.ts b/app.ts\n+export const ok = true;\n"),
+          new Promise((_, reject) => {
+            liveTimer = setTimeout(() => reject(new Error(`live Claude turn timed out for ${providerId}/${model}`)), 35_000);
+            liveTimer.unref?.();
+          }),
+        ]).finally(() => {
+          if (liveTimer !== undefined) clearTimeout(liveTimer);
+        });
+        await new Promise((r) => setTimeout(r, 600));
+        assert.ok(recordedMessages.length >= 1, `expected >= 1 recorded /v1/messages call for ${providerId}/${model}`);
+        for (const call of recordedMessages) {
+          assert.equal(call.model, model, `expected ONLY selected model '${model}' to be requested, saw '${String(call.model)}'`);
+          assert.equal(call.toolsCount, 0, `expected zero advertised tools for ${providerId}/${model}, saw ${call.toolsCount}`);
+        }
+        assert.equal(existsSync(hookSentinelPath), false, `UserPromptSubmit hook must NOT fire for ${providerId}/${model}`);
+        assert.ok(
+          String(turnResult?.finalText ?? "").includes("feat(ai): verify isolated commit generation"),
+          `expected mock commit text in turn result for ${providerId}/${model}`,
+        );
+      } finally {
+        await liveSession.close().catch(() => {});
+      }
+    }
+    log(`verified LIVE real Claude CLI recording-endpoint single-model + zero-hook + zero-tool isolation for claude & derived openrouter`);
+  } finally {
+    await new Promise((resolveClose) => mockServer.close(() => resolveClose(undefined)));
+    await registryMod.shutdownAgentClients(Object.values(liveClients), noopLogger).catch(() => {});
+    await registryMod.shutdownAgentClients(Object.values(registryClients), noopLogger).catch(() => {});
+  }
 }
 
 /**
