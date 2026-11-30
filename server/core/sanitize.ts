@@ -390,14 +390,75 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 
 function canPrecedeRegex(text: string, slashIdx: number): boolean {
   let j = slashIdx - 1;
-  while (j >= 0 && (text[j] === " " || text[j] === "\t")) j--;
+  while (j >= 0) {
+    while (j >= 0 && (text[j] === " " || text[j] === "\t")) j--;
+    if (j < 0) return true;
+    // Skip backwards over an inline `/* ... */` block comment to inspect the real preceding token.
+    if (text[j] === "/" && j > 0 && text[j - 1] === "*") {
+      const openBc = text.lastIndexOf("/*", j - 2);
+      if (openBc === -1) return false;
+      j = openBc - 1;
+      continue;
+    }
+    break;
+  }
   if (j < 0) return true;
   const prev = text[j]!;
+  // Postfix `++` and `--` end an expression (prefix `++/re/` is a JS syntax error), so a following `/` is division.
+  if ((prev === "+" || prev === "-") && j > 0 && text[j - 1] === prev) return false;
   if ("([{,;:!=?&|^~+-*%<>/".includes(prev)) return true;
   if (/[A-Za-z0-9_$]/.test(prev)) {
     let w = j;
     while (w > 0 && /[A-Za-z0-9_$]/.test(text[w - 1]!)) w--;
     return REGEX_PRECEDING_KEYWORDS.has(text.slice(w, j + 1));
+  }
+  return false;
+}
+
+/**
+ * Walks past a balanced `${ ... }` JS/TS template interpolation starting at `interpStart` (pointing at `$`) on a
+ * single line. Returns the index immediately after the matching `}`, or `-1` if the interpolation does not close
+ * on this line.
+ */
+function findTemplateInterpolationEnd(text: string, interpStart: number): number {
+  let j = interpStart + 2;
+  let brace = 1;
+  let innerQ: '"' | "'" | "`" | null = null;
+  while (j < text.length && brace > 0) {
+    const c = text[j]!;
+    if (innerQ !== null) {
+      if (c === "\\") {
+        j += 2;
+        continue;
+      }
+      if (c === innerQ) innerQ = null;
+      j += 1;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      innerQ = c;
+      j += 1;
+      continue;
+    }
+    if (c === "{") brace += 1;
+    else if (c === "}") brace -= 1;
+    j += 1;
+  }
+  return brace === 0 ? j : -1;
+}
+
+function hasUnclosedTemplateInterpolation(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "{") {
+      const end = findTemplateInterpolationEnd(text, i);
+      if (end === -1) return true;
+      i = end - 1;
+    }
   }
   return false;
 }
@@ -726,8 +787,9 @@ function scanLineAssignments(
     }
 
     // Embedded configuration passphrase inside JS/TS multiline template literal text (e.g. YAML inside `` `...` ``):
-    // mask unquoted multi-word credential values up to the first unescaped `` ` ``, `${`, or `#` comment while
-    // keeping lexical template tracking active for any closing `` ` `` and trailing `//` comment on the same line.
+    // mask unquoted credential values (stepping through balanced `${...}` interpolations so `${prefix}private-suffix`
+    // is masked completely) up to the first unescaped `` ` `` or `#` comment while keeping template lexical tracking
+    // active for any closing `` ` `` and trailing `//` comment on the same line.
     const inTemplateText =
       mode === "code" &&
       flowState.templateBraceDepths.length > 0 &&
@@ -743,7 +805,12 @@ function scanLineAssignments(
             continue;
           }
           if (ch === "`" || ch === "\r" || ch === "\n") break;
-          if (ch === "$" && input[endIdx + 1] === "{") break;
+          if (ch === "$" && input[endIdx + 1] === "{") {
+            const interpEnd = findTemplateInterpolationEnd(input, endIdx);
+            if (interpEnd === -1) break;
+            endIdx = interpEnd;
+            continue;
+          }
           if (ch === "#" && endIdx > qStart && (input[endIdx - 1] === " " || input[endIdx - 1] === "\t")) break;
           endIdx++;
         }
@@ -900,9 +967,15 @@ function redactMultilineLines(
     return nextSubstantive.any[lineIdx]!;
   };
 
-  const hasIndentedPlainContinuation = (lineIdx: number, keyIndent: number, sourceMarker: string): boolean => {
+  const hasIndentedPlainContinuation = (
+    lineIdx: number,
+    keyIndent: number,
+    sourceMarker: string,
+    stopAtBacktick = false,
+  ): boolean => {
     const nextIdx = getNextSubstantiveIdx(lineIdx, sourceMarker);
     if (nextIdx === -1) return false;
+    if (stopAtBacktick && nextSubstantive.lineFirstChar[nextIdx] === 96 /* ` */) return false;
     return nextSubstantive.lineIndent[nextIdx]! > keyIndent && nextSubstantive.lineIsMappingKey[nextIdx] === 0;
   };
 
@@ -1069,6 +1142,22 @@ function redactMultilineLines(
       }
       const { width, ws } = indentInfo(body);
       if (width > state.keyIndent && !YAML_MAPPING_KEY_LINE.test(body)) {
+        if (mode === "code" && codeLex.templateBraceDepths.length > 0 && body.includes("`")) {
+          const tickIdx = findClosingQuoteIndex(body, 0, "`");
+          if (tickIdx !== -1) {
+            const tail = body.slice(tickIdx);
+            const scannedTail = scanLineAssignments(tail, mode, flowDepth, false, codeLex);
+            const hasBeforeTick = body.slice(0, tickIdx).trim() !== "";
+            outLines.push(`${marker}${ws}${hasBeforeTick ? MASK : ""}${scannedTail.text}${cr}`);
+            flowDepth = scannedTail.endFlowDepth;
+            codeLex = scannedTail.endCodeLex;
+            codeLexMarker = marker;
+            state = scannedTail.enteredQuote
+              ? { kind: "quoted", quote: scannedTail.enteredQuote, sourceMarker: marker }
+              : { kind: "none" };
+            continue;
+          }
+        }
         outLines.push(`${marker}${ws}${MASK}${cr}`);
         continue;
       }
@@ -1134,23 +1223,21 @@ function redactMultilineLines(
       continue;
     }
 
-    // State 0: inspect YAML key-at-line-start constructs first (skip in `code` mode while inside a multiline
-    // block comment or template literal — except clean embedded YAML block scalar headers inside template text
-    // with no backtick/`${` on the line — so JS/TS lexical closing tokens on this line are never bypassed).
+    // State 0: inspect YAML key-at-line-start constructs first (in `code` mode while inside a multiline template
+    // literal's text, allow embedded YAML block & plain scalars whenever this line has no closing backtick or
+    // unclosed `${` interpolation so JS/TS lexical closing tokens on this line are never bypassed).
     const inCodeTemplateText =
       mode === "code" &&
       !codeLex.inBlockComment &&
       codeLex.templateBraceDepths.length > 0 &&
       codeLex.templateBraceDepths[codeLex.templateBraceDepths.length - 1] === 0;
     const inCodeMultilineLex = mode === "code" && (codeLex.inBlockComment || codeLex.templateBraceDepths.length > 0);
-    const yamlKeyMatch =
-      !inCodeMultilineLex || (inCodeTemplateText && !body.includes("`") && !body.includes("${"))
-        ? YAML_KEY_PREFIX_RE.exec(body)
-        : null;
+    const allowTemplateYaml = inCodeTemplateText && !body.includes("`") && !hasUnclosedTemplateInterpolation(body);
+    const yamlKeyMatch = !inCodeMultilineLex || allowTemplateYaml ? YAML_KEY_PREFIX_RE.exec(body) : null;
     if (yamlKeyMatch) {
       const keyIndent = yamlKeyIndent(body);
       const afterColon = yamlKeyMatch[0].length;
-      const nextIsIndented = hasIndentedPlainContinuation(lineIdx, keyIndent, marker);
+      const nextIsIndented = hasIndentedPlainContinuation(lineIdx, keyIndent, marker, allowTemplateYaml);
       const { pos: valStart } = skipYamlNodeProperties(body, afterColon, nextIsIndented);
       const rest = body.slice(valStart);
 
@@ -1159,14 +1246,14 @@ function redactMultilineLines(
         state = { kind: "yaml-block", keyIndent, sourceMarker: marker };
         continue;
       }
-      if (!inCodeMultilineLex && flowDepth === 0) {
+      if ((!inCodeMultilineLex && flowDepth === 0) || allowTemplateYaml) {
         if (rest === "" || rest.startsWith("#")) {
           const safeRest = rest.startsWith("#") ? scanLineAssignments(rest, "config", 0, false).text : rest;
           outLines.push(safeRest !== rest ? `${marker}${body.slice(0, valStart)}${safeRest}${cr}` : rawLine);
           state = { kind: "yaml-plain", keyIndent, sourceMarker: marker };
           continue;
         }
-        const isCodePunctuation = mode === "code" && (/[{}[\]();]/.test(rest) || rest.trim().endsWith(","));
+        const isCodePunctuation = mode === "code" && !allowTemplateYaml && (/[{}[\]();]/.test(rest) || rest.trim().endsWith(","));
         if (readQuoteAt(body, valStart) === null && !/^[{}[\]]/.test(rest) && !isCodePunctuation) {
           const trimmed = rest.trim();
           // Defer placeholder exemption when the scalar continues on indented lines below (e.g. `password: example\n  secret-part-2`).

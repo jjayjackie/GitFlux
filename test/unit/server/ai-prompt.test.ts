@@ -730,39 +730,83 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(tsLexOut.includes('const keep = "KEEP_AFTER_INLINE_BC"; // harmless ts note'));
   assert.equal(redactContent(tsLexOut, { mode: "code" }), tsLexOut, "multiline template & block comment redaction must be idempotent");
 
-  // Round 14 P0 #1: Embedded YAML passphrases & block scalars inside a multiline TS template literal are redacted
+  // Round 14 P0 #1 + Round 15 P0 #1: Embedded YAML passphrases, `${...}` interpolations with secret suffixes,
+  // indented `yaml-plain` continuations, and block scalars inside a multiline TS template literal are all redacted
   // while keeping lexical tracking active for adjacent public fields and closing-line comments.
   const tsEmbeddedYamlTemplate = [
     "const cfg = `",
     "  password: correct horse battery staple passphrase",
+    "  api_key: ${prefix}PRIVATE_INTERP_SUFFIX_111",
+    "  token:",
+    "    TEMPLATE_PLAIN_INDENT_SECRET_222",
+    "    TEMPLATE_PLAIN_INDENT_SECRET_333",
+    "  signing_secret: example",
+    "    TEMPLATE_WRAPPED_SECRET_444",
     "  client_secret: |-",
     "    EMBEDDED_TEMPLATE_BLOCK_SECRET",
     "  public_in_template: KEEP_TEMPLATE_PUBLIC",
-    "`; // password: AFTER_EMBEDDED_YAML_SECRET",
+    "  inline_close: ${prefix}INLINE_CLOSE_SECRET_555`; // password: AFTER_EMBEDDED_YAML_SECRET",
   ].join("\n");
   const tsYamlOut = redactContent(tsEmbeddedYamlTemplate, { mode: "code" });
-  for (const leaked of ["correct", "horse", "battery", "staple", "passphrase", "EMBEDDED_TEMPLATE_BLOCK_SECRET", "AFTER_EMBEDDED_YAML_SECRET"]) {
+  for (const leaked of [
+    "correct",
+    "horse",
+    "battery",
+    "staple",
+    "passphrase",
+    "PRIVATE_INTERP_SUFFIX_111",
+    "TEMPLATE_PLAIN_INDENT_SECRET_222",
+    "TEMPLATE_PLAIN_INDENT_SECRET_333",
+    "TEMPLATE_WRAPPED_SECRET_444",
+    "EMBEDDED_TEMPLATE_BLOCK_SECRET",
+    "AFTER_EMBEDDED_YAML_SECRET",
+  ]) {
     assert.equal(tsYamlOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${tsYamlOut}`);
   }
   assert.ok(tsYamlOut.includes("public_in_template: KEEP_TEMPLATE_PUBLIC"));
   assert.equal(redactContent(tsYamlOut, { mode: "code" }), tsYamlOut, "embedded YAML template redaction must be idempotent");
 
-  // Round 14 P0 #2: JS/TS regex literals containing backticks (`/`/`, `/[`"'/]/`, `/password: `x`/g`) never enter
-  // template literal state or hide credentials in same-line or following `//` comments.
+  // Also test interpolation right before closing backtick on a credential line (`password: ${p}secret`; // password: tail).
+  const tsInlineInterpClose = [
+    "const s = `",
+    "  password: ${prefix}INLINE_INTERP_CLOSE_SECRET`; // password: AFTER_INLINE_INTERP_SECRET",
+    'const ok = "KEEP_AFTER_INLINE_INTERP";',
+  ].join("\n");
+  const tsInlineOut = redactContent(tsInlineInterpClose, { mode: "code" });
+  assert.equal(tsInlineOut.includes("INLINE_INTERP_CLOSE_SECRET"), false, tsInlineOut);
+  assert.equal(tsInlineOut.includes("AFTER_INLINE_INTERP_SECRET"), false, tsInlineOut);
+  assert.ok(tsInlineOut.includes('const ok = "KEEP_AFTER_INLINE_INTERP";'));
+  assert.equal(redactContent(tsInlineOut, { mode: "code" }), tsInlineOut);
+
+  // Round 14 P0 #2 + Round 15 P0 #2: JS/TS regex literals containing backticks never hide credential comments,
+  // AND division after postfix `++`/`--` or inline block comments (`counter++ / scale // password: ...`,
+  // `count /* note */ / scale // password: ...`) is NOT mistaken for a regex literal.
   const regexBacktickCode = [
     "const re1 = /`/;",
     "// password: AFTER_REGEX_LINE_SECRET_111",
     "const re2 = /[`\"'/]/g; // password: SAME_LINE_REGEX_SECRET_222",
     "const re3 = /password: `x`/g; // api_key: REGEX_MATCH_SKIP_SECRET_333",
+    "const ratio1 = counter++ / scale; // password: POSTFIX_INC_DIV_SECRET_444",
+    "const ratio2 = counter-- / scale; // password: POSTFIX_DEC_DIV_SECRET_555",
+    "const ratio3 = count /* note */ / scale; // password: BLOCK_COMMENT_DIV_SECRET_666",
+    "const re4 = /* note */ /`/g; // password: BLOCK_COMMENT_REGEX_SECRET_777",
     "const div = a / b; // harmless division note",
   ].join("\n");
   const regexOut = redactContent(regexBacktickCode, { mode: "code" });
-  for (const leaked of ["AFTER_REGEX_LINE_SECRET_111", "SAME_LINE_REGEX_SECRET_222", "REGEX_MATCH_SKIP_SECRET_333"]) {
+  for (const leaked of [
+    "AFTER_REGEX_LINE_SECRET_111",
+    "SAME_LINE_REGEX_SECRET_222",
+    "REGEX_MATCH_SKIP_SECRET_333",
+    "POSTFIX_INC_DIV_SECRET_444",
+    "POSTFIX_DEC_DIV_SECRET_555",
+    "BLOCK_COMMENT_DIV_SECRET_666",
+    "BLOCK_COMMENT_REGEX_SECRET_777",
+  ]) {
     assert.equal(regexOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${regexOut}`);
   }
   assert.ok(regexOut.includes("const re1 = /`/;"));
   assert.ok(regexOut.includes("const div = a / b; // harmless division note"));
-  assert.equal(redactContent(regexOut, { mode: "code" }), regexOut, "regex-backtick code redaction must be idempotent");
+  assert.equal(redactContent(regexOut, { mode: "code" }), regexOut, "regex-backtick and postfix-division redaction must be idempotent");
 
   // Round 14 P1 #3: Single-line block comment containing thousands of quoted credentials stays strictly O(line.length).
   const bigBlockComment = `/* [${Array.from({ length: 5_000 }, (_, i) => `{"api_key":"bc_secret_${i}_xxxx"}`).join(",")}] */ const safe = "KEEP_AFTER_BIG_BC";`;
@@ -999,6 +1043,29 @@ test("fingerprintNestedDirectory detects mid-inspection disappearance, file swap
     },
   });
   assert.equal(gfSwapRes.ok, false, "replacing the administrative gitdir targeted by a regular `.git` file must fail closed");
+
+  // 9. Round 15 P2: Git's exact `gitdir: ` parser preserves an administrative directory name with a leading space
+  //    AND an embedded newline (` admin\ngitdir`) on POSIX without truncating or stripping leading whitespace.
+  if (process.platform !== "win32") {
+    const unusualWorkDir = join(root, "gitfile-unusual-work");
+    const unusualAdminName = " admin\ngitdir";
+    const unusualAdminDir = join(unusualWorkDir, unusualAdminName);
+    makeRepo(unusualWorkDir, "unusual-v1");
+    renameSync(join(unusualWorkDir, ".git"), unusualAdminDir);
+    // Relative path with leading space AND embedded newline immediately after the exact `gitdir: ` prefix.
+    writeFileSync(join(unusualWorkDir, ".git"), `gitdir: ${unusualAdminName}\n`, "utf8");
+
+    const unusualRes1 = await fingerprintNestedDirectory(root, "gitfile-unusual-work/", gitRun);
+    assert.equal(unusualRes1.ok, true, "gitfile targeting an admin dir with leading space & newline must fingerprint cleanly");
+    assert.ok(unusualRes1.token.startsWith("D:") && unusualRes1.token !== "D:plain");
+
+    writeFileSync(join(unusualWorkDir, "file.txt"), "unusual-v2\n", "utf8");
+    execFileSync("git", ["add", "--all"], { cwd: unusualWorkDir, stdio: "ignore", env: gfEnv });
+    execFileSync("git", ["commit", "--quiet", "-m", "unusual-v2"], { cwd: unusualWorkDir, stdio: "ignore", env: gfEnv });
+    const unusualRes2 = await fingerprintNestedDirectory(root, "gitfile-unusual-work/", gitRun);
+    assert.equal(unusualRes2.ok, true);
+    assert.notEqual(unusualRes2.token, unusualRes1.token, "HEAD advance in unusual-admin-dir gitfile repo must change fingerprint");
+  }
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {

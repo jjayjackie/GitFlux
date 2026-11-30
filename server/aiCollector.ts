@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
-import { lstat, open, readFile, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
@@ -807,34 +807,60 @@ export async function fingerprintNestedDirectory(
       if (pinnedGitStat.isDirectory()) {
         expectedRealGitDir = await realpath(gitMarkerPath);
       } else {
-        // Regular `.git` gitfile (submodules & linked worktrees): read `gitdir:` from the pinned file handle,
-        // resolve its target administrative directory, and pin THAT directory too so retargeting or replacing
-        // the administrative gitdir fails closed.
+        // Regular `.git` gitfile (submodules & linked worktrees): always read strictly bounded bytes through a
+        // verified regular-file handle (on Windows too, never unbounded `readFile`), parse per Git's exact
+        // `setup.c:read_gitfile` rules (`gitdir: ` prefix + strip trailing `\r`/`\n` only from EOF), and pin
+        // the resolved administrative directory so retargeting or replacing it fails closed.
         const GITFILE_MAX_BYTES = 8 * 1024;
         if (pinnedGitStat.size > BigInt(GITFILE_MAX_BYTES)) {
           return { ok: false, token: "dir-unreadable" };
         }
-        let gitfileText: string;
-        if (gitMarkerFd !== undefined) {
-          const byteLen = Number(pinnedGitStat.size);
-          const buf = Buffer.alloc(Math.max(byteLen, 1));
-          let off = 0;
-          while (off < byteLen) {
-            const { bytesRead } = await gitMarkerFd.read(buf, off, byteLen - off, off);
-            if (bytesRead <= 0) break;
-            off += bytesRead;
+        if (gitMarkerFd === undefined) {
+          gitMarkerFd = await open(gitMarkerPath, OPEN_NOFOLLOW_FLAGS);
+          const openedGitStat = await gitMarkerFd.stat({ bigint: true });
+          if (
+            !openedGitStat.isFile() ||
+            openedGitStat.isSymbolicLink() ||
+            openedGitStat.size > BigInt(GITFILE_MAX_BYTES) ||
+            ((pinnedGitStat.ino !== 0n || openedGitStat.ino !== 0n) &&
+              (pinnedGitStat.dev !== openedGitStat.dev || pinnedGitStat.ino !== openedGitStat.ino)) ||
+            openedGitStat.size !== pinnedGitStat.size ||
+            openedGitStat.birthtimeNs !== pinnedGitStat.birthtimeNs ||
+            openedGitStat.ctimeNs !== pinnedGitStat.ctimeNs ||
+            openedGitStat.mtimeNs !== pinnedGitStat.mtimeNs
+          ) {
+            return { ok: false, token: "type-changed" };
           }
-          gitfileText = buf.subarray(0, off).toString("utf8");
-        } else {
-          gitfileText = await readFile(gitMarkerPath, "utf8");
         }
-        const firstLineEnd = gitfileText.indexOf("\n");
-        const rawLine = firstLineEnd === -1 ? gitfileText : gitfileText.slice(0, firstLineEnd);
-        const strippedLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-        if (!strippedLine.startsWith("gitdir:")) {
+        const buf = Buffer.alloc(GITFILE_MAX_BYTES + 1);
+        let off = 0;
+        while (off < buf.length) {
+          const { bytesRead } = await gitMarkerFd.read(buf, off, buf.length - off, off);
+          if (bytesRead <= 0) break;
+          off += bytesRead;
+        }
+        if (off > GITFILE_MAX_BYTES) {
           return { ok: false, token: "dir-unreadable" };
         }
-        const rawTarget = strippedLine.slice("gitdir:".length).replace(/^[ \t]+/, "");
+        const postReadGitStat = await gitMarkerFd.stat({ bigint: true });
+        if (
+          BigInt(off) !== postReadGitStat.size ||
+          postReadGitStat.size !== pinnedGitStat.size ||
+          postReadGitStat.ctimeNs !== pinnedGitStat.ctimeNs ||
+          postReadGitStat.mtimeNs !== pinnedGitStat.mtimeNs
+        ) {
+          return { ok: false, token: "type-changed" };
+        }
+        const gitfileText = buf.subarray(0, off).toString("utf8");
+        let end = gitfileText.length;
+        while (end > 0 && (gitfileText[end - 1] === "\n" || gitfileText[end - 1] === "\r")) {
+          end -= 1;
+        }
+        const strippedGitfile = gitfileText.slice(0, end);
+        if (!strippedGitfile.startsWith("gitdir: ")) {
+          return { ok: false, token: "dir-unreadable" };
+        }
+        const rawTarget = strippedGitfile.slice("gitdir: ".length);
         if (!rawTarget) {
           return { ok: false, token: "dir-unreadable" };
         }

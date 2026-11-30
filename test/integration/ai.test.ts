@@ -8,7 +8,7 @@
 // and disconnect/reconnect idempotency.
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -2911,5 +2911,106 @@ test("ai Round 14 hardening: embedded YAML passphrases in TS multiline templates
     }
   } finally {
     plugin.stop();
+  }
+});
+
+test("ai Round 15 hardening: interpolated & indented YAML passwords in TS templates, postfix ++/-- division before credential comments, and cross-platform regular .git gitfile fingerprinting", async (t) => {
+  const repo = repository(t);
+  repo.write("src/r15-template.ts", "export const cfg = ``;\n");
+  repo.write("src/r15-div.ts", "export let counter = 1;\n");
+  repo.commit("seed");
+
+  repo.write(
+    "src/r15-template.ts",
+    [
+      "export const cfg = `",
+      "  password: ${prefix}R15_INTERP_PRIVATE_SUFFIX",
+      "  api_key:",
+      "    R15_INDENTED_PLAIN_LINE_1",
+      "    R15_INDENTED_PLAIN_LINE_2",
+      "  public_r15_field: KEEP_R15_TEMPLATE_PUBLIC",
+      "`; // password: R15_CLOSING_LINE_COMMENT_SECRET",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "src/r15-div.ts",
+    [
+      "export let counter = 1;",
+      "export const ratioA = counter++ / scale; // password: R15_POSTFIX_INC_COMMENT_SECRET",
+      "export const ratioB = counter-- / scale; // password: R15_POSTFIX_DEC_COMMENT_SECRET",
+      "export const ratioC = counter /* note */ / scale; // password: R15_BC_DIV_COMMENT_SECRET",
+      "export const keepDiv = true; // harmless r15 div note",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r15-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "R15_INTERP_PRIVATE_SUFFIX",
+      "R15_INDENTED_PLAIN_LINE_1",
+      "R15_INDENTED_PLAIN_LINE_2",
+      "R15_CLOSING_LINE_COMMENT_SECRET",
+      "R15_POSTFIX_INC_COMMENT_SECRET",
+      "R15_POSTFIX_DEC_COMMENT_SECRET",
+      "R15_BC_DIV_COMMENT_SECRET",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of ["KEEP_R15_TEMPLATE_PUBLIC", "// harmless r15 div note"]) {
+      assert.ok(prompt.includes(kept), `expected public field or harmless comment ${kept} to survive in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+
+  // Cross-platform (Linux + Windows) verification of regular `.git` gitfile bounded-handle reading & HEAD tracking.
+  const parent = repository(t);
+  parent.write("root.txt", "root\n");
+  parent.commit("init");
+  const wtDir = join(parent.cwd, "packages", "gitfile-sub");
+  const adminDir = join(tempSandboxParent(t), "external-gitdir");
+  mkdirSync(wtDir, { recursive: true });
+  gitIn(wtDir, ["init", "--quiet", "--initial-branch=main"]);
+  const subRepo = repoAt(wtDir);
+  subRepo.write("index.ts", "export const v = 1;\n");
+  subRepo.commit("sub v1");
+  renameSync(join(wtDir, ".git"), adminDir);
+  writeFileSync(join(wtDir, ".git"), `gitdir: ${adminDir.replace(/\\/g, "/")}\n`, "utf8");
+
+  const fakeGf = createFakePaseo();
+  const pGf = startPlugin({ paseo: fakeGf.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const ctx1 = await pGf.call(aiCommitContextRpc, {
+      cwd: parent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.ok(ctx1.fingerprint.length > 0, "regular `.git` gitfile nested repo must produce a valid fingerprint on all OSes");
+
+    subRepo.write("index.ts", "export const v = 2;\n");
+    subRepo.commit("sub v2");
+    const ctx2 = await pGf.call(aiCommitContextRpc, {
+      cwd: parent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.ok(ctx2.fingerprint.length > 0);
+    assert.notEqual(ctx2.fingerprint, ctx1.fingerprint, "advancing HEAD in a gitfile nested repo must invalidate Apply fingerprint");
+  } finally {
+    pGf.stop();
   }
 });
