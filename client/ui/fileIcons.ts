@@ -395,7 +395,7 @@ export function resolveFileIcon(filePath: string, dark: boolean): FileIconSpec {
   const slash = normalized.lastIndexOf("/");
   const base = (slash === -1 ? normalized : normalized.slice(slash + 1)).toLowerCase();
 
-  const exact = EXACT_NAMES[base];
+  const exact = Object.hasOwn(EXACT_NAMES, base) ? EXACT_NAMES[base] : undefined;
   if (exact) return pick(exact, dark);
 
   if (base === ".env" || base.startsWith(".env.")) return pick(RULES.env, dark);
@@ -418,7 +418,7 @@ export function resolveFileIcon(filePath: string, dark: boolean): FileIconSpec {
   const dot = base.lastIndexOf(".");
   if (dot > 0 && dot < base.length - 1) {
     const ext = base.slice(dot + 1);
-    const byExt = EXTENSIONS[ext];
+    const byExt = Object.hasOwn(EXTENSIONS, ext) ? EXTENSIONS[ext] : undefined;
     if (byExt) return pick(byExt, dark);
   }
   return pick(RULES.text, dark);
@@ -461,7 +461,8 @@ export function resolveFolderIcon(folderName: string, expanded: boolean, dark: b
   const parts = folderName.replace(/\\/g, "/").split("/").filter(Boolean);
   let palette = DEFAULT_FOLDER_COLOR;
   for (let i = parts.length - 1; i >= 0; i--) {
-    const match = FOLDER_COLORS[parts[i].toLowerCase()];
+    const key = parts[i].toLowerCase();
+    const match = Object.hasOwn(FOLDER_COLORS, key) ? FOLDER_COLORS[key] : undefined;
     if (match) {
       palette = match;
       break;

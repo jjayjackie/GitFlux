@@ -10,6 +10,7 @@ import { historyCompareRpc } from "../../../../shared/rpc/history.ts";
 import type { FileChange } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
+import { buildFileSiblings } from "../../../state/diffTabStore.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
 import { EmptyState } from "../../../ui/EmptyState.tsx";
@@ -29,7 +30,7 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
   const th = useTheme();
   const { t } = useT();
   const [, setDetail] = useDetail();
-  const { diffPlacement, openFileDiff } = useOpenViewer();
+  const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
   const comparison = useGitQuery(historyCompareRpc, { cwd, from, to });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [filesSize, setFilesSize] = useSplitSize("detail.compareFiles");
@@ -69,17 +70,23 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
     );
 
   const workspaceMode = diffPlacement === "workspace";
-  const selected = data.files.find((file) => file.path === selectedPath) ?? (workspaceMode ? null : (data.files[0] ?? null));
+  const liveComparePath =
+    workspaceMode &&
+    viewerTarget?.kind === "file" &&
+    viewerTarget.cwd === cwd &&
+    viewerTarget.source.kind === "compare" &&
+    viewerTarget.source.from === data.from &&
+    viewerTarget.source.to === data.to
+      ? viewerTarget.file.path
+      : null;
+  const selected = workspaceMode
+    ? (data.files.find((file) => file.path === liveComparePath) ?? null)
+    : (data.files.find((file) => file.path === selectedPath) ?? data.files[0] ?? null);
   const openCompareFile = (file: FileChange) => {
     setSelectedPath(file.path);
     if (workspaceMode) {
       const source = { kind: "compare", from: data.from, to: data.to } as const;
-      openFileDiff(
-        cwd,
-        source,
-        file,
-        data.files.map((entry) => ({ kind: "file", cwd, source, file: entry })),
-      );
+      openFileDiff(cwd, source, file, buildFileSiblings(cwd, source, data.files, file.path));
     }
   };
   const list = (

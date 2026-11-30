@@ -19,8 +19,9 @@ import { useT } from "../../i18n/messages.ts";
 import { usePane } from "../../layout/pane.ts";
 import { useHost } from "../../state/host.ts";
 import { useOpenViewer } from "../../state/diffTab.ts";
+import { buildFileSiblings, MAX_SIBLINGS } from "../../state/diffTabStore.ts";
 import { useGitQuery } from "../../state/rpc.ts";
-import { useCommand, useDetail, useDispatch } from "../../state/selection.ts";
+import { useCommand, useDispatch } from "../../state/selection.ts";
 import { useCollapsed, useViewExtra } from "../../state/view.ts";
 import { Banner } from "../../ui/Banner.tsx";
 import { Button } from "../../ui/Button.tsx";
@@ -182,8 +183,7 @@ interface SectionsProps {
 function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const th = useTheme();
   const { t } = useT();
-  const [, setDetail] = useDetail();
-  const { openFileDiff, openConflict, openBlame, selectedFileIn, selectedConflictIn } = useOpenViewer();
+  const { diffPlacement, openFileDiff, openConflict, openBlame, openFileHistory, selectedFileIn, selectedConflictIn } = useOpenViewer();
   const openFile = useOpenFile();
   const actions = useChangeActions(cwd);
   const [room, setRoom] = useState(0);
@@ -215,25 +215,22 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   };
   const showDiff = (source: DiffSource, file: FileChange) => {
     const list = source.kind === "staged" ? staged : changes;
-    openFileDiff(
-      cwd,
-      source,
-      file,
-      list.map((entry) => ({ kind: "file", cwd, source, file: entry })),
-    );
+    openFileDiff(cwd, source, file, diffPlacement === "workspace" ? buildFileSiblings(cwd, source, list, file.path) : undefined);
   };
   const showConflict = (file: FileChange) =>
     openConflict(
       cwd,
       file.path,
-      conflicts.map((entry) => ({ kind: "conflict", cwd, path: entry.path })),
+      diffPlacement === "workspace"
+        ? conflicts.slice(0, MAX_SIBLINGS).map((entry) => ({ kind: "conflict" as const, cwd, path: entry.path }))
+        : undefined,
     );
   const common = (file: FileChange, history: boolean): MenuItem[] => [
     ...(openFile && file.status !== "D"
       ? [{ id: "open-file", label: t("changes.openFile"), icon: codicon.goToFile, onPress: () => openFile(path(file)), testID: `ag-menu-open-file-${file.path}` }]
       : []),
     separator("history"),
-    { id: "history", label: t("changes.fileHistory"), icon: codicon.history, disabled: !history, onPress: () => setDetail({ kind: "fileHistory", path: file.path }) },
+    { id: "history", label: t("changes.fileHistory"), icon: codicon.history, disabled: !history, onPress: () => openFileHistory(cwd, file.path) },
     { id: "blame", label: t("changes.blame"), icon: codicon.account, disabled: !history, onPress: () => openBlame(cwd, file.path) },
     separator("copy"),
     { id: "copy-path", label: t("changes.copyPath"), icon: codicon.copy, onPress: () => actions.copy(path(file)) },

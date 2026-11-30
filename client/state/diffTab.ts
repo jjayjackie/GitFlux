@@ -1,13 +1,17 @@
 // React hooks over ./diffTabStore.ts and `prefs.diffPlacement`: routes file diffs, conflicts and blame either to
 // Paseo's main workspace Diff tab (`"workspace"`, the default) or to GitFlux's inline detail column (`"panel"`).
 
-import { useCallback, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import type { DiffSource, FileChange } from "../../shared/schemas.ts";
 import type { DiffPlacement } from "../../shared/settings.ts";
-import { getWorkspaceViewer, openWorkspaceViewer, subscribeWorkspaceViewer } from "./diffTabStore.ts";
+import { getWorkspaceViewer, openMainWorkspacePanel, openWorkspaceViewer, subscribeWorkspaceViewer } from "./diffTabStore.ts";
 import type { ViewerState, ViewerTarget } from "./diffTabStore.ts";
 import { usePrefs } from "./prefs.ts";
 import { useDetail, useScope } from "./selection.ts";
+import { setDetail as storeDetail, setRepository as storeRepository } from "./selectionStore.ts";
+
+/** True inside the dedicated main-window `gitflux-diff` panel, so inspector navigation focuses the main GitFlux panel. */
+export const DiffTabSurfaceContext = createContext(false);
 
 /** Subscribes to the main-window Diff tab's active target for this host and workspace. */
 export function useWorkspaceViewer(): ViewerState {
@@ -18,9 +22,15 @@ export function useWorkspaceViewer(): ViewerState {
 
 export interface ViewerOpener {
   diffPlacement: DiffPlacement;
+  /** The active target in the main-window Diff tab (null when cleared or unopened). */
+  viewerTarget: ViewerTarget | null;
   openFileDiff(cwd: string, source: DiffSource, file: FileChange, siblings?: readonly ViewerTarget[]): void;
   openConflict(cwd: string, path: string, siblings?: readonly ViewerTarget[]): void;
   openBlame(cwd: string, path: string, rev?: string): void;
+  /** Opens a commit in the inspector for `cwd` (focusing the main panel when called from inside the Diff tab). */
+  openCommit(cwd: string, hash: string): void;
+  /** Opens a file's history in the inspector for `cwd` (focusing the main panel when called from inside the Diff tab). */
+  openFileHistory(cwd: string, path: string): void;
   /** The currently highlighted file path for a working/staged section, matching whichever placement is active. */
   selectedFileIn(cwd: string, sourceKind: "staged" | "changes"): string | null;
   /** The currently highlighted conflict path, matching whichever placement is active. */
@@ -32,6 +42,7 @@ export function useOpenViewer(): ViewerOpener {
   const { prefs } = usePrefs();
   const [detail, setDetail] = useDetail();
   const viewer = useWorkspaceViewer();
+  const inDiffTab = useContext(DiffTabSurfaceContext);
   const diffPlacement = prefs.diffPlacement;
 
   const openFileDiff = useCallback(
@@ -67,6 +78,24 @@ export function useOpenViewer(): ViewerOpener {
     [diffPlacement, hostId, workspaceId, setDetail],
   );
 
+  const openCommit = useCallback(
+    (cwd: string, hash: string) => {
+      storeRepository(hostId, workspaceId, cwd);
+      storeDetail(hostId, workspaceId, { kind: "commit", hash });
+      if (inDiffTab) openMainWorkspacePanel(workspaceId);
+    },
+    [hostId, workspaceId, inDiffTab],
+  );
+
+  const openFileHistory = useCallback(
+    (cwd: string, path: string) => {
+      storeRepository(hostId, workspaceId, cwd);
+      storeDetail(hostId, workspaceId, { kind: "fileHistory", path });
+      if (inDiffTab) openMainWorkspacePanel(workspaceId);
+    },
+    [hostId, workspaceId, inDiffTab],
+  );
+
   const selectedFileIn = useCallback(
     (cwd: string, sourceKind: "staged" | "changes"): string | null => {
       if (diffPlacement === "workspace") {
@@ -92,5 +121,5 @@ export function useOpenViewer(): ViewerOpener {
     [diffPlacement, viewer.target, detail],
   );
 
-  return { diffPlacement, openFileDiff, openConflict, openBlame, selectedFileIn, selectedConflictIn };
+  return { diffPlacement, viewerTarget: viewer.target, openFileDiff, openConflict, openBlame, openCommit, openFileHistory, selectedFileIn, selectedConflictIn };
 }

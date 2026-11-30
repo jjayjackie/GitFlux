@@ -16,7 +16,6 @@ import { useOpenViewer } from "../../../state/diffTab.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { usePrefs } from "../../../state/prefs.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
-import { useDetail } from "../../../state/selection.ts";
 import * as codicon from "../../../ui/codicons.ts";
 import type { MenuItem } from "../../../ui/floating/context.ts";
 import { CardArea, useHoverCard } from "../../../ui/floating/HoverCard.tsx";
@@ -126,8 +125,7 @@ function BlameRow({ row, commit, level, height, gutter, digits, cwd, path }: Bla
   const { t } = useT();
   const { prefs } = usePrefs();
   const formatTime = useFormatTime();
-  const [, setDetail] = useDetail();
-  const { openBlame } = useOpenViewer();
+  const { openBlame, openCommit } = useOpenViewer();
   const copy = useCopy();
   const hash = row.line.hash;
   const uncommitted = isZeroHash(hash);
@@ -136,7 +134,7 @@ function BlameRow({ row, commit, level, height, gutter, digits, cwd, path }: Bla
     uncommitted
       ? []
       : [
-          { id: "open", label: t("blame.openCommit"), icon: codicon.gitCommit, onPress: () => setDetail({ kind: "commit", hash }) },
+          { id: "open", label: t("blame.openCommit"), icon: codicon.gitCommit, onPress: () => openCommit(cwd, hash) },
           { id: "before", label: t("blame.before"), icon: codicon.history, onPress: before },
           { id: "copy-hash", label: t("graph.menu.copyHash"), icon: codicon.copy, onPress: () => copy(hash, t("graph.copiedHash")) },
         ];
@@ -158,7 +156,7 @@ function BlameRow({ row, commit, level, height, gutter, digits, cwd, path }: Bla
         onHoverIn={card.onHoverIn}
         onHoverOut={card.onHoverOut}
         onPressIn={card.onPressIn}
-        onPress={uncommitted ? undefined : () => setDetail({ kind: "commit", hash })}
+        onPress={uncommitted ? undefined : () => openCommit(cwd, hash)}
         accessibilityRole="button"
         accessibilityLabel={label}
         testID={row.first ? `ag-blame-gutter-${row.line.line}` : undefined}

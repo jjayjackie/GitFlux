@@ -11,6 +11,7 @@ import { historyShowRpc } from "../../../../shared/rpc/history.ts";
 import type { CommitDetail, FileChange, Person } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
+import { buildFileSiblings } from "../../../state/diffTabStore.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
@@ -65,7 +66,7 @@ export function tidyMenu(items: readonly MenuItem[]): MenuItem[] {
 export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const th = useTheme();
   const { t } = useT();
-  const { diffPlacement, openFileDiff } = useOpenViewer();
+  const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
   const detail = useGitQuery(historyShowRpc, { cwd, hash }, { staleTime: 30_000 });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [infoSize, setInfoSize] = useSplitSize("detail.commitInfo");
@@ -77,17 +78,22 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const data = detail.data;
   const files = data.files;
   const workspaceMode = diffPlacement === "workspace";
-  const selected = files.find((file) => file.path === selectedPath) ?? (workspaceMode ? null : (files[0] ?? null));
+  const liveCommitPath =
+    workspaceMode &&
+    viewerTarget?.kind === "file" &&
+    viewerTarget.cwd === cwd &&
+    viewerTarget.source.kind === "commit" &&
+    viewerTarget.source.hash === data.hash
+      ? viewerTarget.file.path
+      : null;
+  const selected = workspaceMode
+    ? (files.find((file) => file.path === liveCommitPath) ?? null)
+    : (files.find((file) => file.path === selectedPath) ?? files[0] ?? null);
   const openCommitFile = (file: FileChange) => {
     setSelectedPath(file.path);
     if (workspaceMode) {
       const source = { kind: "commit", hash: data.hash } as const;
-      openFileDiff(
-        cwd,
-        source,
-        file,
-        files.map((entry) => ({ kind: "file", cwd, source, file: entry })),
-      );
+      openFileDiff(cwd, source, file, buildFileSiblings(cwd, source, files, file.path));
     }
   };
 

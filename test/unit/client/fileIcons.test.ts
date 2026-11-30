@@ -82,3 +82,19 @@ test("semantic folders resolve distinct tints and open/closed glyphs", () => {
   assert.notEqual(testDir.color, docsDir.color);
   assert.notEqual(srcClosed.color, unknownDir.color);
 });
+
+test("Object.prototype property names fall back safely instead of matching inherited keys", () => {
+  for (const name of ["constructor", "__proto__", "toString", "valueOf", "hasOwnProperty", "foo.constructor", "bar.toString"]) {
+    const dark = resolveFileIcon(name, true);
+    const light = resolveFileIcon(name, false);
+    assert.equal(dark.category, "text", name);
+    assert.equal(light.category, "text", name);
+    assert.equal(findSvgIconProblem(dark.icon.svg.trim()), null, name);
+    assert.match(dark.color, /^#[0-9a-f]{6}$/i, name);
+  }
+  for (const folder of ["constructor", "__proto__", "toString", "valueOf"]) {
+    const icon = resolveFolderIcon(folder, false, true);
+    assert.equal(findSvgIconProblem(icon.icon.svg.trim()), null, folder);
+    assert.match(icon.color, /^#[0-9a-f]{6}$/i, folder);
+  }
+});

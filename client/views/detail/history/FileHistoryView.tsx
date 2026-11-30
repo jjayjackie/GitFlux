@@ -10,6 +10,7 @@ import { historyFileRpc } from "../../../../shared/rpc/history.ts";
 import type { FileCommit } from "../../../../shared/rpc/history.ts";
 import { useT } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
+import { MAX_SIBLINGS } from "../../../state/diffTabStore.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
@@ -30,24 +31,42 @@ import { FileDiffView } from "../diff/FileDiffView.tsx";
 export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
   const th = useTheme();
   const { t } = useT();
-  const { diffPlacement, openFileDiff } = useOpenViewer();
+  const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
   const [limit, setLimit] = useState(LOG_PAGE);
   const [selected, setSelected] = useState<string | null>(null);
   const [size, setSize] = useSplitSize("detail.historyList");
   const history = useGitQuery(historyFileRpc, { cwd, path, limit, skip: 0, follow: true }, { keepPrevious: true });
   const commits = history.data?.commits ?? [];
   const more = history.data?.more ?? false;
-  const shown = commits.find((commit) => commit.hash === selected) ?? null;
   const workspaceMode = diffPlacement === "workspace";
+  const liveHash =
+    workspaceMode &&
+    viewerTarget?.kind === "file" &&
+    viewerTarget.cwd === cwd &&
+    viewerTarget.source.kind === "commit" &&
+    commits.some((entry) => entry.hash === viewerTarget.source.hash && entry.path === viewerTarget.file.path)
+      ? viewerTarget.source.hash
+      : null;
+  const activeHash = workspaceMode ? liveHash : selected;
+  const shown = commits.find((commit) => commit.hash === activeHash) ?? null;
 
   const openHistoryCommit = (commit: FileCommit) => {
     setSelected(commit.hash);
     if (workspaceMode) {
+      let slice = commits;
+      if (commits.length > MAX_SIBLINGS) {
+        const at = Math.max(
+          0,
+          commits.findIndex((entry) => entry.hash === commit.hash),
+        );
+        const start = Math.max(0, Math.min(commits.length - MAX_SIBLINGS, at - Math.floor(MAX_SIBLINGS / 2)));
+        slice = commits.slice(start, start + MAX_SIBLINGS);
+      }
       openFileDiff(
         cwd,
         { kind: "commit", hash: commit.hash },
         { path: commit.path, status: commit.status },
-        commits.map((entry) => ({
+        slice.map((entry) => ({
           kind: "file",
           cwd,
           source: { kind: "commit", hash: entry.hash },
@@ -67,7 +86,7 @@ export function FileHistoryView({ cwd, path }: { cwd: string; path: string }) {
       <List<FileCommit>
         data={commits}
         keyOf={(commit) => commit.hash}
-        selectedKey={selected}
+        selectedKey={activeHash}
         renderRow={(commit, info) => <HistoryRow cwd={cwd} path={path} commit={commit} selected={info.selected} onPress={() => openHistoryCommit(commit)} />}
         loading={history.isPending}
         error={history.error ?? undefined}

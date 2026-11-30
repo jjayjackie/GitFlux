@@ -327,8 +327,7 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
   const dialogs = useDialogs();
   const open = useOpenFile();
   const { prefs, setPref } = usePrefs();
-  const [, setDetail] = useDetail();
-  const { openBlame } = useOpenViewer();
+  const { openBlame, openFileHistory } = useOpenViewer();
   const stage = useGitMutation(changesStageRpc, { cwd, label: "staging" });
   const unstage = useGitMutation(changesUnstageRpc, { cwd, label: "unstaging" });
   const discard = useGitMutation(changesDiscardRpc, { cwd, label: "discarding" });
@@ -366,7 +365,7 @@ function useFileActions(cwd: string, source: DiffSource, file: FileChange) {
 
   const menu: MenuItem[] = [
     { id: "open", label: t("diff.openFile"), icon: codicon.goToFile, disabled: openFile === null, reason: open ? null : t("diff.openFileUnavailable"), onPress: openFile ?? undefined },
-    { id: "history", label: t("diff.fileHistory"), icon: codicon.history, onPress: () => setDetail({ kind: "fileHistory", path: file.path }) },
+    { id: "history", label: t("diff.fileHistory"), icon: codicon.history, onPress: () => openFileHistory(cwd, file.path) },
     { id: "blame", label: t("diff.blame"), icon: codicon.account, onPress: () => openBlame(cwd, file.path, source.kind === "commit" ? source.hash : undefined) },
     { id: "copy", label: t("diff.copyPath"), icon: codicon.copy, onPress: copyPath },
     separator("view"),

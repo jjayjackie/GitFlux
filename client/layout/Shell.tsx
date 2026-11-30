@@ -104,36 +104,24 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
 
   const collapsedChanges = view.collapsed.includes("pane.changes");
   const collapsedGraph = view.collapsed.includes("pane.graph");
-  const stackedPanes = (
-    <SplitPane
-      direction="vertical"
-      first={<CardArea style={FILL}>{changes}</CardArea>}
-      second={<CardArea style={FILL}>{graph}</CardArea>}
-      size={sizes.changes}
-      onSize={(changesSize) => setView({ sizes: { ...view.sizes, changes: changesSize } })}
-      defaultRatio={0.5}
-      min={PANE_MIN}
-      minOther={PANE_MIN}
-      collapsed={collapsedChanges ? "first" : collapsedGraph ? "second" : null}
-      label={t("shell.resizeChanges")}
-      hint={t("shell.resetSize")}
-      testID="ag-split-centre"
-    />
-  );
-  const sideBySidePanes = (
-    <SideBySidePanesContext.Provider value={true}>
+  // Keep Changes and Graph mounted at stable positions in the React tree across inspector open/close and mode
+  // switches so graph pagination, scroll offsets and Changes filters are never reset.
+  const sideBySide = diffPlacement === "workspace" && !detailOpen;
+  const panes = (
+    <SideBySidePanesContext.Provider value={sideBySide}>
       <SplitPane
-        direction="horizontal"
+        direction={sideBySide ? "horizontal" : "vertical"}
         first={<CardArea style={FILL}>{changes}</CardArea>}
         second={<CardArea style={FILL}>{graph}</CardArea>}
-        size={sizes.changesWidth}
-        onSize={(changesWidth) => setView({ sizes: { ...view.sizes, changesWidth } })}
-        defaultRatio={mode === "wide" ? 0.38 : 0.44}
-        min={280}
-        minOther={320}
+        size={sideBySide ? sizes.changesWidth : sizes.changes}
+        onSize={(next) => setView({ sizes: sideBySide ? { ...view.sizes, changesWidth: next } : { ...view.sizes, changes: next } })}
+        defaultRatio={sideBySide ? (mode === "wide" ? 0.38 : 0.44) : 0.5}
+        min={sideBySide ? 280 : PANE_MIN}
+        minOther={sideBySide ? 320 : PANE_MIN}
+        collapsed={sideBySide ? null : collapsedChanges ? "first" : collapsedGraph ? "second" : null}
         label={t("shell.resizeChanges")}
         hint={t("shell.resetSize")}
-        testID="ag-split-workspace"
+        testID={sideBySide ? "ag-split-workspace" : "ag-split-centre"}
       />
     </SideBySidePanesContext.Provider>
   );
@@ -141,52 +129,30 @@ export function Shell({ nav, toolbar, changes, graph, detail, detailOpen, onClos
   const centre = (
     <View testID="ag-column-centre" style={[FILL, { backgroundColor: th.c.surface0 }]}>
       {toolbarRow}
-      {stackedPanes}
+      {panes}
     </View>
   );
 
-  // In "workspace" diff mode (the default), diffs open in Paseo's main workspace window instead of taking up a
-  // permanent 40% empty column. Give Changes and Graph full height side by side, and open the right-hand Inspector
-  // column only when a commit, comparison, stash or file history is selected.
-  const mainArea =
-    diffPlacement === "workspace" ? (
-      <View testID="ag-column-centre" style={[FILL, { backgroundColor: th.c.surface0 }]}>
-        {toolbarRow}
-        {detailOpen ? (
-          <SplitPane
-            direction="horizontal"
-            sized="second"
-            first={stackedPanes}
-            second={column("detail", detail)}
-            size={sizes.detail}
-            onSize={(detailSize) => setView({ sizes: { ...view.sizes, detail: detailSize } })}
-            defaultRatio={0.36}
-            min={DETAIL.min}
-            minOther={CENTRE_MIN}
-            label={t("shell.resizeDetail")}
-            hint={t("shell.resetSize")}
-            testID="ag-split-detail"
-          />
-        ) : (
-          sideBySidePanes
-        )}
-      </View>
-    ) : (
-      <SplitPane
-        direction="horizontal"
-        sized="second"
-        first={centre}
-        second={column("detail", detail)}
-        size={sizes.detail}
-        onSize={(detailSize) => setView({ sizes: { ...view.sizes, detail: detailSize } })}
-        defaultRatio={DETAIL.defaultShare}
-        min={DETAIL.min}
-        minOther={CENTRE_MIN}
-        label={t("shell.resizeDetail")}
-        hint={t("shell.resetSize")}
-        testID="ag-split-detail"
-      />
-    );
+  // In "workspace" diff mode (the default), hide the right-hand Inspector column until a commit, comparison, stash
+  // or file history is selected, while keeping `centre` mounted in slot 0 of the outer SplitPane.
+  const hideDetail = diffPlacement === "workspace" && !detailOpen;
+  const mainArea = (
+    <SplitPane
+      direction="horizontal"
+      sized="second"
+      hidden={hideDetail ? "second" : null}
+      first={centre}
+      second={column("detail", detail)}
+      size={sizes.detail}
+      onSize={(detailSize) => setView({ sizes: { ...view.sizes, detail: detailSize } })}
+      defaultRatio={diffPlacement === "workspace" ? 0.36 : DETAIL.defaultShare}
+      min={DETAIL.min}
+      minOther={CENTRE_MIN}
+      label={t("shell.resizeDetail")}
+      hint={t("shell.resetSize")}
+      testID="ag-split-detail"
+    />
+  );
 
   let body: ReactNode = null;
   if (mode === "wide") {

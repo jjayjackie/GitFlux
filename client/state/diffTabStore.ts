@@ -8,6 +8,13 @@ import { scopeKey } from "./selectionStore.ts";
 export const MAIN_PANEL_ID = "gitflux";
 export const DIFF_PANEL_ID = "gitflux-diff";
 
+/** Maximum host+workspace viewer entries kept in memory (oldest evicted via LRU). */
+export const MAX_VIEWER_WORKSPACES = 16;
+/** Maximum most-recent workspaces that keep sibling lists in memory; older inactive entries keep only their active target. */
+export const MAX_SIBLING_WORKSPACES = 3;
+/** Maximum sibling targets retained per workspace (windowed around the active file for very large changesets). */
+export const MAX_SIBLINGS = 1_000;
+
 /** What the main workspace Diff tab can show. */
 export type ViewerTarget =
   | { kind: "file"; cwd: string; source: DiffSource; file: FileChange }
@@ -45,11 +52,58 @@ export function sameViewerTarget(a: ViewerTarget | null, b: ViewerTarget | null)
   if (a === b) return true;
   if (a === null || b === null || a.kind !== b.kind || a.cwd !== b.cwd) return false;
   if (a.kind === "file" && b.kind === "file") {
-    return a.file.path === b.file.path && a.file.from === b.file.from && JSON.stringify(a.source) === JSON.stringify(b.source);
+    return (
+      a.file.path === b.file.path &&
+      a.file.status === b.file.status &&
+      a.file.from === b.file.from &&
+      JSON.stringify(a.source) === JSON.stringify(b.source)
+    );
   }
   if (a.kind === "conflict" && b.kind === "conflict") return a.path === b.path;
   if (a.kind === "blame" && b.kind === "blame") return a.path === b.path && a.rev === b.rev;
   return false;
+}
+
+/** Builds a bounded sibling list (windowed around `activePath` for huge changesets) for Prev / Next stepping. */
+export function buildFileSiblings(
+  cwd: string,
+  source: DiffSource,
+  files: readonly FileChange[],
+  activePath: string,
+): ViewerTarget[] {
+  if (files.length === 0) return [];
+  let slice: readonly FileChange[] = files;
+  if (files.length > MAX_SIBLINGS) {
+    const center = Math.max(
+      0,
+      files.findIndex((file) => file.path === activePath),
+    );
+    const half = Math.floor(MAX_SIBLINGS / 2);
+    const start = Math.max(0, Math.min(files.length - MAX_SIBLINGS, center - half));
+    slice = files.slice(start, start + MAX_SIBLINGS);
+  }
+  return slice.map((file) => ({ kind: "file", cwd, source, file }));
+}
+
+function writeViewerEntry(key: string, next: ViewerState): void {
+  viewers.delete(key);
+  viewers.set(key, next);
+  // Trim sibling lists on inactive workspaces beyond the most recent MAX_SIBLING_WORKSPACES,
+  // while preserving their active target and sequence number.
+  const keys = [...viewers.keys()];
+  const siblingCutoff = keys.length - MAX_SIBLING_WORKSPACES;
+  for (let i = 0; i < siblingCutoff; i++) {
+    const k = keys[i];
+    const entry = viewers.get(k);
+    if (entry && entry.siblings.length > 0) {
+      viewers.set(k, { target: entry.target, siblings: [], index: -1, seq: entry.seq });
+    }
+  }
+  while (viewers.size > MAX_VIEWER_WORKSPACES) {
+    const oldest = viewers.keys().next().value;
+    if (oldest === undefined) break;
+    viewers.delete(oldest);
+  }
 }
 
 /** Binds Paseo's `client.openPanel` from `index.client.tsx`. Returns the cleanup function. */
@@ -80,15 +134,31 @@ export function openWorkspaceViewer(
   siblings?: readonly ViewerTarget[],
 ): void {
   const key = scopeKey(hostId, workspaceId);
-  const list = siblings && siblings.length > 0 ? [...siblings] : [];
-  const index = list.findIndex((entry) => sameViewerTarget(entry, target));
+  const raw = siblings && siblings.length > 0 ? siblings : [];
+  let list: ViewerTarget[];
+  let index: number;
+  if (raw.length > MAX_SIBLINGS) {
+    const found = raw.findIndex((entry) => sameViewerTarget(entry, target));
+    if (found < 0) {
+      list = [];
+      index = -1;
+    } else {
+      const half = Math.floor(MAX_SIBLINGS / 2);
+      const start = Math.max(0, Math.min(raw.length - MAX_SIBLINGS, found - half));
+      list = raw.slice(start, start + MAX_SIBLINGS);
+      index = found - start;
+    }
+  } else {
+    list = [...raw];
+    index = list.findIndex((entry) => sameViewerTarget(entry, target));
+  }
   const next: ViewerState = {
     target,
     siblings: index >= 0 ? list : [],
     index,
     seq: ++seqCounter,
   };
-  viewers.set(key, next);
+  writeViewerEntry(key, next);
   emit();
   openers?.openDiffTab(workspaceId);
 }
@@ -101,7 +171,7 @@ export function stepWorkspaceViewer(hostId: string, workspaceId: string, delta: 
   const nextIndex = current.index + delta;
   if (nextIndex < 0 || nextIndex >= current.siblings.length) return false;
   const target = current.siblings[nextIndex];
-  viewers.set(key, {
+  writeViewerEntry(key, {
     target,
     siblings: current.siblings,
     index: nextIndex,
@@ -116,11 +186,22 @@ export function openMainWorkspacePanel(workspaceId: string): void {
   openers?.openMainPanel(workspaceId);
 }
 
-/** Clears the active viewer for one host and workspace (e.g. on switching repository). */
+/**
+ * Explicitly clears the active viewer for one host and workspace (e.g. on switching repository).
+ * Advances `seq` so mounted or later-mounted Diff tabs persist `null` instead of falling back to the old repo's target.
+ */
 export function clearWorkspaceViewer(hostId: string, workspaceId: string): void {
   const key = scopeKey(hostId, workspaceId);
-  if (!viewers.has(key)) return;
-  viewers.delete(key);
+  const current = viewers.get(key);
+  if (current && current.target === null && current.siblings.length === 0) return;
+  writeViewerEntry(key, { target: null, siblings: [], index: -1, seq: ++seqCounter });
+  emit();
+}
+
+/** Removes a closed or unavailable workspace's viewer entry completely from memory. */
+export function evictWorkspaceViewer(hostId: string, workspaceId: string): void {
+  const key = scopeKey(hostId, workspaceId);
+  if (!viewers.delete(key)) return;
   emit();
 }
 

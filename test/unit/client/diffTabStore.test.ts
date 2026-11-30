@@ -4,9 +4,14 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import {
   bindWorkspacePanels,
+  buildFileSiblings,
   clearAllWorkspaceViewers,
   clearWorkspaceViewer,
+  evictWorkspaceViewer,
   getWorkspaceViewer,
+  MAX_SIBLING_WORKSPACES,
+  MAX_SIBLINGS,
+  MAX_VIEWER_WORKSPACES,
   openMainWorkspacePanel,
   openWorkspaceViewer,
   sameViewerTarget,
@@ -61,15 +66,28 @@ test("sibling stepping navigates cleanly and clamps at ends", () => {
   assert.equal(getWorkspaceViewer("host-a", "ws-1").index, 0);
   assert.equal(stepWorkspaceViewer("host-a", "ws-1", -1), false);
 
+  const seqBeforeClear = getWorkspaceViewer("host-a", "ws-1").seq;
   clearWorkspaceViewer("host-a", "ws-1");
-  assert.equal(getWorkspaceViewer("host-a", "ws-1").target, null);
+  const cleared = getWorkspaceViewer("host-a", "ws-1");
+  assert.equal(cleared.target, null);
+  assert.ok(cleared.seq > seqBeforeClear, "explicit clear must advance seq so persisted tab state does not resurrect old target");
   assert.ok(notifications >= 4);
+
+  evictWorkspaceViewer("host-a", "ws-1");
+  assert.equal(getWorkspaceViewer("host-a", "ws-1").seq, 0);
   unsub();
 });
 
-test("sameViewerTarget compares kind, cwd, path, source and revision", () => {
+test("sameViewerTarget compares kind, cwd, path, status, source and revision", () => {
   assert.equal(sameViewerTarget(fileTarget("a.ts"), fileTarget("a.ts")), true);
   assert.equal(sameViewerTarget(fileTarget("a.ts"), fileTarget("b.ts")), false);
+  assert.equal(
+    sameViewerTarget(
+      { kind: "file", cwd: "/repo", source: { kind: "changes" }, file: { path: "a.ts", status: "M" } },
+      { kind: "file", cwd: "/repo", source: { kind: "changes" }, file: { path: "a.ts", status: "D" } },
+    ),
+    false,
+  );
   assert.equal(
     sameViewerTarget({ kind: "blame", cwd: "/repo", path: "a.ts", rev: "abc" }, { kind: "blame", cwd: "/repo", path: "a.ts", rev: "def" }),
     false,
@@ -78,4 +96,27 @@ test("sameViewerTarget compares kind, cwd, path, source and revision", () => {
     sameViewerTarget({ kind: "conflict", cwd: "/repo", path: "x.txt" }, { kind: "conflict", cwd: "/repo", path: "x.txt" }),
     true,
   );
+});
+
+test("workspace viewer trims siblings on inactive workspaces, evicts LRU entries, and windows huge file lists", () => {
+  const siblings = [fileTarget("a.ts"), fileTarget("b.ts")];
+  for (let i = 0; i < MAX_VIEWER_WORKSPACES + 4; i++) {
+    openWorkspaceViewer("host-a", `ws-${i}`, siblings[0], siblings);
+  }
+  // Oldest workspaces beyond MAX_VIEWER_WORKSPACES were evicted.
+  assert.equal(getWorkspaceViewer("host-a", "ws-0").target, null);
+  assert.equal(getWorkspaceViewer("host-a", "ws-0").seq, 0);
+  // Active recent workspaces retain siblings.
+  const latestId = `ws-${MAX_VIEWER_WORKSPACES + 3}`;
+  assert.equal(getWorkspaceViewer("host-a", latestId).siblings.length, 2);
+  // Older retained workspaces keep target + seq, but drop sibling lists.
+  const olderRetainedId = `ws-${MAX_VIEWER_WORKSPACES + 3 - MAX_SIBLING_WORKSPACES}`;
+  assert.notEqual(getWorkspaceViewer("host-a", olderRetainedId).target, null);
+  assert.equal(getWorkspaceViewer("host-a", olderRetainedId).siblings.length, 0);
+
+  // Huge file lists are windowed around the active file to at most MAX_SIBLINGS entries.
+  const huge = Array.from({ length: MAX_SIBLINGS + 200 }, (_, i) => ({ path: `file-${i}.ts`, status: "M" as const }));
+  const windowed = buildFileSiblings("/repo", { kind: "changes" }, huge, `file-${MAX_SIBLINGS}.ts`);
+  assert.equal(windowed.length, MAX_SIBLINGS);
+  assert.ok(windowed.some((entry) => entry.kind === "file" && entry.file.path === `file-${MAX_SIBLINGS}.ts`));
 });

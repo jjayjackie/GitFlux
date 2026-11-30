@@ -11,6 +11,7 @@ import { DropStashDialog } from "../../../dialogs/refs/DropStashDialog.tsx";
 import type { DropStashDialogProps } from "../../../dialogs/refs/DropStashDialog.tsx";
 import { useT } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
+import { buildFileSiblings } from "../../../state/diffTabStore.ts";
 import { useFormatTime } from "../../../state/format.ts";
 import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { NO_DETAIL, useDetail } from "../../../state/selection.ts";
@@ -50,23 +51,28 @@ function StashDetail({ cwd, stash }: { cwd: string; stash: StashEntry }) {
   const dialogs = useDialogs();
   const formatTime = useFormatTime();
   const [, setDetail] = useDetail();
-  const { diffPlacement, openFileDiff } = useOpenViewer();
+  const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
   const [chosen, setChosen] = useState<string | null>(null);
   const [split, setSplit] = useState<number | null>(null);
   const show = useGitQuery(stashShowRpc, { cwd, hash: stash.hash }, { staleTime: 60_000 });
   const files = show.data?.files ?? [];
   const workspaceMode = diffPlacement === "workspace";
-  const selected: FileChange | undefined = files.find((file) => file.path === chosen) ?? (workspaceMode ? undefined : files[0]);
+  const liveStashPath =
+    workspaceMode &&
+    viewerTarget?.kind === "file" &&
+    viewerTarget.cwd === cwd &&
+    viewerTarget.source.kind === "stash" &&
+    viewerTarget.source.hash === stash.hash
+      ? viewerTarget.file.path
+      : undefined;
+  const selected: FileChange | undefined = workspaceMode
+    ? files.find((file) => file.path === liveStashPath)
+    : (files.find((file) => file.path === chosen) ?? files[0]);
   const openStashFile = (file: FileChange) => {
     setChosen(file.path);
     if (workspaceMode) {
       const source = { kind: "stash", hash: stash.hash } as const;
-      openFileDiff(
-        cwd,
-        source,
-        file,
-        files.map((entry) => ({ kind: "file", cwd, source, file: entry })),
-      );
+      openFileDiff(cwd, source, file, buildFileSiblings(cwd, source, files, file.path));
     }
   };
 

@@ -17,7 +17,7 @@ import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
-import { clearWorkspaceViewer, openWorkspaceViewer } from "../state/diffTabStore.ts";
+import { clearWorkspaceViewer, evictWorkspaceViewer, openWorkspaceViewer } from "../state/diffTabStore.ts";
 import { useHost, useReconnectRefresh, HostProvider } from "../state/host.ts";
 import { keys } from "../state/keys.ts";
 import { usePrefs } from "../state/prefs.ts";
@@ -86,6 +86,7 @@ function usePanelShortcuts() {
 function Workspace({ workspaceId }: { workspaceId: string }) {
   const { t } = useT();
   const dialogs = useDialogs();
+  const { hostId } = useScope();
   const [, setDetail] = useDetail();
   useReconnectRefresh();
   usePanelShortcuts();
@@ -94,6 +95,9 @@ function Workspace({ workspaceId }: { workspaceId: string }) {
     else setDetail(NO_DETAIL);
   });
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
+  useEffect(() => {
+    if (directory === null) evictWorkspaceViewer(hostId, workspaceId);
+  }, [directory, hostId, workspaceId]);
   if (directory === null) return <EmptyState icon="FolderGit2" title={t("panel.workspaceUnavailable")} testID="ag-workspace-unavailable" />;
   return <Repositories key={directory} directory={directory} />;
 }

@@ -8,12 +8,12 @@ import { View } from "react-native";
 import { useT } from "../../i18n/messages.ts";
 import { LayoutModeContext } from "../../layout/pane.ts";
 import { allowedInInput, findShortcut } from "../../shortcuts.ts";
-import { useWorkspaceViewer } from "../../state/diffTab.ts";
-import { openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
+import { DiffTabSurfaceContext, useWorkspaceViewer } from "../../state/diffTab.ts";
+import { clearWorkspaceViewer, openMainWorkspacePanel, sameViewerTarget, stepWorkspaceViewer } from "../../state/diffTabStore.ts";
 import { HostProvider, useReconnectRefresh } from "../../state/host.ts";
 import { usePrefs } from "../../state/prefs.ts";
-import { ScopeProvider, useDetail, useScope } from "../../state/selection.ts";
-import { deliver } from "../../state/selectionStore.ts";
+import { ScopeProvider, useScope } from "../../state/selection.ts";
+import { deliver, setDetail as storeDetail, setRepository as storeRepository } from "../../state/selectionStore.ts";
 import { useView, ViewProvider } from "../../state/view.ts";
 import { Button } from "../../ui/Button.tsx";
 import { DialogHost } from "../../ui/Dialog.tsx";
@@ -39,11 +39,13 @@ export function DiffTabPanel({ theme, layout, host, workspaceId, tab }: PluginWo
         <ScopeProvider key={host.id} workspaceId={workspaceId}>
           <ViewProvider tab={tab}>
             <LayoutModeContext.Provider value="wide">
-              <DialogHost>
-                <FileOpener>
-                  <DiffTabBody />
-                </FileOpener>
-              </DialogHost>
+              <DiffTabSurfaceContext.Provider value={true}>
+                <DialogHost>
+                  <FileOpener>
+                    <DiffTabBody />
+                  </FileOpener>
+                </DialogHost>
+              </DiffTabSurfaceContext.Provider>
             </LayoutModeContext.Provider>
           </ViewProvider>
         </ScopeProvider>
@@ -80,15 +82,15 @@ function DiffTabBody() {
   const { t } = useT();
   const { hostId, workspaceId } = useScope();
   const { setPref } = usePrefs();
-  const [, setDetail] = useDetail();
   const { view, setView } = useView();
   const live = useWorkspaceViewer();
   const lastSavedSeq = useRef(0);
+  const switchingRef = useRef(false);
   useReconnectRefresh();
   useDiffTabShortcuts();
 
   useEffect(() => {
-    if (live.seq > 0 && live.seq !== lastSavedSeq.current && live.target !== null) {
+    if (live.seq > 0 && live.seq !== lastSavedSeq.current) {
       lastSavedSeq.current = live.seq;
       if (!sameViewerTarget(view.viewerTarget, live.target)) {
         setView({ viewerTarget: live.target });
@@ -99,14 +101,24 @@ function DiffTabBody() {
   const target = live.seq > 0 ? live.target : view.viewerTarget;
   const hasSiblings = live.seq > 0 && live.siblings.length > 1 && live.index >= 0;
 
-  const switchToPanelMode = () => {
-    if (target) {
-      if (target.kind === "file") setDetail({ kind: "file", source: target.source, file: target.file });
-      else if (target.kind === "conflict") setDetail({ kind: "conflict", path: target.path });
-      else setDetail(target.rev === undefined ? { kind: "blame", path: target.path } : { kind: "blame", path: target.path, rev: target.rev });
+  const switchToPanelMode = async () => {
+    if (switchingRef.current) return;
+    switchingRef.current = true;
+    try {
+      const ok = await setPref("diffPlacement", "panel");
+      if (!ok) return;
+      if (target) {
+        storeRepository(hostId, workspaceId, target.cwd);
+        if (target.kind === "file") storeDetail(hostId, workspaceId, { kind: "file", source: target.source, file: target.file });
+        else if (target.kind === "conflict") storeDetail(hostId, workspaceId, { kind: "conflict", path: target.path });
+        else storeDetail(hostId, workspaceId, target.rev === undefined ? { kind: "blame", path: target.path } : { kind: "blame", path: target.path, rev: target.rev });
+      }
+      clearWorkspaceViewer(hostId, workspaceId);
+      setView({ viewerTarget: null });
+      openMainWorkspacePanel(workspaceId);
+    } finally {
+      switchingRef.current = false;
     }
-    void setPref("diffPlacement", "panel");
-    openMainWorkspacePanel(workspaceId);
   };
 
   if (!target) {
@@ -127,7 +139,7 @@ function DiffTabBody() {
         >
           <Button variant="ghost" small icon="ChevronLeft" label={t("diff.tabBack")} onPress={() => openMainWorkspacePanel(workspaceId)} testID="ag-diff-tab-back" />
           <View style={{ flex: 1 }} />
-          <IconButton icon="PanelRight" label={t("diff.switchToPanelMode")} onPress={switchToPanelMode} testID="ag-diff-tab-inline-mode" />
+          <IconButton icon="PanelRight" label={t("diff.switchToPanelMode")} onPress={() => void switchToPanelMode()} testID="ag-diff-tab-inline-mode" />
         </View>
         <EmptyState icon="FileDiff" title={t("diff.tabEmpty")} body={t("diff.tabEmptyHint")} testID="ag-diff-tab-empty" />
       </View>
@@ -223,7 +235,7 @@ function DiffTabBody() {
             />
           </View>
         )}
-        <IconButton icon="PanelRight" label={t("diff.switchToPanelMode")} onPress={switchToPanelMode} testID="ag-diff-tab-inline-mode" />
+        <IconButton icon="PanelRight" label={t("diff.switchToPanelMode")} onPress={() => void switchToPanelMode()} testID="ag-diff-tab-inline-mode" />
       </View>
       <View key={targetKey} style={{ flex: 1, minHeight: 0 }}>
         {target.kind === "file" ? (
