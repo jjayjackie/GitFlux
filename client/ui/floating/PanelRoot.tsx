@@ -13,7 +13,7 @@ import { Pressable, ScrollView, View } from "react-native";
 import type { StyleProp, ViewStyle } from "react-native";
 import { useT } from "../../i18n/messages.ts";
 import { formatChord } from "../../shortcuts.ts";
-import { bindBackdropContextMenu, focusElement, isMac, onWindowKeyDown, suppressContextMenu } from "../../web.ts";
+import { bindBackdropContextMenu, focusElement, isMac, isWeb, onWindowKeyDown, suppressContextMenu } from "../../web.ts";
 import * as codicon from "../codicons.ts";
 import { Glyph } from "../Glyph.tsx";
 import { T } from "../Text.tsx";
@@ -195,7 +195,7 @@ function FloatingBackdrop({ rootRef, onDismiss }: { rootRef: RefObject<View | nu
   const latestDismiss = useRef(onDismiss);
   latestDismiss.current = onDismiss;
   useEffect(() => bindBackdropContextMenu(backdropRef.current, rootRef.current, () => latestDismiss.current()), [rootRef]);
-  return <Pressable ref={backdropRef} accessible={false} onPress={() => latestDismiss.current()} style={FILL} />;
+  return <Pressable ref={backdropRef} accessible={false} onPress={isWeb ? undefined : () => latestDismiss.current()} style={FILL} />;
 }
 
 /** A menu's height before it is drawn: rows, separators, the lines that say why an entry is disabled. */

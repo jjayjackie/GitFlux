@@ -29,6 +29,7 @@ export interface WebKeyEvent {
   stopPropagation(): void;
 }
 interface WebMouseEvent {
+  button?: number;
   clientX: number;
   clientY: number;
   shiftKey?: boolean;
@@ -171,15 +172,23 @@ export function bindContextMenu(element: unknown, open: ContextMenuOpener): () =
 }
 
 /**
- * Handles right-clicks on a floating backdrop while a menu or pinned hover card is already open:
- * prevents the host/browser native context menu, hit-tests underneath the backdrop inside `root` for another
- * `bindContextMenu` target to open seamlessly in one click, and otherwise dismisses the open overlay.
+ * Handles primary clicks and right-clicks on a floating backdrop while a menu or pinned hover card is open:
+ * - Primary click (`click`, button 0) dismisses the overlay without firing on right-click (`button === 2`),
+ *   preventing `Pressable.onPress` from unmounting the backdrop before `contextmenu` fires on Windows/Linux
+ *   or dismissing a freshly switched menu on macOS `mouseup`.
+ * - Right-click (`contextmenu`) prevents the host/browser native menu, hit-tests underneath the backdrop inside
+ *   `root` for another `bindContextMenu` target to open seamlessly in one click, and otherwise dismisses.
  */
 export function bindBackdropContextMenu(backdrop: unknown, root: unknown, onDismiss: () => void): () => void {
   const target = asElement(backdrop);
   if (!target) return () => {};
   const rootElement = asElement(root);
-  const listener = (event: WebMouseEvent) => {
+  const onClick = (event: WebMouseEvent) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    event.stopPropagation();
+    onDismiss();
+  };
+  const onContextMenu = (event: WebMouseEvent) => {
     if (event.shiftKey) return;
     event.preventDefault();
     event.stopPropagation();
@@ -201,8 +210,12 @@ export function bindBackdropContextMenu(backdrop: unknown, root: unknown, onDism
     }
     onDismiss();
   };
-  target.addEventListener("contextmenu", listener as (event: never) => void);
-  return () => target.removeEventListener("contextmenu", listener as (event: never) => void);
+  target.addEventListener("click", onClick as (event: never) => void);
+  target.addEventListener("contextmenu", onContextMenu as (event: never) => void);
+  return () => {
+    target.removeEventListener("click", onClick as (event: never) => void);
+    target.removeEventListener("contextmenu", onContextMenu as (event: never) => void);
+  };
 }
 
 /** Suppresses the host/browser native context menu over a floating menu surface (Shift+right-click still allowed). */
