@@ -10,7 +10,7 @@ import { constants as fsConstants } from "node:fs";
 import type { Stats } from "node:fs";
 import { lstat, open, readlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import {
   AI_COLLECT_TIMEOUT_MS,
   AI_DETAILED_FILES_MAX,
@@ -818,7 +818,35 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     if (signal?.aborted) throw new GitError("UNKNOWN", "AI commit context collection was cancelled");
     const opened = await openVerifiedRegularFile(tools.cwd, repoPath);
     if (opened.kind === "missing") return "missing";
-    if (opened.kind === "directory") return "dir";
+    if (opened.kind === "directory") {
+      // If this directory is a nested Git repository or submodule (contains `.git`), include its exact `HEAD` OID
+      // because Commit All stages it as a gitlink pointing at `HEAD`.
+      let hasGitMarker = false;
+      try {
+        await lstat(join(opened.abs, ".git"));
+        hasGitMarker = true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          fingerprintIncomplete = true;
+          return "dir-unreadable";
+        }
+      }
+      if (!hasGitMarker) return "D:plain";
+      try {
+        // Confirm `opened.abs` itself is a valid Git repository root (not walking up to the parent repo).
+        const prefix = (await runRead(["-C", opened.abs, "rev-parse", "--show-prefix"])).stdout.trim();
+        if (prefix !== "") return "D:plain";
+        // Allow exit 1 ONLY for a valid nested repo with an unborn HEAD; exit 128 (corrupt/unreadable `.git`
+        // or safe.directory refusal) throws and marks the fingerprint incomplete fail-closed.
+        const nestedHead = (await runRead(["-C", opened.abs, "rev-parse", "--verify", "--quiet", "HEAD"], [1])).stdout.trim();
+        return nestedHead ? `D:${nestedHead}` : "D:unborn";
+      } catch (error) {
+        if (signal?.aborted || (isGitError(error) && error.code === "TIMEOUT")) throw error;
+        fingerprintIncomplete = true;
+        return "dir-unreadable";
+      }
+    }
     if (opened.kind === "symlink") {
       try {
         const target = await readlink(opened.abs);
@@ -873,8 +901,9 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
   if (includeUntracked && !fingerprintIncomplete) {
     for (const entry of allEntries) {
       if (fingerprintIncomplete) break;
-      if (entry.untracked && !options.includeUntrackedContent) {
-        // Opted-out untracked files appear in the manifest by path only; never open/hash their bodies.
+      if (entry.untracked && !options.includeUntrackedContent && !entry.path.endsWith("/")) {
+        // Opted-out untracked regular files appear in the manifest by path only; never open/hash their bodies.
+        // Untracked nested repo directories (`path/`) still hash their `HEAD` gitlink OID because Commit All stages it.
         fingerprintHash.update(`U:${entry.status}:${entry.path}\0`);
         continue;
       }

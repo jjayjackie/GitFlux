@@ -15,7 +15,7 @@ import { test, type TestContext } from "node:test";
 import { AI_FILE_MAX_CHARS } from "../../shared/limits.ts";
 import { aiCatalogRpc, aiCommitContextRpc, aiGenerateCommitSub, aiModelsRpc } from "../../shared/rpc/ai.ts";
 import { failure, startPlugin } from "../helpers/plugin.ts";
-import { repository } from "../helpers/repo.ts";
+import { gitIn, repoAt, repository } from "../helpers/repo.ts";
 
 function tempSandboxParent(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "gitflux-ai-parent-"));
@@ -2392,5 +2392,171 @@ test("ai Round 8 hardening: YAML punctuation passphrases (tracked & untracked), 
     );
   } finally {
     pAgg.stop();
+  }
+});
+
+test("ai Round 10 hardening: YAML flow comments, deferred wrapped placeholders, public block scalars before secrets, and untracked nested repo HEAD fingerprinting", async (t) => {
+  const repo = repository(t);
+  repo.write("config/flow-and-blocks.yaml", "app:\n  name: demo\n");
+  repo.commit("seed");
+
+  // 1. P0 #1 + P0 #2: Tracked and opted-in untracked YAML files with:
+  //    - public `description: |` containing literal `{` before `client_secret: |-` with commas
+  //    - YAML flow mapping with intervening `# rotated, keep private` comment before secret value
+  //    - wrapped flow & block-plain passphrases starting with `example`
+  repo.write(
+    "config/flow-and-blocks.yaml",
+    [
+      "app:",
+      "  name: demo",
+      "description: |",
+      "  example json {",
+      "client_secret: |-",
+      "  TRACKED_R10_BLOCK_PART_1, TRACKED_R10_BLOCK_AFTER_COMMA",
+      "public_block: KEEP_R10_TRACKED_BLOCK",
+      "flow: {",
+      "  api_key:",
+      "    # rotated, keep private",
+      "    TRACKED_R10_FLOW_AFTER_COMMENT, public_flow: KEEP_R10_TRACKED_FLOW",
+      "}",
+      "flow_wrap: {",
+      "  api_key: example",
+      "    TRACKED_R10_FLOW_WRAP_TAIL, public_wrap: KEEP_R10_TRACKED_WRAP",
+      "}",
+      "password: example",
+      "  TRACKED_R10_PLAIN_WRAP_TAIL",
+      "public_plain: KEEP_R10_TRACKED_PLAIN",
+    ].join("\n") + "\n",
+  );
+  repo.write(
+    "config/untracked-r10.yaml",
+    [
+      "description: |",
+      "  example json {",
+      "client_secret: |-",
+      "  UNTRACKED_R10_BLOCK_PART_1, UNTRACKED_R10_BLOCK_AFTER_COMMA",
+      "public_block: KEEP_R10_UNTRACKED_BLOCK",
+      "flow: {",
+      "  api_key:",
+      "    # note, comma inside comment",
+      "    UNTRACKED_R10_FLOW_AFTER_COMMENT, public_flow: KEEP_R10_UNTRACKED_FLOW",
+      "}",
+      "flow_wrap: {",
+      "  api_key: example",
+      "    UNTRACKED_R10_FLOW_WRAP_TAIL, public_wrap: KEEP_R10_UNTRACKED_WRAP",
+      "}",
+    ].join("\n") + "\n",
+  );
+
+  const fake = createFakePaseo();
+  const plugin = startPlugin({ paseo: fake.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const sub = plugin.subscribe(aiGenerateCommitSub, {
+      cwd: repo.cwd,
+      requestId: "req-r10-sanitize",
+      scope: "all",
+      amend: false,
+      providerId: "claude",
+      modelId: "claude-3.5-haiku",
+      includeUntrackedContent: true,
+    });
+    await sub.done;
+    const prompt = String(fake.calls[0]?.options.prompt ?? "");
+    for (const leaked of [
+      "TRACKED_R10_BLOCK_PART_1",
+      "TRACKED_R10_BLOCK_AFTER_COMMA",
+      "TRACKED_R10_FLOW_AFTER_COMMENT",
+      "TRACKED_R10_FLOW_WRAP_TAIL",
+      "TRACKED_R10_PLAIN_WRAP_TAIL",
+      "UNTRACKED_R10_BLOCK_PART_1",
+      "UNTRACKED_R10_BLOCK_AFTER_COMMA",
+      "UNTRACKED_R10_FLOW_AFTER_COMMENT",
+      "UNTRACKED_R10_FLOW_WRAP_TAIL",
+    ]) {
+      assert.equal(prompt.includes(leaked), false, `expected ${leaked} to stay out of outbound prompt`);
+    }
+    for (const kept of [
+      "KEEP_R10_TRACKED_BLOCK",
+      "KEEP_R10_TRACKED_FLOW",
+      "KEEP_R10_TRACKED_WRAP",
+      "KEEP_R10_TRACKED_PLAIN",
+      "KEEP_R10_UNTRACKED_BLOCK",
+      "KEEP_R10_UNTRACKED_FLOW",
+      "KEEP_R10_UNTRACKED_WRAP",
+    ]) {
+      assert.ok(prompt.includes(kept), `expected adjacent public marker ${kept} to remain in prompt`);
+    }
+  } finally {
+    plugin.stop();
+  }
+
+  // 2. P1 #2: Advancing `HEAD` inside an untracked nested Git repository changes the Apply fingerprint
+  //    (both with `includeUntrackedContent: true` and `false`, because Commit All stages its gitlink OID),
+  //    while a nested repo whose `.git` cannot be read cleanly fails closed with an empty fingerprint.
+  const nestedParent = repository(t);
+  nestedParent.write("root.txt", "root v1\n");
+  nestedParent.commit("init parent");
+
+  const nestedDir = join(nestedParent.cwd, "packages", "nested");
+  mkdirSync(nestedDir, { recursive: true });
+  gitIn(nestedDir, ["init", "--quiet", "--initial-branch=main"]);
+  const nestedRepo = repoAt(nestedDir);
+  nestedRepo.write("index.ts", "export const v = 1;\n");
+  nestedRepo.commit("nested v1");
+
+  const fakeNested = createFakePaseo();
+  const pNested = startPlugin({ paseo: fakeNested.paseo, aiSandboxParentDir: tempSandboxParent(t) });
+  try {
+    const ctx1 = await pNested.call(aiCommitContextRpc, {
+      cwd: nestedParent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+    const ctxOptOut1 = await pNested.call(aiCommitContextRpc, {
+      cwd: nestedParent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.ok(ctx1.fingerprint.length > 0);
+    assert.ok(ctxOptOut1.fingerprint.length > 0);
+
+    // Advance HEAD inside the nested repo (Commit All would now stage a different gitlink SHA).
+    nestedRepo.write("index.ts", "export const v = 2;\n");
+    nestedRepo.commit("nested v2");
+
+    const ctx2 = await pNested.call(aiCommitContextRpc, {
+      cwd: nestedParent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+    const ctxOptOut2 = await pNested.call(aiCommitContextRpc, {
+      cwd: nestedParent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: false,
+    });
+    assert.ok(ctx2.fingerprint.length > 0);
+    assert.ok(ctxOptOut2.fingerprint.length > 0);
+    assert.notEqual(ctx2.fingerprint, ctx1.fingerprint, "advancing untracked nested repo HEAD must invalidate Apply fingerprint");
+    assert.notEqual(
+      ctxOptOut2.fingerprint,
+      ctxOptOut1.fingerprint,
+      "advancing untracked nested repo HEAD must invalidate Apply fingerprint even when untracked file content is opted out",
+    );
+
+    // Corrupt `.git/config` inside the nested repo so Git refuses to resolve its HEAD -> fail closed (`""`).
+    writeFileSync(join(nestedDir, ".git", "config"), "[core\n", "utf8");
+    const ctxCorrupt = await pNested.call(aiCommitContextRpc, {
+      cwd: nestedParent.cwd,
+      scope: "all",
+      amend: false,
+      includeUntrackedContent: true,
+    });
+    assert.equal(ctxCorrupt.fingerprint, "", "unreadable/corrupt nested repo `.git` must fail closed with empty fingerprint");
+  } finally {
+    pNested.stop();
   }
 });

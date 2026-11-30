@@ -387,6 +387,88 @@ test("redactContent masks JSON/YAML credentials, PEM keys, and JWTs while keepin
   assert.ok(tsOut.includes("password: ctx.password,"));
   assert.ok(tsOut.includes("secret: loadSecret();"));
   assert.equal(tsOut.includes("TS_QUOTED_SECRET_999"), false);
+
+  // Round 10 P0 #1: YAML flow mapping with intervening `# comment, with comma }` before delayed value, plus
+  // wrapped passphrases whose first line looks like a placeholder (`example`) in both flow and block-plain contexts.
+  const flowCommentAndDeferredPlaceholder = [
+    "flow: {",
+    "  api_key:",
+    "    # rotated, keep private }",
+    "    FLOW_SECRET_AFTER_COMMENT_COMMA, public_flow_comment: KEEP_AFTER_COMMENT",
+    "}",
+    "flow_wrap: {",
+    "  api_key: example",
+    "    WRAPPED_FLOW_SECRET_TAIL, public_flow_wrap: KEEP_FLOW_WRAP",
+    "}",
+    "service:",
+    "  password: example",
+    "    WRAPPED_PLAIN_SECRET_TAIL",
+    "  public_plain_wrap: KEEP_PLAIN_WRAP",
+    "placeholder_ok:",
+    "  password: example",
+    "  # reminder comment",
+    "  public_after_placeholder: KEEP_AFTER_PLACEHOLDER",
+  ].join("\n");
+  const r10FlowOut = redactContent(flowCommentAndDeferredPlaceholder, { mode: "config" });
+  for (const leaked of [
+    "FLOW_SECRET_AFTER_COMMENT_COMMA",
+    "WRAPPED_FLOW_SECRET_TAIL",
+    "WRAPPED_PLAIN_SECRET_TAIL",
+  ]) {
+    assert.equal(r10FlowOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${r10FlowOut}`);
+  }
+  // Single-line placeholder stays preserved; wrapped `example` lines are redacted.
+  assert.ok(r10FlowOut.includes("placeholder_ok:\n  password: example\n  # reminder comment"));
+  assert.ok(r10FlowOut.includes("api_key: ***\n    ***, public_flow_wrap: KEEP_FLOW_WRAP"));
+  assert.ok(r10FlowOut.includes("service:\n  password: ***\n    ***"));
+  assert.ok(r10FlowOut.includes("# rotated, keep private }"));
+  assert.ok(r10FlowOut.includes("public_flow_comment: KEEP_AFTER_COMMENT"));
+  assert.ok(r10FlowOut.includes("public_plain_wrap: KEEP_PLAIN_WRAP"));
+  assert.ok(r10FlowOut.includes("public_after_placeholder: KEEP_AFTER_PLACEHOLDER"));
+  assert.equal(redactContent(r10FlowOut, { mode: "config" }), r10FlowOut, "Round 10 flow/placeholder redaction must be idempotent");
+
+  // Round 10 P0 #2: Public YAML block scalars (`description: |`, `- |`) containing literal `{`/`[` never corrupt
+  // `flowDepth` for subsequent `client_secret: |-` or plain secret scalars, while embedded secrets inside public
+  // blocks (e.g. `config: |`) are still redacted.
+  const publicBlockBeforeSecret = [
+    "description: |",
+    "  example json {",
+    "  still literal prose",
+    "client_secret: |-",
+    "  BLOCK_SECRET_PART_1, BLOCK_SECRET_AFTER_COMMA",
+    "public_after_block: KEEP_AFTER_BLOCK",
+    "notes:",
+    "  - |",
+    "    example array [",
+    "password: PLAIN_SECRET_BEFORE_COMMA, PLAIN_SECRET_AFTER_COMMA",
+    "config: |",
+    '  api_key: "EMBEDDED_BLOCK_SECRET_999"',
+    "public_final: KEEP_FINAL",
+  ].join("\n");
+  const r10BlockOut = redactContent(publicBlockBeforeSecret, { mode: "config" });
+  for (const leaked of [
+    "BLOCK_SECRET_PART_1",
+    "BLOCK_SECRET_AFTER_COMMA",
+    "PLAIN_SECRET_BEFORE_COMMA",
+    "PLAIN_SECRET_AFTER_COMMA",
+    "EMBEDDED_BLOCK_SECRET_999",
+  ]) {
+    assert.equal(r10BlockOut.includes(leaked), false, `expected ${leaked} to be redacted in:\n${r10BlockOut}`);
+  }
+  assert.ok(r10BlockOut.includes("public_after_block: KEEP_AFTER_BLOCK"));
+  assert.ok(r10BlockOut.includes("public_final: KEEP_FINAL"));
+  assert.equal(redactContent(r10BlockOut, { mode: "config" }), r10BlockOut, "Round 10 public block redaction must be idempotent");
+
+  // Round 10 P1 #1: Compact single-line JSON arrays with thousands of secret keys stay strictly linear O(N).
+  const compactNullJson = `[${Array.from({ length: 5_000 }, () => '{"api_key":null}').join(",")}]`;
+  const compactSecretJson = `[${Array.from({ length: 2_500 }, (_, i) => `{"api_key":"secret_val_${i}_xxxx"}`).join(",")}]`;
+  const tCompact = Date.now();
+  const nullOut = redactContent(compactNullJson, { mode: "config" });
+  const secretOut = redactContent(compactSecretJson, { mode: "config" });
+  assert.ok(Date.now() - tCompact < 1_000, "compact JSON array redaction must stay strictly linear O(line.length)");
+  assert.equal(nullOut, compactNullJson);
+  assert.equal(secretOut.includes("secret_val_"), false);
+  assert.ok(secretOut.includes('"api_key":"***"'));
 });
 
 test("buildCommitPrompt bounds manifest entries and total user prompt length", () => {
