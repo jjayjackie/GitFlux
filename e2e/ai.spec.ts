@@ -34,7 +34,7 @@ test("ai: generates from staged changes, switches scope to all, and guards manua
 
   await page.getByTestId("ag-ai-generate").click();
   await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
-  await expect(page.getByTestId("ag-ai-suggestion-model")).toContainText("gpt-5-mini");
+  await expect(page.getByTestId("ag-ai-suggestion-model")).toContainText("claude-3.5-haiku");
   await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("staged");
   await page.screenshot({ path: join(SCREENSHOTS, "flow-ai-suggestion.png") });
 
@@ -150,6 +150,121 @@ test("ai: checks content fingerprint before applying and confirms when diff chan
   await expect(page.getByTestId("ag-ai-stale-confirm")).toBeVisible();
   await page.getByTestId("ag-ai-stale-confirm-confirm").click();
   await expect(page.getByTestId("ag-commit-message")).toHaveValue(/feat\(app\): update staged changes/);
+  expect(problems).toEqual([]);
+});
+
+test("ai: preserves text typed during apply validation by prompting before replacing", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-concurrent-type");
+
+  const warm = page.waitForResponse((res) => res.url().includes("/rpc/e2e-ai-concurrent-type/git.ai.commit-context"));
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await warm;
+
+  let markInFlight!: () => void;
+  const inFlight = new Promise<void>((resolve) => {
+    markInFlight = resolve;
+  });
+  let releaseRefetch!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseRefetch = resolve;
+  });
+  let holdOnce = true;
+  await page.route("**/rpc/e2e-ai-concurrent-type/git.ai.commit-context", async (route) => {
+    if (holdOnce) {
+      holdOnce = false;
+      markInFlight();
+      await gate;
+    }
+    await route.continue();
+  });
+
+  await page.getByTestId("ag-ai-apply").click();
+  await inFlight;
+  await page.getByTestId("ag-commit-message").fill("typed during validation");
+  releaseRefetch();
+
+  await expect(page.getByTestId("ag-ai-replace-confirm")).toBeVisible();
+  await page.getByTestId("ag-ai-replace-confirm-cancel").click();
+  await expect(page.getByTestId("ag-ai-replace-confirm")).toHaveCount(0);
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue("typed during validation");
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+
+  await page.getByTestId("ag-ai-apply").click();
+  await expect(page.getByTestId("ag-ai-replace-confirm")).toBeVisible();
+  await page.getByTestId("ag-ai-replace-confirm-confirm").click();
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue(/feat\(app\): update staged changes/);
+  expect(problems).toEqual([]);
+});
+
+test("ai: confirms before applying when context validation fails despite cached fingerprint", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-apply-error");
+
+  const warm = page.waitForResponse((res) => res.url().includes("/rpc/e2e-ai-apply-error/git.ai.commit-context"));
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await warm;
+
+  await page.route("**/rpc/e2e-ai-apply-error/git.ai.commit-context", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: false, message: "[[gitflux:UNKNOWN]]simulated context check failure[[/gitflux]]" }),
+    });
+  });
+
+  await page.getByTestId("ag-ai-apply").click();
+  await expect(page.getByTestId("ag-ai-stale-confirm")).toBeVisible();
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue("");
+  await page.getByTestId("ag-ai-stale-confirm-cancel").click();
+  await expect(page.getByTestId("ag-ai-stale-confirm")).toHaveCount(0);
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+
+  await page.getByTestId("ag-ai-apply").click();
+  await expect(page.getByTestId("ag-ai-stale-confirm")).toBeVisible();
+  await page.getByTestId("ag-ai-stale-confirm-confirm").click();
+  await expect(page.getByTestId("ag-commit-message")).toHaveValue(/feat\(app\): update staged changes/);
+  expect(problems).toEqual([]);
+});
+
+test("ai: probes authoritative auto scope when status is truncated with no staged prefix entries", async ({ page }) => {
+  const problems = watchProblems(page);
+  const contextScopes: string[] = [];
+  const generateScopes: string[] = [];
+
+  page.on("request", (req) => {
+    if (req.url().includes("/rpc/e2e-ai-truncated-auto/git.ai.commit-context")) {
+      const payload = req.postDataJSON() as { scope?: string } | null;
+      if (payload?.scope) contextScopes.push(payload.scope);
+    } else if (req.url().includes("/sub/e2e-ai-truncated-auto/git.ai.generate-commit")) {
+      const payload = req.postDataJSON() as { scope?: string } | null;
+      if (payload?.scope) generateScopes.push(payload.scope);
+    }
+  });
+
+  await page.route("**/rpc/e2e-ai-truncated-auto/git.repo.status", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { ok: boolean; value?: Record<string, unknown> };
+    if (body.ok && body.value) {
+      body.value.cutAt = 10_000;
+      body.value.staged = [];
+      if (!Array.isArray(body.value.changes) || body.value.changes.length === 0) {
+        body.value.changes = [{ path: "README.md", status: "M" }];
+      }
+    }
+    await route.fulfill({ response, body: JSON.stringify(body) });
+  });
+
+  await openAi(page, "e2e-ai-truncated-auto");
+  await expect(page.getByTestId("ag-ai-scope")).toContainText(/Staged · [1-9]/);
+  expect(contextScopes).toContain("auto");
+
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion")).toBeVisible();
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("staged");
+  expect(generateScopes).toEqual(["staged"]);
   expect(problems).toEqual([]);
 });
 

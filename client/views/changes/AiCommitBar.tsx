@@ -36,6 +36,7 @@ import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { isMac, isWeb } from "../../web.ts";
 import { resolveUiScope, scopeFileCount, shortModelLabel, statusChangeSignature } from "./aiScope.ts";
+import type { EffectiveUiScope } from "./aiScope.ts";
 import { AiSettingsDialog } from "./AiSettingsDialog.tsx";
 import { registerAiGenerator } from "./commitRequests.ts";
 
@@ -97,6 +98,14 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const [aiError, setAiError] = useState<unknown>(null);
   const [checkingApply, setCheckingApply] = useState(false);
   const lastApplied = useRef<string | null>(null);
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
+  const latestTemplateRef = useRef(status.template);
+  latestTemplateRef.current = status.template;
+  const activeSuggestionRef = useRef(suggestion);
+  activeSuggestionRef.current = suggestion;
+  const currentCwdRef = useRef(cwd);
+  currentCwdRef.current = cwd;
 
   // Clear stale error/suggestion when switching repository.
   useEffect(() => {
@@ -106,9 +115,45 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     lastApplied.current = null;
   }, [cwd]);
 
-  const resolvedUiScope = useMemo(() => resolveUiScope(activeScope, status), [activeScope, status]);
-  const targetCount = useMemo(() => scopeFileCount(resolvedUiScope, status), [resolvedUiScope, status]);
+  // When git status was truncated at STATUS_LIMIT and no staged files appeared in the prefix, the UI cannot tell
+  // whether staged changes exist beyond the cutoff. Query the daemon's authoritative index check instead of letting
+  // Auto fall back to explicit "all" and override the server's staged-first rule.
+  const needsTruncatedProbe =
+    (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
+
+  const truncatedProbe = useGitQuery(
+    aiCommitContextRpc,
+    needsTruncatedProbe && ready
+      ? {
+          cwd,
+          scope: activeScope,
+          amend: false,
+          includeUntrackedContent: ai.includeUntrackedContent,
+        }
+      : null,
+    { staleTime: 5_000 },
+  );
+
+  const probeScope: EffectiveUiScope | null = useMemo(() => {
+    if (!needsTruncatedProbe || !truncatedProbe.data) return null;
+    return truncatedProbe.data.resolvedScope === "amend" ? "staged" : truncatedProbe.data.resolvedScope;
+  }, [needsTruncatedProbe, truncatedProbe.data]);
+
+  const checkingScope = host.online && ready && needsTruncatedProbe && !truncatedProbe.data && !truncatedProbe.isError;
+  const probeFailed = needsTruncatedProbe && !truncatedProbe.data && truncatedProbe.isError;
+
+  const resolvedUiScope = useMemo(
+    () => probeScope ?? resolveUiScope(activeScope, status),
+    [probeScope, activeScope, status],
+  );
+  const targetCount = useMemo(
+    () => (needsTruncatedProbe && truncatedProbe.data ? truncatedProbe.data.totalFiles : scopeFileCount(resolvedUiScope, status)),
+    [needsTruncatedProbe, truncatedProbe.data, resolvedUiScope, status],
+  );
+  const submitScope: AiCommitScope = probeFailed ? activeScope : resolvedUiScope;
   const currentSignature = useMemo(() => statusChangeSignature(status), [status]);
+  const currentSignatureRef = useRef(currentSignature);
+  currentSignatureRef.current = currentSignature;
 
   const liveContext = useGitQuery(
     aiCommitContextRpc,
@@ -134,9 +179,11 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       ? t("commit.ai.loadingSettings")
       : busy
         ? t("host.busyOther")
-        : targetCount === 0
-          ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
-          : null;
+        : checkingScope
+          ? t("commit.ai.checkingScope")
+          : !probeFailed && targetCount === 0
+            ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
+            : null;
   const canGenerate = !running && disabledReason === null;
 
   const startGenerate = useCallback(() => {
@@ -149,8 +196,9 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       requestId: newRequestId(),
       workspaceId,
       // Send the exact effective scope displayed on the pill so clearing the index after clicking "Staged"
-      // never silently expands an "auto" request to the entire working tree.
-      scope: resolvedUiScope,
+      // never silently expands an "auto" request to the entire working tree. When truncated-status probing
+      // failed, fall back to activeScope ("auto"/"staged") so the daemon still probes the index authoritatively.
+      scope: submitScope,
       amend: false,
       providerId: ai.providerId || undefined,
       modelId: ai.modelId || undefined,
@@ -162,7 +210,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       draftMessage: draft.trim() ? draft : undefined,
       includeUntrackedContent: ai.includeUntrackedContent,
     });
-  }, [canGenerate, cwd, workspaceId, resolvedUiScope, ai, locale, draft]);
+  }, [canGenerate, cwd, workspaceId, submitScope, ai, locale, draft]);
 
   const cancelGenerate = useCallback(() => {
     setActiveRequest(null);
@@ -205,32 +253,50 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   }, []);
 
   const applySuggestion = async () => {
-    if (!suggestion || checkingApply) return;
+    const target = activeSuggestionRef.current;
+    const targetCwd = currentCwdRef.current;
+    if (!target || checkingApply) return;
     setCheckingApply(true);
-    let stale = suggestion.statusSignature !== currentSignature;
+    let stale = target.statusSignature !== currentSignatureRef.current;
+    let verifyFailed = false;
     try {
       if (!stale) {
-        const latest = await liveContext.refetch();
-        if (latest.data && latest.data.fingerprint !== suggestion.fingerprint) {
-          stale = true;
+        if (!host.online || !ready) {
+          verifyFailed = true;
+        } else {
+          const latest = await liveContext.refetch({ throwOnError: true });
+          if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+          if (latest.isError || latest.error !== null || !latest.data) {
+            verifyFailed = true;
+          } else if (latest.data.fingerprint !== target.fingerprint || target.statusSignature !== currentSignatureRef.current) {
+            stale = true;
+          }
         }
       }
+    } catch {
+      if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+      verifyFailed = true;
     } finally {
       setCheckingApply(false);
     }
-    if (stale) {
+    if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
+    if (verifyFailed || stale) {
       const ok = await dialogs.confirm({
-        title: t("commit.ai.staleApply.title"),
-        body: t("commit.ai.staleApply.body"),
-        confirmLabel: t("commit.ai.staleApply.confirm"),
+        title: verifyFailed ? t("commit.ai.staleUnknown.title") : t("commit.ai.staleApply.title"),
+        body: verifyFailed ? t("commit.ai.staleUnknown.body") : t("commit.ai.staleApply.body"),
+        confirmLabel: verifyFailed ? t("commit.ai.staleUnknown.confirm") : t("commit.ai.staleApply.confirm"),
         testID: "ag-ai-stale-confirm",
       });
       if (!ok) return;
+      if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
     }
-    const currentDraft = draft.trim();
+    // Read the live draft ref after every async validation/dialog await so text typed while checks were in flight
+    // is never silently overwritten.
+    const currentDraft = latestDraftRef.current.trim();
+    const currentTemplate = latestTemplateRef.current.trim();
     const isUntouched =
       currentDraft === "" ||
-      currentDraft === status.template.trim() ||
+      currentDraft === currentTemplate ||
       (lastApplied.current !== null && currentDraft === lastApplied.current.trim());
     if (!isUntouched) {
       const ok = await dialogs.confirm({
@@ -240,23 +306,28 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         testID: "ag-ai-replace-confirm",
       });
       if (!ok) return;
+      if (activeSuggestionRef.current !== target || currentCwdRef.current !== targetCwd) return;
     }
-    lastApplied.current = suggestion.message;
-    onApplyMessage(suggestion.message);
+    lastApplied.current = target.message;
+    onApplyMessage(target.message);
     setSuggestion(null);
   };
+
+  const effectiveStagedCount = needsTruncatedProbe && truncatedProbe.data ? truncatedProbe.data.stagedCount : stagedCount;
+  const effectiveAutoCount =
+    needsTruncatedProbe && truncatedProbe.data ? truncatedProbe.data.totalFiles : stagedCount > 0 ? stagedCount : allCount;
 
   const scopeMenuItems = (): MenuItem[] => [
     {
       id: "auto",
-      label: t("commit.ai.scopeMenu.auto", { count: stagedCount > 0 ? stagedCount : allCount }),
+      label: t("commit.ai.scopeMenu.auto", { count: effectiveAutoCount }),
       checked: activeScope === "auto",
       onPress: () => setScopeOverride("auto"),
       testID: "ag-ai-scope-auto",
     },
     {
       id: "staged",
-      label: t("commit.ai.scopeMenu.staged", { count: stagedCount }),
+      label: t("commit.ai.scopeMenu.staged", { count: effectiveStagedCount }),
       checked: activeScope === "staged",
       onPress: () => setScopeOverride("staged"),
       testID: "ag-ai-scope-staged",
@@ -290,7 +361,13 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         ? t("commit.ai.generateHintChord", { chord: chordText })
         : t("commit.ai.generateHint");
 
-  const scopePillText = tx(`commit.ai.scopePill.${resolvedUiScope}`, { count: targetCount });
+  const scopePillText = checkingScope
+    ? t("commit.ai.scopePill.checking")
+    : needsTruncatedProbe && !truncatedProbe.data
+      ? activeScope === "staged"
+        ? t("commit.ai.scopePill.stagedUnknown")
+        : t("commit.ai.scopePill.auto")
+      : tx(`commit.ai.scopePill.${resolvedUiScope}`, { count: targetCount });
   const scopeHint = useHint(t("commit.ai.scopeHint"));
 
   if (!ai.enabled) return null;

@@ -781,6 +781,7 @@
       "sensitiveSkipped_other": "已跳过 {{count}} 个敏感文件",
       "staleWarning": "生成后工作区发生了变化，建议检查或重新生成。",
       "loadingSettings": "正在加载 AI 设置…",
+      "checkingScope": "正在检查暂存区更改…",
       "scopeHint": "选择 AI 读取的更改范围（暂存区 / 工作区）",
       "generateHint": "使用 Paseo AI 生成提交信息",
       "generateHintChord": "使用 Paseo AI 生成提交信息（{{chord}}）",
@@ -802,7 +803,10 @@
       "scopePill": {
         "staged": "暂存区 · {{count}}",
         "all": "全部 · {{count}}",
-        "unstaged": "未暂存 · {{count}}"
+        "unstaged": "未暂存 · {{count}}",
+        "checking": "检查中…",
+        "auto": "自动",
+        "stagedUnknown": "暂存区"
       },
       "scopeBadge": {
         "staged": "暂存区 · {{count}}",
@@ -823,6 +827,11 @@
       "staleApply": {
         "title": "采用可能过时的建议？",
         "body": "生成此提交信息后，所选范围的差异内容已发生变化。仍要采用，还是取消并重新生成？",
+        "confirm": "仍要采用"
+      },
+      "staleUnknown": {
+        "title": "无法校验当前更改状态",
+        "body": "GitFlux 无法重新校验生成后工作区差异是否发生变化。仍要采用这条提交信息吗？",
         "confirm": "仍要采用"
       },
       "dialog": {
