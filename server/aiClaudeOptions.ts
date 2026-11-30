@@ -26,11 +26,11 @@ export const CLAUDE_DISALLOWED_TOOLS: readonly string[] = [
 
 export const CLAUDE_DENY_RULES: readonly string[] = ["*", ...CLAUDE_DISALLOWED_TOOLS];
 
-export interface ClaudeCommitProviderOptions {
+export type ClaudeCommitProviderOptions = {
   allowedTools: string[];
   disallowedTools: string[];
   extraArgs: Record<string, string | null>;
-}
+};
 
 /**
  * Builds strict Paseo 0.18.1 `ClaudeProviderOptionsSchema`-validated options that:

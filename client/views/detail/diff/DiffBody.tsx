@@ -10,7 +10,7 @@
 // and the parent can step from change to change (`navigator`, `onPosition`). VS Code's behaviour it copies is named
 // where it is used. Copyright (c) Microsoft Corporation for what is VS Code's: https://github.com/microsoft/vscode/blob/1.142.0/LICENSE.txt
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MutableRefObject, ReactNode } from "react";
 import { FlatList, PanResponder, Pressable, ScrollView, View } from "react-native";
 import type { CellRendererProps, PressableStateCallbackType, TextStyle, ViewStyle } from "react-native";
@@ -369,12 +369,6 @@ function CellBox({ item, style, ...props }: CellRendererProps<Item>) {
 }
 
 /**
- * An icon drawn again only when what it shows changes. Inline SVG drawn again is a new element, and a press that ends on
- * another element than it began on is no click: a button whose icon is drawn again as it is pressed would not work.
- */
-const StableGlyph = memo(Glyph);
-
-/**
  * A folded region, drawn as VS Code draws it across each version: an icon that opens it all, how many lines it hides,
  * which a double click also opens, and edges that, clicked, bring back 20 lines next to them, or, dragged, as many as
  * the pointer passes (hideUnchangedRegionsFeature.ts: CollapsedCodeOverlayWidget).
@@ -422,9 +416,9 @@ function HiddenLines({
             // In the link colour under the pointer (style.css). Both colours stay drawn, the one shown changes: an icon
             // drawn again as the pointer comes onto it could be a new element by the time it is pressed.
             <View>
-              <StableGlyph icon={codicon.unfold} size={16} color={c.foreground} />
+              <Glyph icon={codicon.unfold} size={16} color={c.foreground} />
               <View style={{ position: "absolute", top: 0, left: 0, opacity: hovered ? 1 : 0 }}>
-                <StableGlyph icon={codicon.unfold} size={16} color={c.accent} />
+                <Glyph icon={codicon.unfold} size={16} color={c.accent} />
               </View>
             </View>
           )}
@@ -550,7 +544,7 @@ function Indicator({ kind, onFold, width, code }: { kind: "same" | "remove" | "a
     return (
       <View style={{ width, height: code.lineHeight, justifyContent: "center" }}>
         <BarButton hint={t("diff.foldUnchanged")} onPress={onFold}>
-          {() => <StableGlyph icon={codicon.fold} size={Math.min(16, width)} color={th.c.foregroundMuted} />}
+          {() => <Glyph icon={codicon.fold} size={Math.min(16, width)} color={th.c.foregroundMuted} />}
         </BarButton>
       </View>
     );

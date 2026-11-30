@@ -393,15 +393,17 @@ test("ai: shows provider eligibility and disables unsupported providers in setti
   await expect(page.getByTestId("ag-ai-dialog-provider-opencode")).toHaveAttribute("aria-disabled", "true");
   await expect(page.getByTestId("ag-ai-dialog-eligibility-note")).toBeVisible();
 
-  // Typing an ineligible provider ID shows its warning banner and disables saving.
+  // Typing an ineligible provider ID shows its warning banner and blocks saving (clicking Save leaves the dialog open).
   await page.getByTestId("ag-ai-dialog-provider-input").fill("opencode");
   await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toBeVisible();
-  await expect(page.getByTestId("ag-ai-settings-dialog-submit")).toHaveAttribute("aria-disabled", "true");
+  await page.getByTestId("ag-ai-settings-dialog-submit").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toBeVisible();
 
-  // Switching back to an eligible provider re-enables saving.
+  // Switching back to an eligible provider clears the warning and allows saving.
   await page.getByTestId("ag-ai-dialog-provider-claude").click();
   await expect(page.getByTestId("ag-ai-dialog-provider-ineligible")).toHaveCount(0);
-  await expect(page.getByTestId("ag-ai-settings-dialog-submit")).not.toHaveAttribute("aria-disabled", "true");
+  await page.getByTestId("ag-ai-settings-dialog-submit").click();
+  await expect(page.getByTestId("ag-ai-settings-dialog")).toHaveCount(0);
   expect(problems).toEqual([]);
 });
 

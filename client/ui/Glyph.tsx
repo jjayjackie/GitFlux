@@ -12,6 +12,7 @@
 // FileDiff, Archive, Tag, Cloud, Folder, File, Lock, ArrowUp, ArrowDown, Keyboard.
 
 import { Icon } from "@getpaseo/plugin/client/ui";
+import { memo } from "react";
 import type { Codicon } from "./codicons.ts";
 import { useTheme } from "./theme.ts";
 
@@ -26,8 +27,12 @@ export interface GlyphProps {
   color?: string;
 }
 
-export function Glyph({ icon, size, color }: GlyphProps) {
+/**
+ * Memoized so inline-SVG icons are not recreated on hover/press re-renders of a parent row or button (re-creating an
+ * inline SVG between mousedown and mouseup detaches the event target and swallows clicks on web).
+ */
+export const Glyph = memo(function Glyph({ icon, size, color }: GlyphProps) {
   const th = useTheme();
   const props = { size: size ?? th.icon, color: color ?? th.c.foregroundMuted };
   return typeof icon === "string" ? <Icon name={icon} {...props} /> : <Icon icon={icon} {...props} />;
-}
+});
