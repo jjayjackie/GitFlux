@@ -39,7 +39,7 @@ where it does not.
     </td>
     <td width="50%" valign="top">
       <h3>✏️ Precise staging &amp; AI commits</h3>
-      Stage, unstage or discard a file, a folder, a hunk or a single line. Commit, amend, sign off, commit &amp; push
+      Stage, unstage or discard a file, a folder, a multi-selection (<kbd>Ctrl</kbd>/<kbd>⌘</kbd> or <kbd>Shift</kbd>-click across files and folders), a hunk or a single line. Commit, amend, sign off, commit &amp; push
       or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by any enabled Paseo
       provider on the host (built-in, plugin such as Antigravity and Muse Code, or custom/derived providers with custom
       model IDs and thinking effort), scoped to staged or working-tree changes with custom prompt injection and
@@ -50,7 +50,9 @@ where it does not.
     <td valign="top">
       <h3>🌳 A commit graph that acts</h3>
       All branches or only the current one, incoming and outgoing changes, search by message, author, hash, path or
-      content. Cherry-pick, revert, reset, compare, and full menus on every branch and tag badge.
+      content, plus optional read-only CI status badges and runnable links for GitHub.com Actions (<code>gh</code>) and
+      GitLab.com pipelines (<code>glab</code>) reusing the host CLI's existing login. Cherry-pick, revert, reset, compare,
+      and full menus on every branch and tag badge.
     </td>
     <td valign="top">
       <h3>🔀 Rewrite history calmly</h3>
@@ -74,7 +76,8 @@ where it does not.
   <tr>
     <td valign="top">
       <h3>📱 Desktop to phone</h3>
-      A resizable three-column layout that folds into tabs on a narrow screen. Light and dark themes follow Paseo.
+      A resizable three-column layout that folds into tabs on a narrow screen, while keeping Fetch, Pull, Push, Sync and
+      More visible in a compact two-row toolbar below 400 px. Light and dark themes follow Paseo.
     </td>
     <td valign="top">
       <h3>🌐 English and 简体中文</h3>
