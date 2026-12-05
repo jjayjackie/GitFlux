@@ -18,7 +18,7 @@ export function ciForge(remote: string): CiForge | null {
   }
   if (url.protocol !== "https:" && url.protocol !== "ssh:") return null;
   if (url.password || (url.protocol === "https:" && url.username) || url.search || url.hash || url.port) return null;
-  const host = url.hostname;
+  const host = url.hostname.toLowerCase();
   if (host !== "github.com" && host !== "gitlab.com") return null;
   const parts = url.pathname.replace(/^\//, "").replace(/\/$/, "").replace(/\.git$/, "").split("/");
   if (parts.length < 2 || (host === "github.com" && parts.length !== 2)) return null;

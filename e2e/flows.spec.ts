@@ -83,7 +83,7 @@ test("changes: Ctrl/Shift multi-select shows batch bar and narrow toolbar keeps 
   await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "280" }).toString()}`);
   const sidebar = page.getByTestId("preview-panel");
   for (const id of ["ag-toolbar-fetch", "ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-sync", "ag-toolbar-more"]) {
-    await expect(sidebar.getByTestId(id)).toBeVisible();
+    await expect(sidebar.locator(`[role="button"][data-testid="${id}"]`)).toBeVisible();
   }
 
   const readme = sidebar.getByTestId("ag-changes-unstaged-file-README.md");
