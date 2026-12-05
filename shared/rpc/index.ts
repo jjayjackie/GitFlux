@@ -13,6 +13,7 @@ import {
   changesStageRpc,
   changesUnstageRpc,
 } from "./changes.ts";
+import { ciStatusRpc } from "./ci.ts";
 import { commitCherryPickRpc, commitCreateRpc, commitRevertRpc } from "./commit.ts";
 import { conflictResolveRpc, conflictSidesRpc } from "./conflict.ts";
 import { diffFileRpc } from "./diff.ts";
@@ -41,6 +42,7 @@ import { worktreeAddRpc, worktreeListRpc, worktreePruneRpc, worktreeRemoveRpc } 
 export * from "./ai.ts";
 export * from "./branch.ts";
 export * from "./changes.ts";
+export * from "./ci.ts";
 export * from "./commit.ts";
 export * from "./common.ts";
 export * from "./conflict.ts";
@@ -82,6 +84,7 @@ export const ALL_RPCS = [
   historyCompareRpc,
   historyFileRpc,
   historyBlameRpc,
+  ciStatusRpc,
   branchListRpc,
   branchCreateRpc,
   branchCheckoutRpc,

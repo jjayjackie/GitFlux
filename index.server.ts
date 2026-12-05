@@ -11,6 +11,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import * as ai from "./server/ai.ts";
 import * as branch from "./server/branch.ts";
 import * as changes from "./server/changes.ts";
+import * as ci from "./server/ci.ts";
 import * as commit from "./server/commit.ts";
 import * as conflict from "./server/conflict.ts";
 import { createDeps, type DepsOverrides } from "./server/core/handler.ts";
@@ -29,7 +30,7 @@ import * as worktree from "./server/worktree.ts";
 import { aiSettings, safetySettings, viewSettings } from "./shared/settings.ts";
 
 /** Every domain, in architecture §4's order. */
-const DOMAINS = [repo, changes, conflict, operation, commit, history, branch, rebase, remote, tag, stash, worktree, submodule, diff, safety, ai];
+const DOMAINS = [repo, changes, conflict, operation, commit, history, ci, branch, rebase, remote, tag, stash, worktree, submodule, diff, safety, ai];
 
 export function createContribution(overrides: Omit<DepsOverrides, "policy" | "aiSettings"> = {}) {
   return function contribute(server: PluginServerContext) {

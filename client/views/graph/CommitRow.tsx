@@ -6,13 +6,14 @@
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 import type { GestureResponderEvent, PressableStateCallbackType, View as NativeView } from "react-native";
+import type { CiStatus } from "../../../shared/rpc/ci.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useHoverCard } from "../../ui/floating/HoverCard.tsx";
 import type { MenuItems } from "../../ui/floating/Menu.tsx";
 import { MoreButton, useContextMenu } from "../../ui/floating/Menu.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { CommitCard } from "./CommitCard.tsx";
+import { CiBadge, CommitCard } from "./CommitCard.tsx";
 import type { Rail } from "./lanes.ts";
 import type { Followed } from "./model.ts";
 import { shortHash } from "./model.ts";
@@ -32,6 +33,7 @@ export interface CommitRowProps {
   head: boolean;
   followed: Followed;
   current: string | null;
+  ci?: CiStatus;
   /** The narrow layout: no author or hash column. */
   narrow: boolean;
   time: string;
@@ -43,14 +45,14 @@ export interface CommitRowProps {
 /** Badges a row shows before "+N". */
 const ROW_BADGES = 3;
 
-export function CommitRow({ cwd, row, rail, selected, head, followed, current, narrow, time, onPress, menu }: CommitRowProps) {
+export function CommitRow({ cwd, row, rail, selected, head, followed, current, ci, narrow, time, onPress, menu }: CommitRowProps) {
   const th = useTheme();
   const { t } = useT();
   const [hovered, setHovered] = useState(false);
   const pending = row.pending ?? null;
   const contextMenu = useContextMenu(menu, { disabled: pending !== null });
   const lane = rail?.col ?? 0;
-  const card = useHoverCard(() => <CommitCard cwd={cwd} commit={row} lane={lane} followed={followed} current={current} />);
+  const card = useHoverCard(() => <CommitCard cwd={cwd} commit={row} lane={lane} followed={followed} current={current} ci={ci} />);
   const kind: DotKind = pending ? "pending" : head ? "head" : row.parents.length > 1 ? "merge" : "commit";
   const subject = pending ? (pending.kind === "incoming" ? t("graph.incoming") : t("graph.outgoing")) : row.subject;
   const label = pending
@@ -97,6 +99,7 @@ export function CommitRow({ cwd, row, rail, selected, head, followed, current, n
       <T lines={1} weight={head ? "600" : undefined} italic={pending !== null} tone={pending ? "muted" : "default"} style={{ flex: 1, minWidth: 80 }}>
         {subject}
       </T>
+      {!pending && ci && <CiBadge state={ci.state} />}
       {!narrow && (
         <T size={th.small} tone="muted" lines={1} style={{ maxWidth: 128, flexShrink: 1000 }}>
           {row.author}

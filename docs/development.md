@@ -52,7 +52,7 @@ index.client.tsx      registers the main panel (workspace and Explorer), the mai
 index.server.ts       registers the three settings documents and every RPC handler
 shared/               what both halves import: RPC contracts (shared/rpc/*), schemas, error codes, limits, settings
 server/core/          the guarded core: running git, deadlines, locks, validation, the safety policy, snapshots
-server/<domain>.ts    one file per RPC domain (repo, changes, conflict, operation, commit, history, branch, rebase,
+server/<domain>.ts    one file per RPC domain (repo, changes, conflict, operation, commit, history, ci, branch, rebase,
                       remote, tag, stash, worktree, submodule, diff, safety, ai); highlight.ts tokenises diffs
 client/ui/            the component kit, extension/folder file icons (fileIcons.ts), on Paseo's theme
 client/state/         queries and mutations per host, selection & detail back-stack, diff tab store, command bus, prefs

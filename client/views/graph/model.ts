@@ -5,6 +5,7 @@
 
 import { LOG_REFS_MAX } from "../../../shared/limits.ts";
 import type { Commit, Ref } from "../../../shared/schemas.ts";
+import type { PressMode } from "../../ui/pressMode.ts";
 import { width } from "./lanes.ts";
 import type { Rail } from "./lanes.ts";
 
@@ -102,21 +103,7 @@ export interface GraphSelection {
 
 export const EMPTY_SELECTION: GraphSelection = { keys: [], anchor: null };
 
-/** single: select only it; toggle: add or remove it (Ctrl or ⌘); range: from the anchor to it (Shift). */
-export type PressMode = "single" | "toggle" | "range";
-
-/**
- * What a press means, from the modifier keys of its event. React Native Web hands the DOM event over as `nativeEvent`;
- * native apps have no modifier keys, and anything unreadable counts as a plain press.
- */
-export function pressMode(event: unknown): PressMode {
-  const holder = event !== null && typeof event === "object" ? (event as { nativeEvent?: unknown }) : null;
-  const native = holder && holder.nativeEvent !== null && typeof holder.nativeEvent === "object" ? holder.nativeEvent : holder;
-  const flag = (name: string) => native !== null && typeof native === "object" && (native as Record<string, unknown>)[name] === true;
-  if (flag("shiftKey")) return "range";
-  if (flag("metaKey") || flag("ctrlKey")) return "toggle";
-  return "single";
-}
+export { pressMode, type PressMode } from "../../ui/pressMode.ts";
 
 /** The selection after a press on `key`. `order` is the rows' order (newest first); keys come back in that order. */
 export function select(selection: GraphSelection, order: readonly string[], key: string, mode: PressMode): GraphSelection {

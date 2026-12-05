@@ -33,8 +33,11 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
 ## Changes
 
 - **Files.** Conflicts, staged and unstaged files, each a tree of folders (or a flat list) with colour-coded
-  file-extension and semantic folder icons, each file's state and `+added −removed` counts. Stage, unstage and discard a
-  file, a folder or a whole group; open its diff, the file itself, its history or its blame; add it to `.gitignore`. A
+  file-extension and semantic folder icons, each file's state and `+added −removed` counts. Use **Ctrl/⌘-click** to
+  toggle and **Shift-click** to select a contiguous visible range across files and folders within a section (folder
+  chevrons control folding; press **Escape** or Clear to exit batch selection). Stage, unstage, discard, resolve or copy
+  paths for a single file, a folder, a deduplicated multi-selection (via the selection bar, inline buttons or context
+  menu) or a whole group; open a file's diff, the file itself, its history or its blame; add it to `.gitignore`. A
   filter narrows the lists.
 - **Discarding** asks first, listing the files (unless that confirmation is turned off in the settings). Untracked
   files go to the Trash; where the Trash cannot take them, the panel asks again before deleting them for good. Tracked
@@ -63,7 +66,9 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
 ## Toolbar
 
 The repository and its branch (press it to switch branch), the commits to pull and to push, and Fetch, Pull (merge,
-rebase or fast-forward only), Push (Publish for a branch with no upstream, choosing the remote) and Sync. Force push is
+rebase or fast-forward only), Push (Publish for a branch with no upstream, choosing the remote), Sync and `⋯`. Every
+action stays visible at all sidebar widths: below 400 px the controls move onto a compact second row (with wrapping)
+instead of collapsing into `⋯`. Force push is
 in Push's menu: always with lease, only when the host's settings allow it, never to a protected branch, and after a
 confirmation naming the remote branch it replaces. The operation running ("Pushing…") shows in place of its button.
 The selected repository is fetched in the background every few minutes when auto-fetch is on (a setting), paused while
@@ -100,7 +105,10 @@ One row per commit with its lanes, merges, branches, remote branches and tags, c
 current branch, its upstream and the branch it was made from). All branches, or only the current one with its upstream
 and base. When the branch and its upstream have parted, Incoming and Outgoing rows show what a pull would bring and a
 push would send. Search by message, author, hash, path or content; hide merges. Resting on a commit shows a card with
-its whole message. Ctrl/⌘-click and Shift-click select several commits.
+its whole message and, when the host has an authenticated `gh` (GitHub.com Actions) or `glab` (GitLab.com pipelines)
+CLI for the repository's remote, a compact CI status badge inline on the row plus clickable run links inside the hover
+card and commit detail view (reusing the CLI's own login with zero credentials passed through the plugin; omitted
+silently when unavailable or turned off via **Show CI status**). Ctrl/⌘-click and Shift-click select several commits.
 
 From a commit: check it out, create a branch or tag there, cherry-pick or revert it (several at once, with a mainline
 for a merge commit, optionally without committing or recording the origin), reset the current branch to it (soft,
@@ -144,8 +152,8 @@ Per host, in Paseo's settings under GitFlux:
 - **Safety**: allow force push, allow hard reset, allow force deletion, allow deleting on remotes (all off by default),
   safety snapshots (on), and the protected branches (`main`, `master`, `develop`, `release/*`).
 - **View**: diff display location (main Paseo workspace tab or classic inline panel), diff layout, word wrap, folding
-  unchanged regions, whitespace, syntax colours, code font size, graph scope, relative or absolute dates, auto-fetch and
-  its interval, and whether discarding asks first.
+  unchanged regions, whitespace, syntax colours, code font size, graph scope, **Show CI status** (default on), relative
+  or absolute dates, auto-fetch and its interval, and whether discarding asks first.
 - **AI Commit Message**: enable/disable AI bar, Paseo provider and catalog or custom model ID, thinking effort, default
   scope (`auto`, `staged`, `all`, `unstaged`), commit style, output language, custom prompt injection, and whether to
   include untracked file contents.

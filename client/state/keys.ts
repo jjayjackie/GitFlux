@@ -59,6 +59,7 @@ export const keys = {
   status: family("git.repo.status"),
   log: family("git.history.log"),
   commit: family("git.history.show"),
+  ciStatus: family("git.ci.status"),
   compare: family("git.history.compare"),
   fileHistory: family("git.history.file"),
   blame: family("git.history.blame"),

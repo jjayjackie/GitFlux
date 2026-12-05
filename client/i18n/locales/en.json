@@ -440,6 +440,10 @@
         "current": "The current branch",
         "all": "All branches"
       },
+      "showCiStatus": {
+        "label": "Show CI status",
+        "hint": "Show GitHub Actions and GitLab pipeline results for commits."
+      },
       "autoFetch": {
         "label": "Fetch automatically",
         "hint": "Fetch the selected repository in the background."
@@ -690,6 +694,14 @@
     "blame": "Blame",
     "copyPath": "Copy Path",
     "copyRelativePath": "Copy Relative Path",
+    "selection": {
+      "count_one": "{{count}} file selected",
+      "count_other": "{{count}} files selected",
+      "actions": "Selection Actions",
+      "clear": "Clear Selection",
+      "copyPaths": "Copy Absolute Paths",
+      "copyRelativePaths": "Copy Relative Paths"
+    },
     "addToGitignore": "Add to .gitignore",
     "ignored": "Added to .gitignore.",
     "tooMany": {
@@ -888,6 +900,19 @@
   },
   "graph": {
     "title": "Graph",
+    "ci": {
+      "runs": "CI Runs",
+      "run": "Run #{{id}}",
+      "openRun": "Open {{name}}",
+      "openFailed": "Could not open the CI run.",
+      "truncated": "Only the latest CI runs are shown.",
+      "state": {
+        "success": "CI passed",
+        "failure": "CI failed",
+        "pending": "CI in progress",
+        "neutral": "CI finished without a result"
+      }
+    },
     "search": "Search commits",
     "searchIn": "Search {{field}}",
     "field": {

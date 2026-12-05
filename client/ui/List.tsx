@@ -40,6 +40,7 @@ export interface ListProps<Item> {
   /** Every row's height; defaults to the theme's row height. */
   rowHeight?: number;
   selectedKey?: string | null;
+  selectedKeys?: ReadonlySet<string>;
   /** The row the keyboard is on (an index into `data`); the list scrolls to keep it in view. */
   focusIndex?: number | null;
   /** First load: a spinner in place of the rows. */
@@ -58,6 +59,7 @@ export interface ListProps<Item> {
   footer?: ReactElement;
   /** Re-render rows when this changes (something the rows show besides their item). */
   extraData?: unknown;
+  onViewableItemsChanged?: NativeFlatList<Item>["props"]["onViewableItemsChanged"];
   style?: StyleProp<ViewStyle>;
   accessibilityLabel?: string;
   testID?: string;
@@ -69,6 +71,7 @@ export function List<Item>({
   renderRow,
   rowHeight,
   selectedKey = null,
+  selectedKeys,
   focusIndex = null,
   loading,
   error,
@@ -80,6 +83,7 @@ export function List<Item>({
   header,
   footer: after,
   extraData,
+  onViewableItemsChanged,
   style,
   accessibilityLabel,
   testID,
@@ -118,10 +122,13 @@ export function List<Item>({
       ref={list}
       style={[{ flex: 1, minHeight: 0 }, style]}
       data={data}
-      extraData={[selectedKey, focusIndex, extraData]}
+      extraData={[selectedKey, selectedKeys, focusIndex, extraData]}
       keyExtractor={keyOf}
       getItemLayout={(_, index) => ({ length: height, offset: height * index, index })}
-      renderItem={({ item, index }) => renderRow(item, { index, selected: selectedKey !== null && keyOf(item, index) === selectedKey, focused: index === focusIndex })}
+      renderItem={({ item, index }) => {
+        const key = keyOf(item, index);
+        return renderRow(item, { index, selected: selectedKeys?.has(key) ?? key === selectedKey, focused: index === focusIndex });
+      }}
       ListHeaderComponent={header}
       ListFooterComponent={
         after ? (
@@ -137,6 +144,7 @@ export function List<Item>({
       initialNumToRender={45}
       maxToRenderPerBatch={45}
       windowSize={11}
+      onViewableItemsChanged={onViewableItemsChanged}
       keyboardShouldPersistTaps="handled"
       accessibilityLabel={accessibilityLabel}
       testID={testID}

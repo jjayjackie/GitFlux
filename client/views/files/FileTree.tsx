@@ -18,6 +18,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { View } from "react-native";
+import type { GestureResponderEvent } from "react-native";
 import type { FileChange } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useExpanded } from "../../state/view.ts";
@@ -26,6 +27,7 @@ import { FileIcon, FolderIcon } from "../../ui/FileIcon.tsx";
 import { MoreButton, useContextMenu } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
 import { useHint } from "../../ui/floating/Tooltip.tsx";
+import { pressMode, type PressMode } from "../../ui/pressMode.ts";
 import { Row } from "../../ui/Row.tsx";
 import { T, useToneColor } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
@@ -48,6 +50,11 @@ export interface FileTreeProps {
   folderActions?(files: readonly FileChange[], folder: string): ReactNode;
   /** Context-menu items for a file row (MenuItem of client/ui). */
   fileMenu?(file: FileChange): MenuItem[];
+  folderMenu?(files: readonly FileChange[], folder: string): MenuItem[];
+  multiSelect?: {
+    keys?: ReadonlySet<string>;
+    onSelect(key: string, mode: PressMode, visibleRows: readonly { key: string }[]): void;
+  };
   /** Shown when `files` is empty. */
   empty?: ReactNode;
   /** "tree" groups by folder (default); "list" is flat, the folder dimmed after the name. */
@@ -77,7 +84,7 @@ export function statusKey(file: Pick<FileChange, "status">): "modified" | "added
   }
 }
 
-export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActions, folderActions, fileMenu, empty, mode = "tree", testID }: FileTreeProps): ReactElement {
+export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActions, folderActions, fileMenu, folderMenu, multiSelect, empty, mode = "tree", testID }: FileTreeProps): ReactElement {
   const [folded, toggleFolded] = useExpanded(treeId);
   const nodes = useMemo(() => fileNodes(files, mode), [files, mode]);
   const allFolders = useMemo(() => folderKeys(nodes), [nodes]);
@@ -152,21 +159,28 @@ export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActio
         expanded={expanded}
         onToggle={(key) => toggleFolded(key)}
         selectedKey={selectedPath === null ? null : fileKey(selectedPath)}
+        selectedKeys={multiSelect?.keys}
         focusIndex={focusIndex}
         empty={empty}
         guides={mode === "tree"}
         // Rows show what the parent hands them (actions, menus): drawn again when those change.
-        extraData={[fileActions, folderActions, fileMenu, mode]}
-        renderRow={(node, row) =>
-          node.kind === "folder" ? (
+        extraData={[fileActions, folderActions, fileMenu, folderMenu, mode]}
+        renderRow={(node, row, visibleRows) => {
+          const onPress = (event: GestureResponderEvent) => {
+            pressed(row.index);
+            const mode = multiSelect ? pressMode(event) : "single";
+            multiSelect?.onSelect(row.key, mode, visibleRows);
+            if (mode !== "single") return;
+            if (node.kind === "file") onOpen(node.file);
+            else if (!multiSelect) row.toggle();
+          };
+          return node.kind === "folder" ? (
             <FolderRow
               node={node}
               row={row}
               actions={folderActions}
-              onPress={() => {
-                pressed(row.index);
-                row.toggle();
-              }}
+              menu={folderMenu}
+              onPress={onPress}
               testID={testID ? `${testID}-folder-${node.path}` : undefined}
             />
           ) : (
@@ -176,14 +190,11 @@ export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActio
               mode={mode}
               actions={fileActions}
               menu={fileMenu}
-              onPress={() => {
-                pressed(row.index);
-                onOpen(node.file);
-              }}
+              onPress={onPress}
               testID={testID ? `${testID}-file-${node.path}` : undefined}
             />
-          )
-        }
+          );
+        }}
         testID={testID ? `${testID}-list` : undefined}
       />
     </View>
@@ -221,22 +232,34 @@ function Actions({ shown, children }: { shown: boolean; children: ReactNode }) {
   return <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, opacity: shown ? 1 : 0 }}>{children}</View>;
 }
 
-function FolderRow({ node, row, actions, onPress, testID }: { node: FolderNode; row: TreeRowInfo; actions?: FileTreeProps["folderActions"]; onPress: () => void; testID?: string }) {
+function FolderRow({ node, row, actions, menu, onPress, testID }: {
+  node: FolderNode;
+  row: TreeRowInfo;
+  actions?: FileTreeProps["folderActions"];
+  menu?: FileTreeProps["folderMenu"];
+  onPress: (event: GestureResponderEvent) => void;
+  testID?: string;
+}) {
   const th = useTheme();
   const { t } = useT();
   const reveal = useReveal(row, node.path);
   const dot = useToneColor(folderTone(node.files));
   const label = t("changes.tree.folder", { path: node.path, count: node.files.length });
   const shownName = node.name.split("/").join(" / ");
+  const items = () => menu?.(node.files, node.path) ?? [];
+  const context = useContextMenu(items, { disabled: !menu });
   return (
     <View {...reveal.boxProps}>
-      <Row indent={row.indent} selected={row.selected} focused={row.focused} onPress={onPress} accessibilityLabel={label} testID={testID}>
+      <Row {...context.rowProps} indent={row.indent} selected={row.selected} focused={row.focused} onPress={onPress} accessibilityLabel={label} testID={testID}>
         <TreeTwistie row={row} label={node.path} />
         <FolderIcon name={node.name} expanded={row.expanded} size={th.small + 5} />
         <T lines={1} style={{ flex: 1, minWidth: 0 }}>
           {shownName}
         </T>
-        <Actions shown={reveal.shown}>{actions?.(node.files, node.path)}</Actions>
+        <Actions shown={reveal.shown}>
+          {actions?.(node.files, node.path)}
+          {menu && <MoreButton items={items} testID={testID ? `${testID}-more` : undefined} />}
+        </Actions>
         {/* Something in here changed, in the colour of the most pressing change. */}
         <View style={{ width: 12, alignItems: "center" }}>
           <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
@@ -260,7 +283,7 @@ function FileRow({
   mode: "tree" | "list";
   actions?: FileTreeProps["fileActions"];
   menu?: FileTreeProps["fileMenu"];
-  onPress: () => void;
+  onPress: (event: GestureResponderEvent) => void;
   testID?: string;
 }) {
   const th = useTheme();

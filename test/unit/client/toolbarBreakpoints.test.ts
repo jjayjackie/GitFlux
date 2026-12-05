@@ -1,38 +1,36 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { overflowActions, TOOLBAR_ACTIONS, TOOLBAR_BREAKPOINTS, toolbarLayout } from "../../../client/views/toolbar/breakpoints.ts";
+import { TOOLBAR_ACTIONS, TOOLBAR_BREAKPOINTS, toolbarLayout } from "../../../client/views/toolbar/breakpoints.ts";
 
-test("wide: every action with its label, nothing in the menu", () => {
+test("wide: every action inline with its label on one row", () => {
   const layout = toolbarLayout(TOOLBAR_BREAKPOINTS.labels);
   assert.equal(layout.labels, true);
+  assert.equal(layout.stacked, false);
   assert.deepEqual([...layout.inline], [...TOOLBAR_ACTIONS]);
-  assert.equal(overflowActions(layout).length, 0);
 });
 
-test("narrower: icons, then only Pull and Push, then everything in the menu", () => {
-  const icons = toolbarLayout(TOOLBAR_BREAKPOINTS.labels - 1);
-  assert.equal(icons.labels, false);
-  assert.equal(icons.inline.length, 4);
-  const some = toolbarLayout(TOOLBAR_BREAKPOINTS.icons - 1);
-  assert.deepEqual([...some.inline], ["pull", "push"]);
-  assert.deepEqual(overflowActions(some), ["fetch", "sync"]);
-  const none = toolbarLayout(TOOLBAR_BREAKPOINTS.some - 1);
-  assert.equal(none.inline.length, 0);
-  assert.deepEqual(overflowActions(none), ["fetch", "pull", "push", "sync"]);
-});
-
-test("before it is measured, icons", () => {
-  const layout = toolbarLayout(0);
+test("medium: every action inline as an icon on one row", () => {
+  const layout = toolbarLayout(TOOLBAR_BREAKPOINTS.labels - 1);
   assert.equal(layout.labels, false);
-  assert.equal(layout.inline.length, 4);
-  assert.equal(toolbarLayout(Number.NaN).inline.length, 4);
+  assert.equal(layout.stacked, false);
+  assert.deepEqual([...layout.inline], [...TOOLBAR_ACTIONS]);
+  assert.equal(toolbarLayout(TOOLBAR_BREAKPOINTS.singleRow).stacked, false);
 });
 
-test("the breakpoints only ever widen", () => {
+test("narrow and unmeasured: all actions stay inline on a stacked second row", () => {
+  for (const width of [TOOLBAR_BREAKPOINTS.singleRow - 1, 280, 180, 0, Number.NaN]) {
+    const layout = toolbarLayout(width);
+    assert.equal(layout.labels, false, `labels at ${width}`);
+    assert.equal(layout.stacked, true, `stacked at ${width}`);
+    assert.deepEqual([...layout.inline], [...TOOLBAR_ACTIONS], `inline at ${width}`);
+  }
+});
+
+test("the layout only ever widens as width grows", () => {
   let last = -1;
   for (let width = 1; width < 1000; width += 10) {
     const layout = toolbarLayout(width);
-    const score = layout.inline.length + (layout.labels ? 1 : 0);
+    const score = (layout.stacked ? 0 : 1) + (layout.labels ? 1 : 0);
     assert.ok(score >= last, `at ${width}`);
     last = score;
   }

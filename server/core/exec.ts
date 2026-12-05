@@ -26,7 +26,7 @@
 //   bindTools(cwd, kind, deadlines?) → GitTools      { cwd, git, read, buffer, stream } bound to a folder: what a
 //                                                    handler's `ctx` is built from (core/handler.ts).
 //   chunkPaths(paths), onPaths(git, args, paths)     `git <args> -- <part of paths>`, a command line at a time.
-//   runTool(command, args, { cwd, timeoutMs? })      another program (only /usr/bin/trash): same deadline and kill.
+//   runTool(command, args, { cwd, timeoutMs?, maxBytes?, env? })   another program: same deadline and kill.
 //   mapLimit(items, limit, fn)                       at most `limit` of fn at once (bounds parallel git processes).
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -403,15 +403,19 @@ export async function onPaths(git: GitRunner, args: readonly string[], paths: re
 
 // --- other programs ----------------------------------------------------------------------
 
-/** Runs a program other than git (only macOS's /usr/bin/trash): no shell, a deadline, the tree killed past it. */
-export async function runTool(command: string, args: readonly string[], options: { cwd: string; timeoutMs?: number }): Promise<GitResult<string>> {
+/** Runs a program other than git with an argv array and a process-tree deadline. */
+export async function runTool(
+  command: string,
+  args: readonly string[],
+  options: { cwd: string; timeoutMs?: number; maxBytes?: number; env?: Record<string, string> },
+): Promise<GitResult<string>> {
   const outcome = await launch({
     command,
     args,
     cwd: options.cwd,
-    env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    env: options.env ?? Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
     timeoutMs: options.timeoutMs ?? TIMEOUT_WRITE_MS,
-    maxBytes: MAX_BUFFER,
+    maxBytes: options.maxBytes ?? MAX_BUFFER,
     label: command,
   });
   const stdout = outcome.stdout.toString("utf8");

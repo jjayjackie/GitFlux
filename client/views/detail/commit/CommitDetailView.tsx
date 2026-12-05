@@ -29,7 +29,7 @@ import { SplitPane } from "../../../ui/SplitPane.tsx";
 import { T } from "../../../ui/Text.tsx";
 import { useTheme } from "../../../ui/theme.ts";
 import { FileTree } from "../../files/FileTree.tsx";
-import { CommitStats } from "../../graph/CommitCard.tsx";
+import { CiRuns, CommitStats } from "../../graph/CommitCard.tsx";
 import { COMMIT_ACTION, useCommitActions, useCopy, useRepoStatus } from "../../graph/commitActions.ts";
 import { useLoadedCommits } from "../../graph/loaded.ts";
 import { ancestry } from "../../graph/model.ts";
@@ -248,6 +248,7 @@ function Header({ cwd, data }: { cwd: string; data: CommitDetail }) {
         {data.refs.length > 0 && <RefBadges refs={data.refs} lane={0} followed={followed} current={status.data?.branch ?? null} testID="ag-commit-refs" />}
         <CommitStats stats={data.stats} compact />
       </View>
+      <CiRuns cwd={cwd} hash={data.hash} />
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: th.space.sm }}>
         {buttons.map((item) => (
           <Button

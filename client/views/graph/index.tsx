@@ -15,7 +15,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { View } from "react-native";
 import type { GestureResponderEvent, TextInput as NativeTextInput } from "react-native";
-import { LOG_PAGE, LOG_PAGE_MAX } from "../../../shared/limits.ts";
+import { CI_CACHE_TTL_MS, CI_SHA_BATCH_MAX, LOG_PAGE, LOG_PAGE_MAX } from "../../../shared/limits.ts";
+import { ciStatusRpc } from "../../../shared/rpc/ci.ts";
 import { historyLogRpc, isFilterEmpty } from "../../../shared/rpc/history.ts";
 import type { Log, LogFilter, LogScope } from "../../../shared/rpc/history.ts";
 import type { Commit } from "../../../shared/schemas.ts";
@@ -40,6 +41,7 @@ import { CardArea } from "../../ui/floating/HoverCard.tsx";
 import { MoreButton, useMenu } from "../../ui/floating/Menu.tsx";
 import { IconButton } from "../../ui/IconButton.tsx";
 import { List } from "../../ui/List.tsx";
+import type { ListProps } from "../../ui/List.tsx";
 import { SearchField } from "../../ui/SearchField.tsx";
 import { Heading } from "../../ui/Section.tsx";
 import { T } from "../../ui/Text.tsx";
@@ -221,6 +223,28 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   // Incoming and outgoing rows belong to the current branch's history: not drawn when the graph shows other refs only.
   const limited = only.refs !== null;
   const rows = useMemo<Row[]>(() => (filtered || limited ? [...commits] : withPending(commits, sync, names)), [filtered, limited, commits, sync, names]);
+  const [visibleStart, setVisibleStart] = useState(0);
+  const ciTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const trackVisible = useRef<NonNullable<ListProps<Row>["onViewableItemsChanged"]>>(({ viewableItems }) => {
+    const first = viewableItems[0]?.index;
+    if (first == null) return;
+    clearTimeout(ciTimer.current);
+    ciTimer.current = setTimeout(() => setVisibleStart(first), 200);
+  }).current;
+  useEffect(() => {
+    setVisibleStart(0);
+    return () => clearTimeout(ciTimer.current);
+  }, [queryEpochKey]);
+  const ciHashes = useMemo(() => {
+    const start = Math.min(visibleStart, Math.max(0, rows.length - 1));
+    return rows.slice(start, start + CI_SHA_BATCH_MAX).filter((row) => !row.pending).map((row) => row.hash);
+  }, [rows, visibleStart]);
+  const ci = useGitQuery(ciStatusRpc, prefs.showCiStatus && !log.isPlaceholderData && ciHashes.length > 0 ? { cwd, hashes: ciHashes } : null, {
+    staleTime: CI_CACHE_TTL_MS,
+    refetchInterval: (data) => data?.statuses.some((status) => status.state === "pending") ? CI_CACHE_TTL_MS : false,
+    keepPrevious: true,
+  });
+  const ciByHash = useMemo(() => new Map(ci.data?.statuses.map((status) => [status.hash, status])), [ci.data]);
   const rails = useMemo(() => (filtered ? null : layout(rows)), [filtered, rows]);
   const lanesCut = rails !== null && widestRail(rails) > MOST_LANES;
   const order = useMemo(() => rows.filter((row) => !row.pending).map((row) => row.hash), [rows]);
@@ -332,7 +356,8 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
         <List<Row>
           data={rows}
           keyOf={(row) => row.hash}
-          extraData={[selection, shownHash, followed, formatTime, narrow]}
+          extraData={[selection, shownHash, followed, formatTime, narrow, ciByHash, prefs.showCiStatus]}
+          onViewableItemsChanged={trackVisible}
           renderRow={(row, info) => (
             <CommitRow
               cwd={cwd}
@@ -342,6 +367,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
               head={row.hash === head}
               followed={followed}
               current={branch}
+              ci={prefs.showCiStatus ? ciByHash.get(row.hash) : undefined}
               narrow={narrow}
               time={row.pending ? "" : formatTime(row.time)}
               onPress={press}

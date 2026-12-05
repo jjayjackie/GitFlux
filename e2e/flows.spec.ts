@@ -77,6 +77,27 @@ test("changes: staging a file and unstaging it again", async ({ page }) => {
   expect(problems).toEqual([]);
 });
 
+test("changes: Ctrl/Shift multi-select shows batch bar and narrow toolbar keeps all sync actions visible", async ({ page }) => {
+  const problems = watchProblems(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "280" }).toString()}`);
+  const sidebar = page.getByTestId("preview-panel");
+  for (const id of ["ag-toolbar-fetch", "ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-sync", "ag-toolbar-more"]) {
+    await expect(sidebar.locator(`[role="button"][data-testid="${id}"]`)).toBeVisible();
+  }
+
+  const readme = sidebar.getByTestId("ag-changes-unstaged-file-README.md");
+  const notes = sidebar.getByTestId("ag-changes-unstaged-file-notes.txt");
+  await readme.click();
+  await expect(sidebar.getByTestId("ag-changes-selection")).toHaveCount(0);
+  await notes.click({ modifiers: ["Shift"] });
+  await expect(sidebar.getByTestId("ag-changes-selection")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-stage-selection")).toBeVisible();
+  await sidebar.getByTestId("ag-changes-selection-clear").click();
+  await expect(sidebar.getByTestId("ag-changes-selection")).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
 test("graph: commits are listed, and a commit opens its details", async ({ page }) => {
   const problems = watchProblems(page);
   await open(page);

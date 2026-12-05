@@ -104,16 +104,18 @@ export function Shell({
   const toolbarRow = (
     <View
       testID="ag-toolbar-row"
-      style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, minHeight: th.row + 8, paddingLeft: mode === "narrow" ? 0 : th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}
+      style={{ flexDirection: "row", alignItems: "flex-start", gap: th.space.xs, minHeight: th.row + 8, paddingVertical: 4, paddingLeft: mode === "narrow" ? 0 : th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}
     >
       {mode !== "narrow" && (
-        <IconButton
-          icon="PanelLeft"
-          label={navShown ? t("shell.hideNavigation") : t("shell.showNavigation")}
-          toggled={navShown}
-          onPress={toggleNav}
-          testID="ag-nav-toggle"
-        />
+        <View style={{ minHeight: th.row, justifyContent: "center" }}>
+          <IconButton
+            icon="PanelLeft"
+            label={navShown ? t("shell.hideNavigation") : t("shell.showNavigation")}
+            toggled={navShown}
+            onPress={toggleNav}
+            testID="ag-nav-toggle"
+          />
+        </View>
       )}
       <View style={FILL}>{toolbar}</View>
     </View>
