@@ -13,7 +13,8 @@
 import { forwardRef } from "react";
 import type { ForwardedRef, ReactNode } from "react";
 import { Pressable } from "react-native";
-import type { AccessibilityRole, PressableStateCallbackType, StyleProp, View, ViewStyle } from "react-native";
+import type { AccessibilityRole, GestureResponderEvent, PressableStateCallbackType, StyleProp, View, ViewStyle } from "react-native";
+import { webStyle } from "../web.ts";
 import { useTheme } from "./theme.ts";
 
 export interface RowProps {
@@ -22,7 +23,7 @@ export interface RowProps {
   accessibilityLabel: string;
   /** Instead of the default `option` role: `radio` in a picker, `text` for a notice row. Never `button`. */
   accessibilityRole?: Exclude<AccessibilityRole, "button">;
-  onPress?: () => void;
+  onPress?: (event: GestureResponderEvent) => void;
   onLongPress?: () => void;
   delayLongPress?: number;
   selected?: boolean;
@@ -66,6 +67,7 @@ function RowBase(
           opacity: disabled ? 0.5 : 1,
           backgroundColor: selected ? th.selected : pressed || hovered ? th.hover : undefined,
         },
+        webStyle({ userSelect: "none" }),
         focused ? { borderWidth: 1, borderColor: th.c.accent } : null,
         style,
       ]}

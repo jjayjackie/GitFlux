@@ -44,6 +44,19 @@ export const BLAME_MAX_LINES = 20_000;
 /** Files listed for one commit, stash or comparison. */
 export const COMMIT_FILES_MAX = 5_000;
 
+/** Commit hashes per CI status request and runs returned per commit. */
+export const CI_SHA_BATCH_MAX = 16;
+export const CI_RUNS_MAX = 10;
+export const CI_RUN_NAME_MAX = 200;
+export const CI_RUN_URL_MAX = 2_048;
+
+/** Each lookup is a single bounded CLI request, with limited fan-out and short-lived in-memory results. */
+export const CI_PARALLEL_MAX = 4;
+export const CI_TOOL_TIMEOUT_MS = 8_000;
+export const CI_TOOL_OUTPUT_MAX = 512 * 1024;
+export const CI_CACHE_TTL_MS = 60_000;
+export const CI_CACHE_MAX = 512;
+
 /** Commits an interactive rebase may rewrite at once (`git.rebase.plan` lists so many at most). */
 export const REBASE_TODO_MAX = 500;
 

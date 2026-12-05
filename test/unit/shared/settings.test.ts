@@ -33,6 +33,7 @@ test("all settings documents are host-scoped, versioned, and parse {} into a who
   assert.equal(viewSettings.schema.safeParse({ diffPlacement: "invalid" }).success, false);
   assert.equal(DEFAULT_VIEW_PREFERENCES.diffWhitespace, "ignore-trim");
   assert.equal(DEFAULT_VIEW_PREFERENCES.syntaxHighlight, true);
+  assert.equal(DEFAULT_VIEW_PREFERENCES.showCiStatus, true);
   assert.equal(DEFAULT_AI_COMMIT_SETTINGS.enabled, true);
   assert.equal(DEFAULT_AI_COMMIT_SETTINGS.defaultScope, "auto");
   assert.equal(DEFAULT_AI_COMMIT_SETTINGS.style, "conventional");

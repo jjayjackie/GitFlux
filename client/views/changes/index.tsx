@@ -29,14 +29,19 @@ import * as codicon from "../../ui/codicons.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { ErrorNotice } from "../../ui/ErrorNotice.tsx";
 import { useOpenFile } from "../../ui/FileOpener.tsx";
-import { separator } from "../../ui/floating/Menu.tsx";
+import { MoreButton, separator } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
 import { IconButton } from "../../ui/IconButton.tsx";
+import type { PressMode } from "../../ui/pressMode.ts";
 import { SearchField } from "../../ui/SearchField.tsx";
 import { Heading, Section } from "../../ui/Section.tsx";
+import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { registerShortcuts } from "../../web.ts";
 import { FileTree } from "../files/FileTree.tsx";
-import { fileNodes, filterFiles, rowCount } from "../files/tree.ts";
+import { fileSelectionTargets, selectFileRows } from "../files/selection.ts";
+import type { FileSelection } from "../files/selection.ts";
+import { fileKey, fileNodes, filterFiles, folderKey, rowCount } from "../files/tree.ts";
 import { statusRefresh } from "../toolbar/useSync.ts";
 import { CommitComposer } from "./CommitComposer.tsx";
 import { shareHeights } from "./layout.ts";
@@ -187,6 +192,8 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const openFile = useOpenFile();
   const actions = useChangeActions(cwd);
   const [room, setRoom] = useState(0);
+  const [selection, setSelection] = useState<(FileSelection & { section: SectionId; batch: boolean }) | null>(null);
+  const box = useRef<View>(null);
   const folded = {
     conflicts: useCollapsed("changes.section.conflicts"),
     staged: useCollapsed("changes.section.staged"),
@@ -195,8 +202,35 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const conflicts = useMemo(() => filterFiles(status.conflicts, filter), [status.conflicts, filter]);
   const staged = useMemo(() => filterFiles(status.staged, filter), [status.staged, filter]);
   const changes = useMemo(() => filterFiles(status.changes, filter), [status.changes, filter]);
+  const hasChanges = status.conflicts.length + status.staged.length + status.changes.length > 0;
+  const sectionFiles = { conflicts, staged, changes };
+  const activeFiles = selection ? sectionFiles[selection.section] : null;
+  const targets = useMemo(
+    () => (selection && activeFiles ? fileSelectionTargets(fileNodes(activeFiles, mode), selection.keys) : null),
+    [selection, activeFiles, mode],
+  );
+  const selectedFiles = targets?.files ?? [];
+  const hasSelection = selection?.batch === true && selectedFiles.length > 0;
 
-  if (status.conflicts.length + status.staged.length + status.changes.length === 0) return <Clean status={status} />;
+  useEffect(() => setSelection(null), [filter, mode]);
+  useEffect(() => {
+    if (!selection || !targets) return;
+    if (targets.keys.size === 0) {
+      setSelection((current) => (current === selection ? null : current));
+    } else if (targets.keys.size !== selection.keys.size) {
+      setSelection((current) => (current === selection ? { ...selection, keys: targets.keys } : current));
+    }
+  }, [selection, targets]);
+  useEffect(
+    () => registerShortcuts(box.current, (chord) => {
+      if (chord !== "Escape" || !hasSelection) return false;
+      setSelection(null);
+      return true;
+    }),
+    [hasChanges, hasSelection],
+  );
+
+  if (!hasChanges) return <Clean status={status} />;
 
   const shown: { id: SectionId; files: readonly FileChange[]; total: number }[] = [
     { id: "conflicts" as const, files: conflicts, total: status.conflicts.length },
@@ -206,7 +240,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const open = shown.filter((section) => !folded[section.id][0]);
   // Each open section asks for its rows (at least one, for its "no match" line); the headings take theirs first.
   const wants = open.map((section) => Math.max(1, rowCount(fileNodes(section.files, mode))) * th.row);
-  const heights = room > 0 ? shareHeights(wants, room - shown.length * th.row) : null;
+  const heights = room > 0 ? shareHeights(wants, room - (shown.length + Number(hasSelection)) * th.row) : null;
 
   const path = (file: FileChange) => `${cwd}/${file.path}`;
   const selectedIn = (id: SectionId): string | null => {
@@ -239,6 +273,56 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
       <IconButton icon={codicon.goToFile} label={t("changes.openFileNamed", { path: file.path })} hint={t("changes.openFile")} onPress={() => openFile(path(file))} testID={`ag-open-file-${file.path}`} />
     ) : null;
   const busy = { disabled: actions.disabled, reason: actions.reason };
+  const selectIn = (section: SectionId) => ({
+    keys: hasSelection && selection?.section === section ? targets?.keys : undefined,
+    onSelect: (key: string, press: PressMode, rows: readonly { key: string }[]) =>
+      setSelection((current) => ({
+        section,
+        batch: press !== "single" || key.startsWith(folderKey("")),
+        ...selectFileRows(current?.section === section ? current : null, key, press, rows),
+      })),
+  });
+  const primaryButtons = (section: SectionId, files: readonly FileChange[], suffix: string, name?: string) => {
+    if (section === "staged") {
+      return <IconButton icon={codicon.remove} label={name ? t("changes.unstageNamed", { path: name }) : t("changes.unstage")} hint={t("changes.unstage")} {...busy} onPress={() => actions.unstage(files)} testID={`ag-unstage-${suffix}`} />;
+    }
+    if (section === "conflicts") {
+      return <IconButton icon={codicon.check} label={t("changes.conflicts.markResolved")} {...busy} onPress={() => actions.markResolved(files)} testID={`ag-mark-resolved-${suffix}`} />;
+    }
+    return (
+      <>
+        <IconButton icon={codicon.discard} label={name ? t("changes.discardNamed", { path: name }) : t("changes.discard.menu")} hint={t("changes.discard.action")} {...busy} onPress={() => actions.discard(files)} testID={`ag-discard-${suffix}`} />
+        <IconButton icon={codicon.add} label={name ? t("changes.stageNamed", { path: name }) : t("changes.stage")} hint={t("changes.stage")} {...busy} onPress={() => actions.stage(files)} testID={`ag-stage-${suffix}`} />
+      </>
+    );
+  };
+  const batchItems = (section: SectionId, files: readonly FileChange[]): MenuItem[] => {
+    const operations: MenuItem[] = section === "staged"
+      ? [{ id: "unstage", label: t("changes.unstage"), icon: codicon.remove, ...busy, onPress: () => actions.unstage(files) }]
+      : section === "changes"
+        ? [
+            { id: "stage", label: t("changes.stage"), icon: codicon.add, ...busy, onPress: () => actions.stage(files) },
+            { id: "discard", label: t("changes.discard.menu"), icon: codicon.discard, danger: true, ...busy, onPress: () => actions.discard(files) },
+          ]
+        : [
+            { id: "resolved", label: t("changes.conflicts.markResolved"), icon: codicon.check, ...busy, onPress: () => actions.markResolved(files) },
+            { id: "ours", label: t("changes.conflicts.acceptOurs"), ...busy, onPress: () => actions.accept(files, "ours") },
+            { id: "theirs", label: t("changes.conflicts.acceptTheirs"), ...busy, onPress: () => actions.accept(files, "theirs") },
+            { id: "delete", label: t("changes.conflicts.delete"), icon: "Trash2", danger: true, ...busy, onPress: () => actions.deleteConflicted(files) },
+          ];
+    return [
+      ...operations,
+      separator("copy"),
+      { id: "copy-paths", label: t("changes.selection.copyPaths"), icon: codicon.copy, onPress: () => actions.copy(files.map(path).join("\n")) },
+      { id: "copy-relative", label: t("changes.selection.copyRelativePaths"), icon: codicon.copy, onPress: () => actions.copy(files.map((file) => file.path).join("\n")) },
+    ];
+  };
+  const selectedInBatch = (section: SectionId, key: string) =>
+    hasSelection && selection?.section === section && targets?.keys.has(key) === true;
+  const menuIn = (section: SectionId, menu: (file: FileChange) => MenuItem[]) => (file: FileChange) =>
+    selectedInBatch(section, fileKey(file.path)) ? batchItems(section, selectedFiles) : menu(file);
+  const folderMenuIn = (section: SectionId) => (files: readonly FileChange[], folder: string) =>
+    batchItems(section, selectedInBatch(section, folderKey(folder)) ? selectedFiles : files);
 
   const config: Record<SectionId, { title: string; testID: string; actions: ReactNode; tree: ReactNode }> = {
     conflicts: {
@@ -252,16 +336,24 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           treeId="changes.conflicts"
           files={conflicts}
           mode={mode}
+          multiSelect={selectIn("conflicts")}
+          folderMenu={folderMenuIn("conflicts")}
           selectedPath={selectedIn("conflicts")}
           onOpen={showConflict}
-          fileActions={(file) => (
-            <>
-              {opener(file)}
-              <ConflictButtons files={[file]} actions={actions} name={file.path} testSuffix={file.path} />
-            </>
-          )}
-          folderActions={(files, folder) => <ConflictButtons files={files} actions={actions} name={folder} testSuffix={`folder-${folder}`} />}
-          fileMenu={(file) => [
+          fileActions={(file) => {
+            const batch = selectedInBatch("conflicts", fileKey(file.path));
+            return (
+              <>
+                {!batch && opener(file)}
+                <ConflictButtons files={batch ? selectedFiles : [file]} actions={actions} name={batch ? undefined : file.path} testSuffix={file.path} />
+              </>
+            );
+          }}
+          folderActions={(files, folder) => {
+            const batch = selectedInBatch("conflicts", folderKey(folder));
+            return <ConflictButtons files={batch ? selectedFiles : files} actions={actions} name={batch ? undefined : folder} testSuffix={`folder-${folder}`} />;
+          }}
+          fileMenu={menuIn("conflicts", (file) => [
             { id: "open-conflict", label: t("changes.conflicts.open"), onPress: () => showConflict(file) },
             { id: "ours", label: t("changes.conflicts.acceptOurs"), ...busy, onPress: () => actions.accept([file], "ours") },
             { id: "theirs", label: t("changes.conflicts.acceptTheirs"), ...busy, onPress: () => actions.accept([file], "theirs") },
@@ -269,7 +361,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
             ...common(file, true),
             separator("delete"),
             { id: "delete", label: t("changes.conflicts.deleteFile"), icon: "Trash2", danger: true, ...busy, onPress: () => actions.deleteConflicted([file]) },
-          ]}
+          ])}
           empty={<EmptyState compact title={t("changes.noMatch")} />}
           testID="ag-changes-conflicts"
         />
@@ -284,22 +376,28 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           treeId="changes.staged"
           files={staged}
           mode={mode}
+          multiSelect={selectIn("staged")}
+          folderMenu={folderMenuIn("staged")}
           selectedPath={selectedIn("staged")}
           onOpen={(file) => showDiff({ kind: "staged" }, file)}
-          fileActions={(file) => (
-            <>
-              {opener(file)}
-              <IconButton icon={codicon.remove} label={t("changes.unstageNamed", { path: file.path })} hint={t("changes.unstage")} {...busy} onPress={() => actions.unstage([file])} testID={`ag-unstage-${file.path}`} />
-            </>
-          )}
-          folderActions={(files, folder) => (
-            <IconButton icon={codicon.remove} label={t("changes.unstageNamed", { path: folder })} hint={t("changes.unstage")} {...busy} onPress={() => actions.unstage(files)} testID={`ag-unstage-folder-${folder}`} />
-          )}
-          fileMenu={(file) => [
+          fileActions={(file) => {
+            const batch = selectedInBatch("staged", fileKey(file.path));
+            return (
+              <>
+                {!batch && opener(file)}
+                {primaryButtons("staged", batch ? selectedFiles : [file], file.path, batch ? undefined : file.path)}
+              </>
+            );
+          }}
+          folderActions={(files, folder) => {
+            const batch = selectedInBatch("staged", folderKey(folder));
+            return primaryButtons("staged", batch ? selectedFiles : files, `folder-${folder}`, batch ? undefined : folder);
+          }}
+          fileMenu={menuIn("staged", (file) => [
             { id: "diff", label: t("changes.openChanges"), icon: codicon.gitCommit, onPress: () => showDiff({ kind: "staged" }, file) },
             { id: "unstage", label: t("changes.unstage"), icon: codicon.remove, ...busy, onPress: () => actions.unstage([file]) },
             ...common(file, file.status !== "A"),
-          ]}
+          ])}
           empty={<EmptyState compact title={t("changes.noMatch")} />}
           testID="ag-changes-staged"
         />
@@ -319,28 +417,30 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           treeId="changes.changes"
           files={changes}
           mode={mode}
+          multiSelect={selectIn("changes")}
+          folderMenu={folderMenuIn("changes")}
           selectedPath={selectedIn("changes")}
           onOpen={(file) => showDiff({ kind: "changes" }, file)}
-          fileActions={(file) => (
-            <>
-              {opener(file)}
-              <IconButton icon={codicon.discard} label={t("changes.discardNamed", { path: file.path })} hint={t("changes.discard.action")} {...busy} onPress={() => actions.discard([file])} testID={`ag-discard-${file.path}`} />
-              <IconButton icon={codicon.add} label={t("changes.stageNamed", { path: file.path })} hint={t("changes.stage")} {...busy} onPress={() => actions.stage([file])} testID={`ag-stage-${file.path}`} />
-            </>
-          )}
-          folderActions={(files, folder) => (
-            <>
-              <IconButton icon={codicon.discard} label={t("changes.discardNamed", { path: folder })} hint={t("changes.discard.action")} {...busy} onPress={() => actions.discard(files)} testID={`ag-discard-folder-${folder}`} />
-              <IconButton icon={codicon.add} label={t("changes.stageNamed", { path: folder })} hint={t("changes.stage")} {...busy} onPress={() => actions.stage(files)} testID={`ag-stage-folder-${folder}`} />
-            </>
-          )}
-          fileMenu={(file) => [
+          fileActions={(file) => {
+            const batch = selectedInBatch("changes", fileKey(file.path));
+            return (
+              <>
+                {!batch && opener(file)}
+                {primaryButtons("changes", batch ? selectedFiles : [file], file.path, batch ? undefined : file.path)}
+              </>
+            );
+          }}
+          folderActions={(files, folder) => {
+            const batch = selectedInBatch("changes", folderKey(folder));
+            return primaryButtons("changes", batch ? selectedFiles : files, `folder-${folder}`, batch ? undefined : folder);
+          }}
+          fileMenu={menuIn("changes", (file) => [
             { id: "diff", label: t("changes.openChanges"), icon: codicon.gitCommit, onPress: () => showDiff({ kind: "changes" }, file) },
             { id: "stage", label: t("changes.stage"), icon: codicon.add, ...busy, onPress: () => actions.stage([file]) },
             { id: "discard", label: t("changes.discard.menu"), icon: codicon.discard, danger: true, ...busy, onPress: () => actions.discard([file]) },
             ...(file.status === "?" ? [{ id: "ignore", label: t("changes.addToGitignore"), ...busy, onPress: () => actions.ignore([file.path]) }] : []),
             ...common(file, file.status !== "?"),
-          ]}
+          ])}
           empty={<EmptyState compact title={t("changes.noMatch")} />}
           testID="ag-changes-unstaged"
         />
@@ -349,7 +449,18 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   };
 
   return (
-    <View style={{ flex: 1, minHeight: 0 }} onLayout={(event) => setRoom(event.nativeEvent.layout.height)} testID="ag-changes-sections">
+    <View ref={box} style={{ flex: 1, minHeight: 0 }} onLayout={(event) => setRoom(event.nativeEvent.layout.height)} testID="ag-changes-sections">
+      {hasSelection && selection && (
+        <View
+          style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, height: th.row, flexShrink: 0, paddingHorizontal: th.space.sm, backgroundColor: th.c.surface1 }}
+          testID="ag-changes-selection"
+        >
+          <T lines={1} style={{ flex: 1, minWidth: 0 }}>{t("changes.selection.count", { count: selectedFiles.length })}</T>
+          {primaryButtons(selection.section, selectedFiles, "selection")}
+          <MoreButton items={() => batchItems(selection.section, selectedFiles)} label={t("changes.selection.actions")} testID="ag-changes-selection-actions" />
+          <IconButton icon="X" label={t("changes.selection.clear")} onPress={() => setSelection(null)} testID="ag-changes-selection-clear" />
+        </View>
+      )}
       {shown.map((section) => {
         const [collapsed, toggle] = folded[section.id];
         const at = open.indexOf(section);
@@ -378,21 +489,21 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
 }
 
 /** Accept ours, accept theirs and mark resolved, for a file in conflict or every one in a folder. */
-function ConflictButtons({ files, actions, name, testSuffix }: { files: readonly FileChange[]; actions: ChangeActions; name: string; testSuffix: string }) {
+function ConflictButtons({ files, actions, name, testSuffix }: { files: readonly FileChange[]; actions: ChangeActions; name?: string; testSuffix: string }) {
   const { t } = useT();
   const busy = { disabled: actions.disabled, reason: actions.reason };
   return (
     <>
-      <IconButton icon="ArrowUp" label={t("changes.conflicts.acceptOursNamed", { path: name })} hint={t("changes.conflicts.acceptOurs")} {...busy} onPress={() => actions.accept(files, "ours")} testID={`ag-accept-ours-${testSuffix}`} />
+      <IconButton icon="ArrowUp" label={name ? t("changes.conflicts.acceptOursNamed", { path: name }) : t("changes.conflicts.acceptOurs")} hint={t("changes.conflicts.acceptOurs")} {...busy} onPress={() => actions.accept(files, "ours")} testID={`ag-accept-ours-${testSuffix}`} />
       <IconButton
         icon="ArrowDown"
-        label={t("changes.conflicts.acceptTheirsNamed", { path: name })}
+        label={name ? t("changes.conflicts.acceptTheirsNamed", { path: name }) : t("changes.conflicts.acceptTheirs")}
         hint={t("changes.conflicts.acceptTheirs")}
         {...busy}
         onPress={() => actions.accept(files, "theirs")}
         testID={`ag-accept-theirs-${testSuffix}`}
       />
-      <IconButton icon={codicon.check} label={t("changes.conflicts.markResolvedNamed", { path: name })} hint={t("changes.conflicts.markResolved")} {...busy} onPress={() => actions.markResolved(files)} testID={`ag-mark-resolved-${testSuffix}`} />
+      <IconButton icon={codicon.check} label={name ? t("changes.conflicts.markResolvedNamed", { path: name }) : t("changes.conflicts.markResolved")} hint={t("changes.conflicts.markResolved")} {...busy} onPress={() => actions.markResolved(files)} testID={`ag-mark-resolved-${testSuffix}`} />
     </>
   );
 }

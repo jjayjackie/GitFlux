@@ -96,6 +96,7 @@ export const viewPreferencesSchema = z.object({
   autoFetch: z.boolean().default(true),
   autoFetchMinutes: z.number().int().min(1).max(120).default(3),
   confirmDiscard: z.boolean().default(true),
+  showCiStatus: z.boolean().default(true),
   dateStyle: z.enum(["relative", "absolute"]).default("relative"),
 });
 export type ViewPreferences = z.infer<typeof viewPreferencesSchema>;

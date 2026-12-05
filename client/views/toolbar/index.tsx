@@ -4,7 +4,7 @@
 //
 // Pull, Push and Sync are split buttons: the button does the remembered way (merge, rebase, fast-forward only), the
 // arrow beside it offers the others, and for Push the force push with lease (gated by `allowForcePush`, never for a
-// protected branch, always asked first). On narrow widths the labels go, then the buttons go into the ⋯ menu
+// protected branch, always asked first). On narrow widths the buttons use icons and move to their own row
 // (./breakpoints.ts). The steps themselves are ./useSync.ts, shared with the command bus (./SyncActions.tsx).
 
 import { useRef, useState } from "react";
@@ -27,7 +27,7 @@ import { IconButton } from "../../ui/IconButton.tsx";
 import { Spinner } from "../../ui/Spinner.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { overflowActions, toolbarLayout } from "./breakpoints.ts";
+import { toolbarLayout } from "./breakpoints.ts";
 import type { ToolbarAction } from "./breakpoints.ts";
 import { PULL_MODES, SYNC_MODES, useSync } from "./useSync.ts";
 import type { PullMode, SyncMode } from "./useSync.ts";
@@ -108,9 +108,8 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
     }));
 
   const pushLabel = sync.noUpstream ? t("toolbar.publish") : t("toolbar.push");
-  /** The four actions, as buttons and as entries of the ⋯ menu when they do not fit. */
-  const actions: Record<ToolbarAction, { icon: IconSource; label: string; hint: string; needsBranch: boolean; run: () => void; items?: () => MenuItem[]; shortcut?: string }> = {
-    fetch: { icon: codicon.gitFetch, label: t("toolbar.fetch"), hint: t("toolbar.fetchHint"), needsBranch: false, run: () => void sync.fetch(), shortcut: chordFor("fetch") },
+  const actions: Record<ToolbarAction, { icon: IconSource; label: string; hint: string; needsBranch: boolean; run: () => void; items?: () => MenuItem[] }> = {
+    fetch: { icon: codicon.gitFetch, label: t("toolbar.fetch"), hint: t("toolbar.fetchHint"), needsBranch: false, run: () => void sync.fetch() },
     pull: {
       icon: codicon.repoPull,
       label: t("toolbar.pull"),
@@ -118,7 +117,6 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
       needsBranch: true,
       run: () => void sync.pull(),
       items: pullItems,
-      shortcut: chordFor("pull"),
     },
     push: {
       icon: sync.noUpstream ? codicon.cloudUpload : codicon.repoPush,
@@ -127,7 +125,6 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
       needsBranch: true,
       run: () => void sync.push(),
       items: pushItems,
-      shortcut: chordFor("push"),
     },
     sync: {
       icon: codicon.sync,
@@ -136,29 +133,10 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
       needsBranch: true,
       run: () => void sync.sync(),
       items: syncItems,
-      shortcut: chordFor("sync"),
     },
   };
 
-  const overflow = overflowActions(layout);
   const moreItems = (): MenuItem[] => [
-    ...overflow.map((name): MenuItem => {
-      const action = actions[name];
-      const items = action.items?.();
-      return items
-        ? { id: `overflow-${name}`, label: action.label, icon: action.icon, submenu: items, disabled: blocked(action.needsBranch), reason: why(action.needsBranch), testID: `ag-toolbar-more-${name}` }
-        : {
-            id: `overflow-${name}`,
-            label: action.label,
-            icon: action.icon,
-            shortcut: action.shortcut,
-            disabled: blocked(action.needsBranch),
-            reason: why(action.needsBranch),
-            onPress: action.run,
-            testID: `ag-toolbar-more-${name}`,
-          };
-    }),
-    ...(overflow.length > 0 ? [separator("overflow")] : []),
     {
       id: "fetch-all",
       label: t("toolbar.fetchAllPrune"),
@@ -183,8 +161,7 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
     { id: "shortcuts", label: t("toolbar.shortcuts"), icon: "Keyboard", shortcut: chordFor("show-shortcuts"), onPress: () => void dispatch({ type: "show-shortcuts" }), testID: "ag-toolbar-shortcuts" },
   ];
 
-  // An operation none of the visible buttons stands for (a commit, a checkout, or a sync action in the menu) is said
-  // at the end of the toolbar.
+  // Operations such as a commit or checkout have their own spinner.
   const shownRunning = layout.inline.some((name) => RUNS[name] === running);
   const marks = (
     <>
@@ -209,50 +186,53 @@ export function ToolbarView({ repository }: ToolbarViewProps) {
     <View
       testID="ag-toolbar"
       onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
-      style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm, paddingHorizontal: th.space.sm, minWidth: 0 }}
+      style={{ flexDirection: layout.stacked ? "column" : "row", gap: th.space.xs, paddingHorizontal: th.space.sm, minWidth: 0 }}
     >
-      <Glyph icon={codicon.repo} />
-      <T lines={1} weight="600" style={{ flexShrink: 1, minWidth: 24 }} testID="ag-toolbar-repository">
-        {repository.name}
-      </T>
-      <T tone="muted">{"▸"}</T>
-      <Pressable
-        {...branchHint}
-        accessibilityRole="button"
-        accessibilityLabel={t("toolbar.switchBranchLabel", { branch })}
-        onPress={() => void dispatch({ type: "switch-branch" })}
-        testID="ag-toolbar-branch-button"
-        style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, flexShrink: 1, minWidth: 24 }}
-      >
-        <Glyph icon={codicon.gitBranch} size={th.icon - 2} />
-        <T lines={1} style={{ flexShrink: 1 }} testID="ag-toolbar-branch">
-          {branch}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm, minHeight: th.row, minWidth: 0, flex: layout.stacked ? undefined : 1 }}>
+        <Glyph icon={codicon.repo} />
+        <T lines={1} weight="600" style={{ flexShrink: 1, minWidth: 24 }} testID="ag-toolbar-repository">
+          {repository.name}
         </T>
-      </Pressable>
-      <Badge ahead={ahead} behind={behind} testID="ag-toolbar-sync" />
-      {marks}
-      <View style={{ flex: 1 }} />
-      {running !== null && !shownRunning && <Spinner label={layout.labels ? tx(`toolbar.busy.${running}`) : undefined} testID="ag-toolbar-busy" />}
-      {layout.inline.map((name) => {
-        const action = actions[name];
-        return (
-          <ToolbarButton
-            key={name}
-            icon={action.icon}
-            label={action.label}
-            hint={action.hint}
-            labels={layout.labels}
-            running={running === RUNS[name] ? tx(`toolbar.busy.${RUNS[name]}`) : null}
-            disabled={blocked(action.needsBranch)}
-            reason={why(action.needsBranch)}
-            onPress={action.run}
-            items={action.items}
-            moreLabel={t("toolbar.moreOptions", { action: action.label })}
-            testID={`ag-toolbar-${name}`}
-          />
-        );
-      })}
-      <MoreButton items={moreItems} label={t("toolbar.more")} testID="ag-toolbar-more" />
+        <T tone="muted">{"▸"}</T>
+        <Pressable
+          {...branchHint}
+          accessibilityRole="button"
+          accessibilityLabel={t("toolbar.switchBranchLabel", { branch })}
+          onPress={() => void dispatch({ type: "switch-branch" })}
+          testID="ag-toolbar-branch-button"
+          style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, flexShrink: 1, minWidth: 24 }}
+        >
+          <Glyph icon={codicon.gitBranch} size={th.icon - 2} />
+          <T lines={1} style={{ flexShrink: 1 }} testID="ag-toolbar-branch">
+            {branch}
+          </T>
+        </Pressable>
+        <Badge ahead={ahead} behind={behind} testID="ag-toolbar-sync" />
+        {marks}
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: layout.stacked ? "wrap" : "nowrap", gap: th.space.xs, minHeight: th.row }}>
+        {running !== null && !shownRunning && <Spinner label={layout.labels ? tx(`toolbar.busy.${running}`) : undefined} testID="ag-toolbar-busy" />}
+        {layout.inline.map((name) => {
+          const action = actions[name];
+          return (
+            <ToolbarButton
+              key={name}
+              icon={action.icon}
+              label={action.label}
+              hint={action.hint}
+              labels={layout.labels}
+              running={running === RUNS[name] ? tx(`toolbar.busy.${RUNS[name]}`) : null}
+              disabled={blocked(action.needsBranch)}
+              reason={why(action.needsBranch)}
+              onPress={action.run}
+              items={action.items}
+              moreLabel={t("toolbar.moreOptions", { action: action.label })}
+              testID={`ag-toolbar-${name}`}
+            />
+          );
+        })}
+        <MoreButton items={moreItems} label={t("toolbar.more")} testID="ag-toolbar-more" />
+      </View>
     </View>
   );
 }

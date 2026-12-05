@@ -660,6 +660,14 @@ function ViewControls({ settings }: { settings: Loaded<ViewPreferences> }) {
           onValueChange={(scope) => change("graphScope", scope)}
           testID="ag-setting-graphScope"
         />
+        <SettingsSwitch
+          label={t("settings.view.showCiStatus.label")}
+          hint={t("settings.view.showCiStatus.hint")}
+          value={values.showCiStatus}
+          disabled={disabled}
+          onValueChange={(on) => change("showCiStatus", on)}
+          testID="ag-setting-showCiStatus"
+        />
         <SettingsSelect
           label={t("settings.view.dateStyle.label")}
           hint={t("settings.view.dateStyle.hint")}

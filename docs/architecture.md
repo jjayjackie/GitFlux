@@ -83,6 +83,8 @@ server/                  daemon half: Node APIs
   patch.ts               unified-diff parsing and partial-patch building (hunk and line staging)
   sequencer.ts           what operation is under way, files in conflict, labels (conflict, operation, rebase)
   blame.ts               blame --porcelain parsing and the blame handler
+  ci.ts                  bounded read-only Actions and pipeline lookups, with a per-repository SHA cache
+  ciParse.ts             public forge remote recognition and CI run parsing
   highlight.ts           syntax tokens for diffs (prismjs)
   ai.ts                  AI commit catalog, model lookup, context probe and streaming generation
   aiCollector.ts         bounded staged / working-tree diff collection, sensitive-file screening and content fingerprinting
@@ -151,6 +153,7 @@ client invalidates.
 | `operation` | `git.operation.control` (continue / abort / skip a merge, rebase, cherry-pick or revert under way) |
 | `commit` | `git.commit.create`, `.revert`, `.cherryPick` |
 | `history` | `git.history.log`, `.show`, `.compare`, `.file`, `.blame` |
+| `ci` | `git.ci.status` |
 | `branch` | `git.branch.list`, `.create`, `.checkout`, `.rename`, `.delete`, `.merge`, `.rebase`, `.reset`, `.setUpstream` |
 | `rebase` | `git.rebase.plan`, `git.rebase.start` (interactive: pick, reword, squash, fixup, drop, reorder) |
 | `remote` | `git.remote.list`, `.add`, `.remove`, `.rename`, `.setUrl`, `.fetch`, `.pull`, `.push`, `.sync` |
@@ -237,6 +240,10 @@ Paseo installs a plugin per daemon, and the selected host supplies the bundle, t
   user has not configured an SSH command — `ssh -o BatchMode=yes` so a passphrase prompt fails instead of hanging.
   Host keys are never auto-accepted. `core/sanitize.ts` redacts URL user-info, `Authorization` headers and
   token-shaped strings from everything that leaves the process: RPC results, error details and `console` output.
+- **CI status.** The daemon uses `gh` for GitHub.com Actions and `glab` for GitLab.com pipelines with the CLI's existing
+  authentication. CI lookup prefers a supported `origin` fetch URL and otherwise uses the first supported fetch remote
+  in name order. It takes no repository write lock. The CLI receives a GET endpoint and commit SHA as argv. Run names
+  are redacted, and links are built from the validated project and numeric run ID. Unavailable status is omitted.
 
 ## 7. Bounds
 
@@ -244,6 +251,9 @@ All in `shared/limits.ts`: status entries (10 000, upstream), log page (200), se
 count, highlight size, blame lines, hunk count, stash / tag / branch list sizes, repository scan depth and count,
 command-line length chunks, max buffer per command. Past a bound the result says it was cut (`truncated`, `more`,
 `cutAt`); it never silently drops data.
+
+CI status bounds SHA batches, runs per SHA, output bytes and CLI deadlines. Successful and unavailable lookups expire
+from the bounded in-memory cache after a short TTL.
 
 ## 8. Internationalisation
 
@@ -283,6 +293,12 @@ One panel, three columns, drawn with React Native primitives and the host's them
   Graph, Branches, with the detail view pushed over it and a back control). The explorer location is simply narrow.
 - Density first: 24 px rows on desktop, 34 px where touched; icon buttons with hover hints; primary actions inline,
   everything else in a context menu (right-click on the web, long-press on touch, and a `⋯` button always).
+- Fetch, Pull, Push, Sync and More stay in the toolbar at every width. Below 400 px they move below the repository and
+  branch row, with wrapping for the controls.
+- In Changes, Ctrl/Cmd-click toggles files and folders. Shift-click selects a visible range within a section. The
+  selection bar offers batch actions on the unique files covered by the selection. The folder chevron controls folding.
+- `view.showCiStatus` defaults to on. The graph reads CI results in batches around its visible rows. Commit cards and
+  commit details list available runs with links to the forge.
 - Dialogs only where input or confirmation is needed, through the host's `Modal`.
 - Search and filter boxes on navigation, changes and graph; the graph searches message, author, hash, path and content.
 - Keyboard shortcuts on the web (in `web.ts`, active only while the panel has focus) and Command Center items

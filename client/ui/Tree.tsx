@@ -46,7 +46,7 @@ export interface TreeProps<Node> extends Omit<ListProps<TreeRow<Node>>, "data" |
   keyOf: (node: Node) => string;
   expanded: ReadonlySet<string>;
   onToggle: (key: string, node: Node) => void;
-  renderRow: (node: Node, row: TreeRowInfo) => ReactElement | null;
+  renderRow: (node: Node, row: TreeRowInfo, visibleRows: readonly TreeRow<Node>[]) => ReactElement | null;
   /** Rows drawn at most (architecture §7). Default 50 000. */
   limit?: number;
   /** Draw the vertical guides of each level (default true). */
@@ -76,7 +76,7 @@ export function Tree<Node>({ roots, childrenOf, keyOf, expanded, onToggle, rende
           selected: info.selected,
           focused: info.focused,
           toggle: () => onToggle(row.key, row.node),
-        });
+        }, rows);
         if (!guides || row.depth === 0) return body;
         return (
           <View style={{ height }}>
