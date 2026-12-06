@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CI_RUNS_MAX } from "../../../shared/limits.ts";
-import { ciForge, parseCiStatus } from "../../../server/ciParse.ts";
+import { CI_RECENT_RUNS_PER_PAGE, CI_RUNS_MAX } from "../../../shared/limits.ts";
+import { ciForge, parseCiBatch, parseCiStatus } from "../../../server/ciParse.ts";
 
 const SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
@@ -76,4 +76,39 @@ test("parseCiStatus parses GitLab pipelines and only flags truncated on extra va
   assert.ok(cut);
   assert.equal(cut.runs.length, CI_RUNS_MAX);
   assert.equal(cut.truncated, true);
+});
+
+test("parseCiBatch groups runs by valid SHA, enforces per-SHA cap and detects hasMore", () => {
+  const gh = { host: "github.com", project: "owner/repo" } as const;
+  const many = Array.from({ length: CI_RUNS_MAX + 1 }, (_, i) => ({
+    id: i + 1,
+    name: `Run ${i + 1}`,
+    head_sha: SHA,
+    status: "completed",
+    conclusion: "success",
+  }));
+  const ghBatch = parseCiBatch(
+    gh,
+    JSON.stringify({
+      total_count: many.length + 2,
+      workflow_runs: [
+        ...many,
+        { id: 500, name: "Other", head_sha: OTHER_SHA, status: "in_progress", conclusion: null },
+        { id: 501, name: "Bad SHA", head_sha: "not-a-hash", status: "completed", conclusion: "success" },
+      ],
+    }),
+  );
+  assert.equal(ghBatch.hasMore, false);
+  assert.equal(ghBatch.statuses.size, 2);
+  assert.equal(ghBatch.statuses.get(SHA)?.runs.length, CI_RUNS_MAX);
+  assert.equal(ghBatch.statuses.get(SHA)?.truncated, true);
+  assert.equal(ghBatch.statuses.get(OTHER_SHA)?.state, "pending");
+
+  const ghMore = parseCiBatch(gh, JSON.stringify({ total_count: 150, workflow_runs: [{ id: 1, head_sha: SHA, status: "completed", conclusion: "success" }] }));
+  assert.equal(ghMore.hasMore, true);
+
+  const gl = { host: "gitlab.com", project: "org/repo" } as const;
+  assert.equal(parseCiBatch(gl, JSON.stringify([{ id: 1, sha: SHA, status: "success" }])).hasMore, false);
+  const fullGl = Array.from({ length: CI_RECENT_RUNS_PER_PAGE }, (_, i) => ({ id: i + 1, sha: SHA, status: "success" }));
+  assert.equal(parseCiBatch(gl, JSON.stringify(fullGl)).hasMore, true);
 });

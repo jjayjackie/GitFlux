@@ -83,7 +83,7 @@ server/                  daemon half: Node APIs
   patch.ts               unified-diff parsing and partial-patch building (hunk and line staging)
   sequencer.ts           what operation is under way, files in conflict, labels (conflict, operation, rebase)
   blame.ts               blame --porcelain parsing and the blame handler
-  ci.ts                  bounded read-only Actions and pipeline lookups, with a per-repository SHA cache
+  ci.ts                  bounded read-only Actions and pipeline lookups, with repository and SHA caches
   ciParse.ts             public forge remote recognition and CI run parsing
   highlight.ts           syntax tokens for diffs (prismjs)
   ai.ts                  AI commit catalog, model lookup, context probe and streaming generation
@@ -242,8 +242,10 @@ Paseo installs a plugin per daemon, and the selected host supplies the bundle, t
   token-shaped strings from everything that leaves the process: RPC results, error details and `console` output.
 - **CI status.** The daemon uses `gh` for GitHub.com Actions and `glab` for GitLab.com pipelines with the CLI's existing
   authentication. CI lookup prefers a supported `origin` fetch URL and otherwise uses the first supported fetch remote
-  in name order. It takes no repository write lock. The CLI receives a GET endpoint and commit SHA as argv. Run names
-  are redacted, and links are built from the validated project and numeric run ID. Unavailable status is omitted.
+  in name order. It takes no repository write lock. The CLI receives a GET endpoint as argv. Requests for the same
+  repository and forge share one in-flight fetch of the latest 100 runs, grouped by commit SHA. If older runs may
+  exist, up to eight missing SHAs per request can get individual lookups. Run names are redacted, and links are built
+  from the validated project and numeric run ID. Unavailable status is omitted.
 
 ## 7. Bounds
 
@@ -252,8 +254,9 @@ count, highlight size, blame lines, hunk count, stash / tag / branch list sizes,
 command-line length chunks, max buffer per command. Past a bound the result says it was cut (`truncated`, `more`,
 `cutAt`); it never silently drops data.
 
-CI status bounds SHA batches, runs per SHA, output bytes and CLI deadlines. Successful and unavailable lookups expire
-from the bounded in-memory cache after a short TTL.
+CI requests accept up to 100 SHAs and return up to 10 runs per SHA. Each CLI call is limited to 4 MiB and 12 seconds.
+Successful lookups and unavailable responses (missing CLI, authentication failure, or HTTP 404) are cached for 60
+seconds. Transient errors use a 10-second cooldown and signal the graph to retry.
 
 ## 8. Internationalisation
 
@@ -297,8 +300,10 @@ One panel, three columns, drawn with React Native primitives and the host's them
   branch row, with wrapping for the controls.
 - In Changes, Ctrl/Cmd-click toggles files and folders. Shift-click selects a visible range within a section. The
   selection bar offers batch actions on the unique files covered by the selection. The folder chevron controls folding.
-- `view.showCiStatus` defaults to on. The graph reads CI results in batches around its visible rows. Commit cards and
-  commit details list available runs with links to the forge.
+- `view.showCiStatus` defaults to on. The graph requests CI status as soon as history loads and follows the visible
+  row range with a 48-row minimum and up to 16 rows of overscan on each side, capped at 100 rows per request. It
+  retains a bounded set of badges while scrolling and clears it when switching repositories or turning CI badges
+  off. Commit cards and commit details list available runs with links to the forge.
 - Dialogs only where input or confirmation is needed, through the host's `Modal`.
 - Search and filter boxes on navigation, changes and graph; the graph searches message, author, hash, path and content.
 - Keyboard shortcuts on the web (in `web.ts`, active only while the panel has focus) and Command Center items

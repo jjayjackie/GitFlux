@@ -45,17 +45,24 @@ export const BLAME_MAX_LINES = 20_000;
 export const COMMIT_FILES_MAX = 5_000;
 
 /** Commit hashes per CI status request and runs returned per commit. */
-export const CI_SHA_BATCH_MAX = 16;
+export const CI_SHA_BATCH_MAX = 100;
 export const CI_RUNS_MAX = 10;
 export const CI_RUN_NAME_MAX = 200;
 export const CI_RUN_URL_MAX = 2_048;
 
-/** Each lookup is a single bounded CLI request, with limited fan-out and short-lived in-memory results. */
+/** One recent page per repository, with a bounded SHA fallback on older history. */
+export const CI_RECENT_RUNS_PER_PAGE = 100;
+export const CI_FALLBACK_SHA_MAX = 8;
 export const CI_PARALLEL_MAX = 4;
-export const CI_TOOL_TIMEOUT_MS = 8_000;
-export const CI_TOOL_OUTPUT_MAX = 512 * 1024;
+export const CI_TOOL_TIMEOUT_MS = 12_000;
+export const CI_TOOL_OUTPUT_MAX = 4 * 1024 * 1024;
 export const CI_CACHE_TTL_MS = 60_000;
+export const CI_RETRY_TTL_MS = 10_000;
 export const CI_CACHE_MAX = 512;
+
+/** CI prefetch minimum and overscan around the graph's visible rows. */
+export const CI_WINDOW_MIN_ROWS = 48;
+export const CI_WINDOW_OVERSCAN = 16;
 
 /** Commits an interactive rebase may rewrite at once (`git.rebase.plan` lists so many at most). */
 export const REBASE_TODO_MAX = 500;
