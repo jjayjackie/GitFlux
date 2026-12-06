@@ -202,7 +202,7 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
   const primaryDisabled = !primaryAvailability.enabled || busyReason !== null;
   const arrowMuted = primaryDisabled && !primaryBusy;
   return (
-    <View style={{ padding: th.space.sm, gap: th.space.sm }} testID="ag-commit-composer">
+    <View style={{ paddingHorizontal: th.space.md, paddingTop: th.space.sm, paddingBottom: th.space.md, gap: 6 }} testID="ag-commit-composer">
       <TextField
         ref={input}
         label={t("commit.message")}
@@ -215,11 +215,55 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
         }}
         multiline
         minLines={2}
-        maxLines={8}
+        maxLines={6}
         plain={false}
         hint={subject ? tx(subject.level === "tooLong" ? "commit.subjectTooLong" : "commit.subjectLong", { length: subject.length, limit: subject.level === "tooLong" ? SUBJECT_HARD : SUBJECT_SOFT }) : undefined}
         testID="ag-commit-message"
       />
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "stretch",
+          borderRadius: th.radius.md,
+          overflow: "hidden",
+          backgroundColor: arrowMuted ? th.c.surface2 : th.c.accent,
+          borderWidth: arrowMuted ? 1 : 0,
+          borderColor: th.c.border,
+        }}
+      >
+        <Button
+          variant="primary"
+          icon={codicon.check}
+          label={primaryLabel}
+          hint={primaryHint}
+          busy={primaryBusy}
+          disabled={primaryDisabled}
+          reason={busyReason ?? blockedWords(primaryAvailability)}
+          onPress={() => void runPrimary()}
+          block
+          style={{ flex: 1, borderRadius: 0, borderWidth: 0, backgroundColor: "transparent", height: th.compact ? th.row + 4 : th.row + 6 }}
+          testID="ag-commit-button"
+        />
+        <View
+          aria-hidden
+          style={{
+            width: 1,
+            marginVertical: 5,
+            backgroundColor: arrowMuted ? th.c.border : th.c.accentForeground,
+            opacity: arrowMuted ? 1 : 0.3,
+          }}
+        />
+        <View ref={arrow} style={{ justifyContent: "center", paddingHorizontal: 3 }}>
+          <IconButton
+            icon={codicon.chevronDown}
+            size={th.icon - 2}
+            color={arrowMuted ? th.c.foregroundMuted : th.c.accentForeground}
+            label={t("commit.moreActions")}
+            onPress={() => menu.open(arrow.current, items)}
+            testID="ag-commit-menu"
+          />
+        </View>
+      </View>
       <AiCommitBar
         cwd={cwd}
         status={status}
@@ -232,42 +276,6 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
           input.current?.focus();
         }}
       />
-      <View style={{ flexDirection: "row", alignItems: "stretch", gap: arrowMuted ? 0 : 1 }}>
-        <Button
-          variant="primary"
-          icon={codicon.check}
-          label={primaryLabel}
-          hint={primaryHint}
-          busy={primaryBusy}
-          disabled={primaryDisabled}
-          reason={busyReason ?? blockedWords(primaryAvailability)}
-          onPress={() => void runPrimary()}
-          block
-          style={{ flex: 1, borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
-          testID="ag-commit-button"
-        />
-        <View
-          ref={arrow}
-          style={{
-            justifyContent: "center",
-            paddingHorizontal: th.space.xs,
-            backgroundColor: arrowMuted ? th.c.surface2 : th.c.accent,
-            borderWidth: arrowMuted ? 1 : 0,
-            borderLeftWidth: 0,
-            borderColor: th.c.border,
-            borderTopRightRadius: th.radius.md,
-            borderBottomRightRadius: th.radius.md,
-          }}
-        >
-          <IconButton
-            icon={codicon.chevronDown}
-            color={arrowMuted ? th.c.foregroundMuted : th.c.accentForeground}
-            label={t("commit.moreActions")}
-            onPress={() => menu.open(arrow.current, items)}
-            testID="ag-commit-menu"
-          />
-        </View>
-      </View>
       {error !== null && (
         <View style={{ flexDirection: "row", alignItems: "flex-start", borderWidth: 1, borderColor: th.c.statusDanger, borderRadius: th.radius.sm }}>
           <View style={{ flex: 1, minWidth: 0 }}>

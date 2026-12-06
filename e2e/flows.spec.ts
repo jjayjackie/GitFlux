@@ -77,14 +77,49 @@ test("changes: staging a file and unstaging it again", async ({ page }) => {
   expect(problems).toEqual([]);
 });
 
-test("changes: Ctrl/Shift multi-select shows batch bar and narrow toolbar keeps all sync actions visible", async ({ page }) => {
+test("changes: Ctrl/Shift multi-select survives view-mode toggle and narrow VS Code toolbar exposes categorized menu", async ({ page }) => {
   const problems = watchProblems(page);
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "280" }).toString()}`);
   const sidebar = page.getByTestId("preview-panel");
-  for (const id of ["ag-toolbar-fetch", "ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-sync", "ag-toolbar-more"]) {
-    await expect(sidebar.locator(`[role="button"][data-testid="${id}"]`)).toBeVisible();
+  const controls = ["ag-toolbar-repository", "ag-toolbar-branch-button", "ag-toolbar-sync", "ag-toolbar-more"] as const;
+  for (const id of controls) {
+    await expect(sidebar.getByTestId(id)).toBeVisible();
   }
+  await expect(sidebar.getByTestId("ag-toolbar-sync")).toHaveCount(1);
+  await expect(sidebar.getByTestId("ag-toolbar-sync-counts")).toHaveText("1↓ 2↑");
+  await expect(sidebar.getByTestId("ag-toolbar-branch-marks")).toHaveText("*+");
+
+  const panelBox = await sidebar.boundingBox();
+  expect(panelBox).not.toBeNull();
+  const centers: number[] = [];
+  for (const id of controls) {
+    const box = await sidebar.getByTestId(id).boundingBox();
+    expect(box, id).not.toBeNull();
+    expect(box!.x, `${id} left`).toBeGreaterThanOrEqual(panelBox!.x - 1);
+    expect(box!.x + box!.width, `${id} right`).toBeLessThanOrEqual(panelBox!.x + panelBox!.width + 1);
+    centers.push(box!.y + box!.height / 2);
+  }
+  for (const cy of centers) {
+    expect(Math.abs(cy - centers[0])).toBeLessThanOrEqual(4);
+  }
+
+  await sidebar.getByTestId("ag-toolbar-more").click();
+  const menu = sidebar.getByTestId("ag-menu");
+  await expect(menu).toBeVisible();
+  const topIds = await menu.locator('[role="menuitem"]').evaluateAll((nodes) => nodes.slice(0, 4).map((node) => node.getAttribute("data-testid")));
+  expect(topIds).toEqual(["ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-checkout", "ag-toolbar-fetch"]);
+  for (const id of ["ag-toolbar-menu-commit", "ag-toolbar-menu-changes", "ag-toolbar-menu-sync", "ag-toolbar-menu-branch", "ag-toolbar-menu-remote", "ag-toolbar-menu-stash", "ag-toolbar-menu-tags", "ag-toolbar-menu-worktrees"]) {
+    await expect(menu.getByTestId(id)).toBeVisible();
+  }
+  await menu.getByTestId("ag-toolbar-menu-sync").click();
+  await expect(menu.getByTestId("ag-menu-back")).toBeVisible();
+  await expect(menu.getByTestId("ag-toolbar-fetch-all")).toBeVisible();
+  await expect(menu.getByTestId("ag-toolbar-force-push")).toBeVisible();
+  await menu.getByTestId("ag-menu-back").click();
+  await expect(menu.getByTestId("ag-toolbar-pull")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
 
   const readme = sidebar.getByTestId("ag-changes-unstaged-file-README.md");
   const notes = sidebar.getByTestId("ag-changes-unstaged-file-notes.txt");
@@ -93,6 +128,10 @@ test("changes: Ctrl/Shift multi-select shows batch bar and narrow toolbar keeps 
   await notes.click({ modifiers: ["Shift"] });
   await expect(sidebar.getByTestId("ag-changes-selection")).toBeVisible();
   await expect(sidebar.getByTestId("ag-stage-selection")).toBeVisible();
+  // Switching tree -> list preserves selected files.
+  await sidebar.getByTestId("ag-changes-mode").click();
+  await expect(sidebar.getByTestId("ag-changes-selection")).toBeVisible();
+  await sidebar.getByTestId("ag-changes-mode").click();
   await sidebar.getByTestId("ag-changes-selection-clear").click();
   await expect(sidebar.getByTestId("ag-changes-selection")).toHaveCount(0);
   expect(problems).toEqual([]);
@@ -252,6 +291,8 @@ test("explorer sidebar opens diffs and commit files in the main workspace window
   await sidebar.getByTestId("ag-detail-back").click();
   await expect(sidebar.getByTestId("ag-detail-overlay")).toHaveCount(0);
   await sidebar.getByTestId("ag-toolbar-more").click();
+  await expect(sidebar.getByTestId("ag-menu")).toBeVisible();
+  await page.screenshot({ path: join(SCREENSHOTS, "flow-toolbar-menu.png") });
   const saved = page.waitForResponse((res) => res.url().includes(`/rpc/${host}/settings.view.write`));
   await sidebar.getByTestId("ag-toolbar-diff-placement").click();
   await saved;

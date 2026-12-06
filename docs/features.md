@@ -36,9 +36,10 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
   file-extension and semantic folder icons, each file's state and `+added −removed` counts. Use **Ctrl/⌘-click** to
   toggle and **Shift-click** to select a contiguous visible range across files and folders within a section (folder
   chevrons control folding; press **Escape** or Clear to exit batch selection). Stage, unstage, discard, resolve or copy
-  paths for a single file, a folder, a deduplicated multi-selection (via the selection bar, inline buttons or context
-  menu) or a whole group; open a file's diff, the file itself, its history or its blame; add it to `.gitignore`. A
-  filter narrows the lists.
+  paths for a single file, a folder, a deduplicated multi-selection (preserved across Tree/List view toggles and folder
+  compaction on refresh, via the selection bar, inline buttons or context menu) or a whole group; open a file's diff,
+  the file itself, its history or its blame; add it to `.gitignore`. A filter narrows the lists, shows `shown/total`
+  counts per section and labels group actions with the matched count.
 - **Discarding** asks first, listing the files (unless that confirmation is turned off in the settings). Untracked
   files go to the Trash; where the Trash cannot take them, the panel asks again before deleting them for good. Tracked
   changes are recorded in a safety snapshot first.
@@ -65,12 +66,7 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
 
 ## Toolbar
 
-The repository and its branch (press it to switch branch), the commits to pull and to push, and Fetch, Pull (merge,
-rebase or fast-forward only), Push (Publish for a branch with no upstream, choosing the remote), Sync and `⋯`. Every
-action stays visible at all sidebar widths: below 400 px the controls move onto a compact second row (with wrapping)
-instead of collapsing into `⋯`. Force push is
-in Push's menu: always with lease, only when the host's settings allow it, never to a protected branch, and after a
-confirmation naming the remote branch it replaces. The operation running ("Pushing…") shows in place of its button.
+A compact VS Code-style repository header bar: active repository on the left (opens a quick repository switcher when multiple repositories are discovered), and on the right the branch switcher (with VS Code dirty indicators: `*` unstaged, `+` staged, `!` conflict or operation in progress), a unified **Sync** action (`↻ 0↓ 3↑`, or **Publish Branch** when no upstream is set), and `⋯`. Clicking `⋯` opens a categorized menu with top-level **Pull**, **Push** (or **Publish Branch**), **Checkout to…** and **Fetch**, followed by **Commit**, **Changes**, **Pull, Push** (pull/sync modes, fetch all & prune, and force push with lease), **Branch**, **Remote**, **Stash**, **Tags** and **Worktrees** submenus, plus panel diff-placement, refresh, safety snapshots and shortcuts. It stays on a single clean row across desktop and sidebar widths, wrapping onto two compact rows only below 256 px. Force push is always with lease, only when the host's settings allow it, never to a protected branch, and after a confirmation naming the remote branch it replaces. Running sync operations show a spinner right inside the Sync button.
 The selected repository is fetched in the background every few minutes when auto-fetch is on (a setting), paused while
 the host is offline or the window is in the background. Pull and push results, and failures such as an unknown host
 key, a refused login, a rejected push or a missing upstream, are explained in words, with the next step offered (pull

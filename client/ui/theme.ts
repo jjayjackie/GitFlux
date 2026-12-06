@@ -14,7 +14,7 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useMemo } from "react";
 import type { TextStyle } from "react-native";
 import { useHostValue } from "../state/host.ts";
-import { DIFF_DARK, DIFF_LIGHT, GRAPH_BASE, GRAPH_UPSTREAM, HOVER, isDark, laneColors, SELECTED, SYNTAX_DARK, SYNTAX_LIGHT } from "./palette.ts";
+import { DIFF_DARK, DIFF_LIGHT, GRAPH_BASE, GRAPH_UPSTREAM, HOVER, isDark, laneColors, SELECTED, SHADOW, SYNTAX_DARK, SYNTAX_LIGHT } from "./palette.ts";
 import type { DiffPalette, SyntaxPalette } from "./palette.ts";
 
 export { isDark } from "./palette.ts";
@@ -58,6 +58,8 @@ export interface Theme {
   /** A row under the pointer, and a selected row: the theme has no translucent tokens. */
   hover: string;
   selected: string;
+  /** Floating surface elevation shadow (menus, cards). */
+  shadow: (typeof SHADOW)["dark"] | (typeof SHADOW)["light"];
   diff: DiffPalette;
   syntax: SyntaxPalette;
   /** Lane colours in order, then the upstream's and the base branch's own colours. */
@@ -95,6 +97,7 @@ function makeTheme(theme: PluginTheme, layout: PluginHostProps["layout"]): Theme
     radius: { sm: 4, md: 6, lg: 8 },
     hover: dark ? HOVER.dark : HOVER.light,
     selected: dark ? SELECTED.dark : SELECTED.light,
+    shadow: dark ? SHADOW.dark : SHADOW.light,
     diff: dark ? DIFF_DARK : DIFF_LIGHT,
     syntax: dark ? SYNTAX_DARK : SYNTAX_LIGHT,
     lanes: laneColors(c),

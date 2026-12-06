@@ -23,24 +23,32 @@ import { Row } from "../../ui/Row.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { TreeTwistie } from "../../ui/Tree.tsx";
+import { branchVisualState, formatBranchWithMarks } from "../toolbar/branchDisplay.ts";
 import { relativeTo } from "./model.ts";
 import { indentOf, Inline, useHovered } from "./rowKit.tsx";
 import type { RowViewProps } from "./rowKit.tsx";
 
 /** The branch as VS Code shows it beside a repository (upstream's branchLabel). */
-function branchLabel({ branch, head, changed, staged, merging, conflicted, operation }: Repository): string | null {
-  const name = branch ?? head?.slice(0, 8) ?? null;
+function branchLabel(repository: Repository): string | null {
+  const name = repository.branch ?? repository.head?.slice(0, 8) ?? null;
   if (name === null) return null;
-  return name + (changed ? "*" : "") + (staged ? "+" : "") + (merging || conflicted || operation !== null ? "!" : "");
+  return formatBranchWithMarks(name, repository);
 }
 
 /** VS Code's icon for it: the most pressing state, or the commit when no branch is checked out (upstream's branchIcon). */
-function branchIcon({ branch, changed, staged, merging, conflicted, operation }: Repository) {
-  if (branch === null) return codicon.gitCommit;
-  if (merging || conflicted || operation !== null) return codicon.gitBranchConflicts;
-  if (staged) return codicon.gitBranchStagedChanges;
-  if (changed) return codicon.gitBranchChanges;
-  return codicon.gitBranch;
+function branchIcon(repository: Repository) {
+  switch (branchVisualState(repository)) {
+    case "detached":
+      return codicon.gitCommit;
+    case "conflict":
+      return codicon.gitBranchConflicts;
+    case "staged":
+      return codicon.gitBranchStagedChanges;
+    case "changed":
+      return codicon.gitBranchChanges;
+    default:
+      return codicon.gitBranch;
+  }
 }
 
 export function RepositoryRow({ row, env }: RowViewProps<"repository">) {

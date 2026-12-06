@@ -39,8 +39,8 @@ import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { registerShortcuts } from "../../web.ts";
 import { FileTree } from "../files/FileTree.tsx";
-import { fileSelectionTargets, selectFileRows } from "../files/selection.ts";
-import type { FileSelection } from "../files/selection.ts";
+import { fileSelectionTargets, reconcileFileSelection, selectFileRows } from "../files/selection.ts";
+import type { TrackedFileSelection } from "../files/selection.ts";
 import { fileKey, fileNodes, filterFiles, folderKey, rowCount } from "../files/tree.ts";
 import { statusRefresh } from "../toolbar/useSync.ts";
 import { CommitComposer } from "./CommitComposer.tsx";
@@ -113,7 +113,7 @@ export function ChangesView({ cwd }: ChangesViewProps) {
         {status.cutAt !== null && <TooMany cwd={cwd} status={status} />}
         <CommitComposer cwd={cwd} status={status} operation={operation} />
         {filtering && (
-          <View style={{ paddingHorizontal: th.space.sm, paddingBottom: th.space.sm }}>
+          <View style={{ paddingHorizontal: th.space.md, paddingBottom: th.space.sm }}>
             <SearchField ref={search} label={t("changes.filterLabel")} value={filter} onChange={setFilter} debounceMs={150} testID="ag-changes-filter" />
           </View>
         )}
@@ -129,7 +129,11 @@ export function ChangesView({ cwd }: ChangesViewProps) {
           {headingActions}
         </Heading>
       ) : (
-        <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: th.space.xs, height: th.row, paddingHorizontal: th.space.sm }}>{headingActions}</View>
+        <View style={{ paddingTop: 4 }}>
+          <Heading title={t("shell.changes")} collapsed={false} onToggle={() => {}} collapsible={false} subtle count={total} testID="ag-pane-changes-narrow">
+            {headingActions}
+          </Heading>
+        </View>
       )}
       {!pane.collapsed && body}
     </View>
@@ -192,7 +196,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const openFile = useOpenFile();
   const actions = useChangeActions(cwd);
   const [room, setRoom] = useState(0);
-  const [selection, setSelection] = useState<(FileSelection & { section: SectionId; batch: boolean }) | null>(null);
+  const [selection, setSelection] = useState<(TrackedFileSelection & { section: SectionId; batch: boolean }) | null>(null);
   const box = useRef<View>(null);
   const folded = {
     conflicts: useCollapsed("changes.section.conflicts"),
@@ -205,22 +209,24 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const hasChanges = status.conflicts.length + status.staged.length + status.changes.length > 0;
   const sectionFiles = { conflicts, staged, changes };
   const activeFiles = selection ? sectionFiles[selection.section] : null;
+  const activeNodes = useMemo(() => (activeFiles ? fileNodes(activeFiles, mode) : null), [activeFiles, mode]);
+  const reconciled = useMemo(
+    () => (selection && activeNodes && activeFiles ? reconcileFileSelection(selection, activeNodes, activeFiles) : null),
+    [selection, activeNodes, activeFiles],
+  );
   const targets = useMemo(
-    () => (selection && activeFiles ? fileSelectionTargets(fileNodes(activeFiles, mode), selection.keys) : null),
-    [selection, activeFiles, mode],
+    () => (reconciled && activeNodes ? fileSelectionTargets(activeNodes, reconciled.keys) : null),
+    [reconciled, activeNodes],
   );
   const selectedFiles = targets?.files ?? [];
-  const hasSelection = selection?.batch === true && selectedFiles.length > 0;
+  const hasSelection = reconciled?.batch === true && selectedFiles.length > 0;
 
-  useEffect(() => setSelection(null), [filter, mode]);
+  const isFiltered = filter.trim() !== "";
+  useEffect(() => setSelection(null), [filter]);
   useEffect(() => {
-    if (!selection || !targets) return;
-    if (targets.keys.size === 0) {
-      setSelection((current) => (current === selection ? null : current));
-    } else if (targets.keys.size !== selection.keys.size) {
-      setSelection((current) => (current === selection ? { ...selection, keys: targets.keys } : current));
-    }
-  }, [selection, targets]);
+    if (!selection || reconciled === selection) return;
+    setSelection((current) => (current === selection ? reconciled : current));
+  }, [selection, reconciled]);
   useEffect(
     () => registerShortcuts(box.current, (chord) => {
       if (chord !== "Escape" || !hasSelection) return false;
@@ -274,13 +280,18 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
     ) : null;
   const busy = { disabled: actions.disabled, reason: actions.reason };
   const selectIn = (section: SectionId) => ({
-    keys: hasSelection && selection?.section === section ? targets?.keys : undefined,
+    keys: hasSelection && reconciled?.section === section ? targets?.keys : undefined,
     onSelect: (key: string, press: PressMode, rows: readonly { key: string }[]) =>
-      setSelection((current) => ({
-        section,
-        batch: press !== "single" || key.startsWith(folderKey("")),
-        ...selectFileRows(current?.section === section ? current : null, key, press, rows),
-      })),
+      setSelection((current) => {
+        const next = selectFileRows(current?.section === section ? current : null, key, press, rows);
+        const paths = fileSelectionTargets(fileNodes(sectionFiles[section], mode), next.keys).files.map((file) => file.path);
+        return {
+          section,
+          batch: press !== "single" || key.startsWith(folderKey("")),
+          ...next,
+          paths,
+        };
+      }),
   });
   const primaryButtons = (section: SectionId, files: readonly FileChange[], suffix: string, name?: string) => {
     if (section === "staged") {
@@ -329,7 +340,14 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
       title: t("changes.conflicts.title"),
       testID: "ag-changes-conflicts",
       actions: (
-        <IconButton icon={codicon.check} label={t("changes.conflicts.markAllResolved")} {...busy} onPress={() => actions.markResolved(conflicts)} testID="ag-mark-all-resolved" />
+        <IconButton
+          icon={codicon.check}
+          label={isFiltered ? t("changes.conflicts.markFilteredResolved", { count: conflicts.length }) : t("changes.conflicts.markAllResolved")}
+          disabled={actions.disabled || conflicts.length === 0}
+          reason={actions.reason}
+          onPress={() => actions.markResolved(conflicts)}
+          testID="ag-mark-all-resolved"
+        />
       ),
       tree: (
         <FileTree
@@ -370,7 +388,16 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
     staged: {
       title: t("changes.staged"),
       testID: "ag-changes-staged",
-      actions: <IconButton icon={codicon.remove} label={t("changes.unstageAll")} {...busy} onPress={() => actions.unstage(staged)} testID="ag-unstage-all" />,
+      actions: (
+        <IconButton
+          icon={codicon.remove}
+          label={isFiltered ? t("changes.unstageFiltered", { count: staged.length }) : t("changes.unstageAll")}
+          disabled={actions.disabled || staged.length === 0}
+          reason={actions.reason}
+          onPress={() => actions.unstage(staged)}
+          testID="ag-unstage-all"
+        />
+      ),
       tree: (
         <FileTree
           treeId="changes.staged"
@@ -408,8 +435,22 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
       testID: "ag-changes-unstaged",
       actions: (
         <>
-          <IconButton icon={codicon.discard} label={t("changes.discardAll")} {...busy} onPress={() => actions.discard(changes)} testID="ag-discard-all" />
-          <IconButton icon={codicon.add} label={t("changes.stageAll")} {...busy} onPress={() => actions.stage(changes)} testID="ag-stage-all" />
+          <IconButton
+            icon={codicon.discard}
+            label={isFiltered ? t("changes.discardFiltered", { count: changes.length }) : t("changes.discardAll")}
+            disabled={actions.disabled || changes.length === 0}
+            reason={actions.reason}
+            onPress={() => actions.discard(changes)}
+            testID="ag-discard-all"
+          />
+          <IconButton
+            icon={codicon.add}
+            label={isFiltered ? t("changes.stageFiltered", { count: changes.length }) : t("changes.stageAll")}
+            disabled={actions.disabled || changes.length === 0}
+            reason={actions.reason}
+            onPress={() => actions.stage(changes)}
+            testID="ag-stage-all"
+          />
         </>
       ),
       tree: (
@@ -466,11 +507,14 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
         const at = open.indexOf(section);
         const height = !collapsed && heights !== null && at !== -1 ? th.row + heights[at] : undefined;
         const item = config[section.id];
+        const countLabel = isFiltered ? t("changes.filteredCount", { shown: section.files.length, total: section.total }) : undefined;
         return (
           <Section
             key={section.id}
             title={item.title}
             count={section.total}
+            countLabel={countLabel}
+            subtle
             collapsed={collapsed}
             onToggle={toggle}
             actions={item.actions}

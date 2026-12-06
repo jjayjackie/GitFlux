@@ -101,6 +101,10 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   const th = useTheme();
   const { t } = useT();
   const narrow = useLayoutMode() === "narrow";
+  const [paneWidth, setPaneWidth] = useState(0);
+  // Adapt row and header density to the Graph pane's own width so dragging a wide split narrow protects subject & CI.
+  const compactRows = narrow || (paneWidth > 0 && paneWidth < 520);
+  const compactHeader = narrow || (paneWidth > 0 && paneWidth < 420);
   const { view, setView } = useView();
   const { prefs } = usePrefs();
   const dialogs = useDialogs();
@@ -375,7 +379,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
           testID="ag-graph-field"
         />
       </View>
-      {!narrow && (
+      {!compactHeader && (
         <IconButton
           icon={codicon.gitBranch}
           label={scope === "all" ? t("graph.scope.showCurrent") : t("graph.scope.showAll")}
@@ -384,7 +388,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
           testID="ag-graph-scope"
         />
       )}
-      {!narrow && <IconButton icon="GitMerge" label={t("graph.noMerges")} toggled={graph.noMerges} onPress={() => setGraph({ noMerges: !graph.noMerges })} testID="ag-graph-no-merges" />}
+      {!compactHeader && <IconButton icon="GitMerge" label={t("graph.noMerges")} toggled={graph.noMerges} onPress={() => setGraph({ noMerges: !graph.noMerges })} testID="ag-graph-no-merges" />}
       <IconButton icon={codicon.refresh} label={t("common.refresh")} onPress={() => void invalidateRepo(cwd)} testID="ag-graph-refresh" />
       <MoreButton items={moreItems} testID="ag-graph-more" />
     </View>
@@ -399,7 +403,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
         <List<Row>
           data={rows}
           keyOf={(row) => row.hash}
-          extraData={[selection, shownHash, followed, formatTime, narrow, ciByHash, prefs.showCiStatus]}
+          extraData={[selection, shownHash, followed, formatTime, compactRows, ciByHash, prefs.showCiStatus]}
           onViewableItemsChanged={trackVisible}
           renderRow={(row, info) => (
             <CommitRow
@@ -411,7 +415,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
               followed={followed}
               current={branch}
               ci={prefs.showCiStatus ? ciByHash.get(row.hash) : undefined}
-              narrow={narrow}
+              narrow={compactRows}
               time={row.pending ? "" : formatTime(row.time)}
               onPress={press}
               menu={row.pending ? [] : () => actions(targetOf(row))}
@@ -437,7 +441,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
 
   const pair = comparePair(selection.keys);
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <View style={{ flex: 1, minHeight: 0 }} onLayout={(event) => setPaneWidth(event.nativeEvent.layout.width)}>
       {header}
       {limited && (
         <Notice testID="ag-graph-only" text={t("graph.only.notice", { names: (only.refs ?? []).map(shortRef).join(", ") })}>

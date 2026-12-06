@@ -175,6 +175,12 @@ export const HOVER = { dark: "#FFFFFF14", light: "#00000014" } as const;
 /** The selected row: VS Code's list.inactiveSelectionBackground is a wash of the foreground; this is twice the hover. */
 export const SELECTED = { dark: "#FFFFFF24", light: "#00000018" } as const;
 
+/** Elevation shadow tokens for floating cards and menus (shared across dark and light themes). */
+export const SHADOW = {
+  dark: { shadowColor: "#000000", shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.42, shadowRadius: 16, elevation: 12 },
+  light: { shadowColor: "#000000", shadowOffset: { width: 0, height: 6 }, shadowOpacity: 0.2, shadowRadius: 12, elevation: 10 },
+} as const;
+
 /** The theme colours a lane cycles through, as upstream's usePaint: a lane keeps one colour all the way down. */
 export function laneColors(colors: { accent: string; statusWarning: string; statusSuccess: string; statusDanger: string; foregroundMuted: string }): string[] {
   return [colors.accent, colors.statusWarning, colors.statusSuccess, colors.statusDanger, colors.foregroundMuted];

@@ -50,9 +50,12 @@ interface WebElement {
   isContentEditable?: boolean;
   getAttribute?(name: string): string | null;
   querySelector?(selector: string): { click(): void } | null;
+  isConnected?: boolean;
   focus?(): void;
+  scrollIntoView?(options?: { block?: "nearest" | "start" | "center" | "end" }): void;
 }
 interface WebDocument {
+  activeElement?: unknown;
   elementsFromPoint?(x: number, y: number): WebElement[];
 }
 interface WebStorage {
@@ -267,9 +270,20 @@ export function clearTextSelection(): void {
   if (isWeb) web().getSelection?.()?.removeAllRanges?.();
 }
 
-/** Moves keyboard focus to `element` (the panel's root after a menu closes). A no-op on native. */
-export function focusElement(element: unknown): void {
-  asElement(element)?.focus?.();
+/** Moves keyboard focus to `element` when attached and verifies focus actually landed there. A no-op on native. */
+export function focusElement(element: unknown): boolean {
+  const target = asElement(element);
+  if (!target || target.isConnected === false || typeof target.focus !== "function") return false;
+  target.focus();
+  const doc = web().document;
+  return doc && "activeElement" in doc ? doc.activeElement === target : true;
+}
+
+/** Scrolls `element` into the nearest edge of its scroll container (for keyboard menu navigation). A no-op on native. */
+export function scrollElementIntoView(element: unknown): void {
+  const target = asElement(element);
+  if (!target || target.isConnected === false) return;
+  target.scrollIntoView?.({ block: "nearest" });
 }
 
 /** Styles React Native's types do not know, which only mean something in a browser: the pointer and text selection. */

@@ -255,7 +255,7 @@ function Repositories({ directory }: { directory: string }) {
         </>
       }
       nav={<NavView repositories={list} selected={selected} onSelect={select} cwd={cwd} truncated={data.truncated} />}
-      toolbar={<ToolbarView repository={selected} />}
+      toolbar={<ToolbarView key={cwd} repository={selected} repositories={list} onSelectRepository={select} />}
       changes={<ChangesView key={cwd} cwd={cwd} />}
       graph={<GraphView key={cwd} cwd={cwd} />}
       detail={<DetailView key={cwd} cwd={cwd} />}
