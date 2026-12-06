@@ -15,8 +15,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { View } from "react-native";
 import type { GestureResponderEvent, TextInput as NativeTextInput } from "react-native";
-import { CI_CACHE_TTL_MS, CI_SHA_BATCH_MAX, LOG_PAGE, LOG_PAGE_MAX } from "../../../shared/limits.ts";
-import { ciStatusRpc } from "../../../shared/rpc/ci.ts";
+import { CI_CACHE_MAX, CI_CACHE_TTL_MS, CI_RETRY_TTL_MS, LOG_PAGE, LOG_PAGE_MAX } from "../../../shared/limits.ts";
+import { ciStatusRpc, type CiStatus } from "../../../shared/rpc/ci.ts";
 import { historyLogRpc, isFilterEmpty } from "../../../shared/rpc/history.ts";
 import type { Log, LogFilter, LogScope } from "../../../shared/rpc/history.ts";
 import type { Commit } from "../../../shared/schemas.ts";
@@ -46,6 +46,7 @@ import { SearchField } from "../../ui/SearchField.tsx";
 import { Heading } from "../../ui/Section.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { ciWindow, type VisibleRange } from "./ciWindow.ts";
 import { useCommitActions, useRepoStatus } from "./commitActions.ts";
 import type { CommitTarget } from "./commitActions.ts";
 import { CommitRow } from "./CommitRow.tsx";
@@ -73,6 +74,7 @@ const FIELD_LABELS = {
 } as const;
 
 const NONE: readonly Commit[] = [];
+const INITIAL_CI_RANGE: VisibleRange = [0, 0];
 
 export function GraphView({ cwd }: GraphViewProps) {
   const { t } = useT();
@@ -90,7 +92,7 @@ export function GraphView({ cwd }: GraphViewProps) {
   return (
     <View testID="ag-graph" style={{ flex: 1, minHeight: 0 }}>
       {pane.titled && <Heading title={t("shell.graph")} collapsed={pane.collapsed} onToggle={pane.toggle} collapsible={pane.collapsible} testID="ag-pane-graph" />}
-      {!pane.collapsed && <Graph cwd={cwd} searchRef={search} focusToken={focusToken} />}
+      {!pane.collapsed && <Graph key={cwd} cwd={cwd} searchRef={search} focusToken={focusToken} />}
     </View>
   );
 }
@@ -223,28 +225,69 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   // Incoming and outgoing rows belong to the current branch's history: not drawn when the graph shows other refs only.
   const limited = only.refs !== null;
   const rows = useMemo<Row[]>(() => (filtered || limited ? [...commits] : withPending(commits, sync, names)), [filtered, limited, commits, sync, names]);
-  const [visibleStart, setVisibleStart] = useState(0);
+  const [viewport, setViewport] = useState({ scopeKey, filterKey, range: INITIAL_CI_RANGE });
+  const visibleRows = viewport.scopeKey === scopeKey && viewport.filterKey === filterKey ? viewport.range : INITIAL_CI_RANGE;
   const ciTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const trackVisible = useRef<NonNullable<ListProps<Row>["onViewableItemsChanged"]>>(({ viewableItems }) => {
-    const first = viewableItems[0]?.index;
-    if (first == null) return;
+    let first = Infinity;
+    let last = -1;
+    for (const { index } of viewableItems) {
+      if (index == null) continue;
+      first = Math.min(first, index);
+      last = Math.max(last, index);
+    }
+    if (last < 0) return;
     clearTimeout(ciTimer.current);
-    ciTimer.current = setTimeout(() => setVisibleStart(first), 200);
+    ciTimer.current = setTimeout(() => {
+      setViewport((current) => current.range[0] === first && current.range[1] === last ? current : { ...current, range: [first, last] });
+    }, 200);
   }).current;
   useEffect(() => {
-    setVisibleStart(0);
+    setViewport((current) => current.scopeKey === scopeKey && current.filterKey === filterKey
+      ? current
+      : { scopeKey, filterKey, range: INITIAL_CI_RANGE });
     return () => clearTimeout(ciTimer.current);
-  }, [queryEpochKey]);
+  }, [scopeKey, filterKey]);
   const ciHashes = useMemo(() => {
-    const start = Math.min(visibleStart, Math.max(0, rows.length - 1));
-    return rows.slice(start, start + CI_SHA_BATCH_MAX).filter((row) => !row.pending).map((row) => row.hash);
-  }, [rows, visibleStart]);
-  const ci = useGitQuery(ciStatusRpc, prefs.showCiStatus && !log.isPlaceholderData && ciHashes.length > 0 ? { cwd, hashes: ciHashes } : null, {
+    const { start, first, end } = ciWindow(rows.length, visibleRows);
+    // The server spends its older-SHA fallback budget in request order.
+    const windowRows = [...rows.slice(first, end), ...rows.slice(start, first).reverse()];
+    return windowRows.filter((row) => !row.pending).map((row) => row.hash);
+  }, [rows, visibleRows]);
+  const queryCi = prefs.showCiStatus && ready && !log.isPlaceholderData && ciHashes.length > 0;
+  const ci = useGitQuery(ciStatusRpc, queryCi ? { cwd, hashes: ciHashes } : null, {
     staleTime: CI_CACHE_TTL_MS,
-    refetchInterval: (data) => data?.statuses.some((status) => status.state === "pending") ? CI_CACHE_TTL_MS : false,
-    keepPrevious: true,
+    refetchInterval: (data) => {
+      if (data?.retryable) return CI_RETRY_TTL_MS;
+      return data?.statuses.some((status) => status.state === "pending") ? CI_CACHE_TTL_MS : false;
+    },
   });
-  const ciByHash = useMemo(() => new Map(ci.data?.statuses.map((status) => [status.hash, status])), [ci.data]);
+  // The repository-keyed graph retains badges when the query window moves.
+  const [ciByHash, setCiByHash] = useState<ReadonlyMap<string, CiStatus>>(() => new Map());
+  useEffect(() => {
+    if (!prefs.showCiStatus) {
+      setCiByHash((current) => current.size === 0 ? current : new Map());
+      return;
+    }
+    if (!queryCi || !ci.data) return;
+    const { statuses, partial, retryable } = ci.data;
+    setCiByHash((current) => {
+      if (current.size === 0 && statuses.length === 0) return current;
+      const next = new Map(current);
+      if (!partial && !retryable) {
+        for (const hash of ciHashes) next.delete(hash);
+      }
+      for (const status of statuses) {
+        next.delete(status.hash);
+        next.set(status.hash, status);
+      }
+      for (const hash of next.keys()) {
+        if (next.size <= CI_CACHE_MAX) break;
+        next.delete(hash);
+      }
+      return next;
+    });
+  }, [prefs.showCiStatus, queryCi, ci.data, ciHashes]);
   const rails = useMemo(() => (filtered ? null : layout(rows)), [filtered, rows]);
   const lanesCut = rails !== null && widestRail(rails) > MOST_LANES;
   const order = useMemo(() => rows.filter((row) => !row.pending).map((row) => row.hash), [rows]);

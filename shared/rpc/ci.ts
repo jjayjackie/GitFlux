@@ -26,5 +26,9 @@ export type CiStatus = z.infer<typeof ciStatusSchema>;
 export const ciStatusRpc = defineRpc({
   name: "git.ci.status",
   input: cwdInput.extend({ hashes: z.array(hashSchema).min(1, invalid("Name at least one commit")).max(CI_SHA_BATCH_MAX, invalid("Too many CI lookups at once")) }),
-  output: z.object({ statuses: z.array(ciStatusSchema).max(CI_SHA_BATCH_MAX) }),
+  output: z.object({
+    statuses: z.array(ciStatusSchema).max(CI_SHA_BATCH_MAX),
+    retryable: z.literal(true).optional(),
+    partial: z.literal(true).optional(),
+  }),
 });
