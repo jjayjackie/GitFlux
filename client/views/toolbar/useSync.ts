@@ -46,6 +46,8 @@ export interface Sync {
   /** The working state (undefined until read). */
   status: Status | undefined;
   remotes: readonly RemoteEntry[];
+  /** True once the repository's remote list query has resolved at least once. */
+  remotesLoaded: boolean;
   fetch(options?: { all?: boolean; prune?: boolean }): Promise<void>;
   /** Pulls with `mode`, which is remembered as the Pull button's; the remembered one when omitted. */
   pull(mode?: PullMode): Promise<void>;
@@ -254,6 +256,7 @@ export function useSync(cwd: string): Sync {
   return {
     status,
     remotes: remoteQuery.data?.remotes ?? [],
+    remotesLoaded: remoteQuery.data !== undefined,
     fetch,
     pull,
     pullFrom,

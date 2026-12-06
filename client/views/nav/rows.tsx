@@ -3,6 +3,7 @@
 // This file: the dispatcher, section headings with their actions, the loading / empty / cut / failed notices, and the
 // folders of the branch trees; the rest of the rows are in the files beside it.
 
+import { LIST_MAX } from "../../../shared/limits.ts";
 import { useT } from "../../i18n/messages.ts";
 import { AddRemoteDialog } from "../../dialogs/refs/AddRemoteDialog.tsx";
 import type { AddRemoteDialogProps } from "../../dialogs/refs/AddRemoteDialog.tsx";
@@ -117,6 +118,7 @@ function SectionActions({ section, env }: { section: NavSection; env: NavEnv }) 
     case "stashes": {
       const gate = env.gate("allowForceDelete");
       const none = env.stashes.length === 0;
+      const truncatedReason = env.stashesTruncated ? t("stash.clearDialog.truncated", { count: LIST_MAX }) : null;
       return (
         <>
           <IconButton icon={codicon.add} label={t("stash.save")} onPress={() => env.dispatch({ type: "stash" })} testID="ag-nav-stash" />
@@ -124,9 +126,9 @@ function SectionActions({ section, env }: { section: NavSection; env: NavEnv }) 
             icon="Trash2"
             label={t("stash.clear")}
             danger
-            disabled={!gate.allowed || none}
-            reason={gate.reason}
-            onPress={() => dialogs.open<ClearStashesDialogProps>(ClearStashesDialog, { cwd, stashes: env.stashes })}
+            disabled={!gate.allowed || none || env.stashesTruncated}
+            reason={!gate.allowed ? gate.reason : truncatedReason}
+            onPress={() => dialogs.open<ClearStashesDialogProps>(ClearStashesDialog, { cwd, stashes: env.stashes, truncated: env.stashesTruncated })}
             testID="ag-nav-clear-stashes"
           />
         </>

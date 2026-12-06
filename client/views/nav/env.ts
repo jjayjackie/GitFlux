@@ -54,6 +54,8 @@ export interface NavEnv {
   repositories: readonly Repository[];
   /** The stashes as listed (the Stashes heading's "Clear All…" names each). */
   stashes: readonly StashEntry[];
+  /** Whether the stash list was cut off at LIST_MAX (blocks "Clear All…"). */
+  stashesTruncated: boolean;
   selectedRoot: string;
   onSelect(root: string): void;
   dispatch(command: GitCommand): boolean;

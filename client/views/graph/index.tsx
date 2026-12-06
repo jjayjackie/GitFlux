@@ -11,10 +11,10 @@
 // kept with the tab in `useView().view.graph`.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
-import { View } from "react-native";
-import type { GestureResponderEvent, TextInput as NativeTextInput } from "react-native";
+import { Pressable, View } from "react-native";
+import type { GestureResponderEvent, PressableStateCallbackType, TextInput as NativeTextInput } from "react-native";
 import { CI_CACHE_MAX, CI_CACHE_TTL_MS, CI_RETRY_TTL_MS, LOG_PAGE, LOG_PAGE_MAX } from "../../../shared/limits.ts";
 import { ciStatusRpc, type CiStatus } from "../../../shared/rpc/ci.ts";
 import { historyLogRpc, isFilterEmpty } from "../../../shared/rpc/history.ts";
@@ -22,7 +22,7 @@ import type { Log, LogFilter, LogScope } from "../../../shared/rpc/history.ts";
 import type { Commit } from "../../../shared/schemas.ts";
 import { SnapshotsDialog } from "../../dialogs/history/SnapshotsDialog.tsx";
 import { useT } from "../../i18n/messages.ts";
-import { useLayoutMode, usePane } from "../../layout/pane.ts";
+import { NarrowTabActionsContext, useLayoutMode, usePane } from "../../layout/pane.ts";
 import { useFormatTime } from "../../state/format.ts";
 import { useHost } from "../../state/host.ts";
 import { keys } from "../../state/keys.ts";
@@ -39,6 +39,8 @@ import { separator } from "../../ui/floating/context.ts";
 import type { MenuItem } from "../../ui/floating/context.ts";
 import { CardArea } from "../../ui/floating/HoverCard.tsx";
 import { MoreButton, useMenu } from "../../ui/floating/Menu.tsx";
+import { useHint } from "../../ui/floating/Tooltip.tsx";
+import { Glyph } from "../../ui/Glyph.tsx";
 import { IconButton } from "../../ui/IconButton.tsx";
 import { List } from "../../ui/List.tsx";
 import type { ListProps } from "../../ui/List.tsx";
@@ -80,14 +82,12 @@ export function GraphView({ cwd }: GraphViewProps) {
   const { t } = useT();
   const pane = usePane("graph");
   const search = useRef<NativeTextInput>(null);
-  // Asked to focus the search while folded: unfold, and focus once the body is there.
+  // Asked to focus the search while folded or collapsed in narrow mode: reveal, then focus once mounted.
   const [focusToken, setFocusToken] = useState(0);
   useCommand(["focus-search"], (command) => {
     if (command.type !== "focus-search" || command.area !== "graph") return false; // another area's: pass it on
-    if (pane.collapsed) {
-      pane.toggle();
-      setFocusToken((n) => n + 1);
-    } else search.current?.focus();
+    if (pane.collapsed) pane.toggle();
+    setFocusToken((n) => n + 1);
   });
   return (
     <View testID="ag-graph" style={{ flex: 1, minHeight: 0 }}>
@@ -101,6 +101,7 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   const th = useTheme();
   const { t } = useT();
   const narrow = useLayoutMode() === "narrow";
+  const setNarrowTabActions = useContext(NarrowTabActionsContext);
   const [paneWidth, setPaneWidth] = useState(0);
   // Adapt row and header density to the Graph pane's own width so dragging a wide split narrow protects subject & CI.
   const compactRows = narrow || (paneWidth > 0 && paneWidth < 520);
@@ -116,14 +117,24 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   const dispatch = useDispatch();
   const status = useRepoStatus(cwd);
   const actions = useCommitActions(cwd);
-  const fieldMenu = useMenu();
   const fieldAnchor = useRef<View>(null);
+  const fieldHint = useHint(t("graph.field.label"));
+  const [searchOpen, setSearchOpen] = useState(() => view.graph.search !== "");
+  const handledFocus = useRef(0);
 
   useEffect(() => {
-    if (focusToken > 0) searchRef.current?.focus();
-  }, [focusToken, searchRef]);
+    if (focusToken <= handledFocus.current) return;
+    handledFocus.current = focusToken;
+    if (narrow) {
+      setSearchOpen(true);
+      setTimeout(() => searchRef.current?.focus(), 0);
+    } else {
+      searchRef.current?.focus();
+    }
+  }, [focusToken, narrow, searchRef]);
 
   const graph = view.graph;
+  const showNarrowSearch = searchOpen || graph.search !== "";
   const scope = graph.scope ?? prefs.graphScope;
   // "Show only this branch" (a ref's menu): the history of the refs chosen in this repository, instead of the scope.
   const only = useGraphOnly(cwd);
@@ -301,8 +312,17 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
   useEffect(() => setSelection((current) => pruneSelection(current, order)), [order]);
   const shownHash = detail.kind === "commit" ? detail.hash : null;
 
-  const setGraph = (patch: Partial<typeof graph>) => setView({ graph: { ...graph, ...patch } });
+  const setGraph = useCallback((patch: Partial<typeof graph>) => setView({ graph: { ...graph, ...patch } }), [setView, graph]);
   const clearFilter = () => setGraph({ search: "", noMerges: false });
+  const toggleNarrowSearch = useCallback(() => {
+    if (showNarrowSearch) {
+      setSearchOpen(false);
+      if (graph.search !== "") setGraph({ search: "" });
+    } else {
+      setSearchOpen(true);
+      setTimeout(() => searchRef.current?.focus(), 0);
+    }
+  }, [showNarrowSearch, graph.search, setGraph, searchRef]);
 
   const press = (row: Row, event: GestureResponderEvent) => {
     if (row.pending) {
@@ -338,12 +358,41 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
 
   const fieldItems = (): MenuItem[] =>
     FIELDS.map((field) => ({ id: field, label: t(FIELD_LABELS[field]), checked: field === graph.field, onPress: () => setGraph({ field }), testID: `ag-graph-field-${field}` }));
-  const moreItems = (): MenuItem[] => [
-    { id: "scope", label: scope === "all" ? t("graph.scope.showCurrent") : t("graph.scope.showAll"), icon: codicon.gitBranch, onPress: () => setGraph({ scope: scope === "all" ? "current" : "all", only: null }) },
-    { id: "merges", label: t("graph.noMerges"), checked: graph.noMerges, onPress: () => setGraph({ noMerges: !graph.noMerges }) },
-    separator("s-safety"),
-    { id: "snapshots", label: t("graph.snapshots"), icon: codicon.history, onPress: () => dialogs.open(SnapshotsDialog, { cwd }), testID: "ag-graph-snapshots" },
-  ];
+  const fieldMenu = useMenu(fieldItems);
+  const moreItems = useCallback(
+    (): MenuItem[] => [
+      { id: "scope", label: scope === "all" ? t("graph.scope.showCurrent") : t("graph.scope.showAll"), icon: codicon.gitBranch, onPress: () => setGraph({ scope: scope === "all" ? "current" : "all", only: null }) },
+      { id: "merges", label: t("graph.noMerges"), checked: graph.noMerges, onPress: () => setGraph({ noMerges: !graph.noMerges }) },
+      ...(narrow
+        ? [
+            separator("refresh-sep"),
+            { id: "refresh", label: t("common.refresh"), icon: codicon.refresh, onPress: () => void invalidateRepo(cwd), testID: "ag-graph-refresh" },
+          ]
+        : []),
+      separator("safety-sep"),
+      { id: "snapshots", label: t("graph.snapshots"), icon: codicon.history, onPress: () => dialogs.open(SnapshotsDialog, { cwd }), testID: "ag-graph-snapshots" },
+    ],
+    [scope, t, graph.noMerges, narrow, invalidateRepo, cwd, dialogs, setGraph],
+  );
+
+  const searchToggleLabel = t("graph.search");
+  const narrowActions = useMemo(
+    () => (
+      <>
+        <IconButton icon="Search" label={searchToggleLabel} toggled={showNarrowSearch} onPress={toggleNarrowSearch} testID="ag-graph-filter-toggle" />
+        <MoreButton items={moreItems} testID="ag-graph-more" />
+      </>
+    ),
+    [searchToggleLabel, showNarrowSearch, toggleNarrowSearch, moreItems],
+  );
+  useLayoutEffect(() => {
+    if (!narrow || !setNarrowTabActions) return;
+    setNarrowTabActions(narrowActions);
+  }, [narrow, narrowActions, setNarrowTabActions]);
+  useLayoutEffect(() => {
+    if (!narrow || !setNarrowTabActions) return;
+    return () => setNarrowTabActions(null);
+  }, [narrow, setNarrowTabActions]);
 
   const capped = !filtered && more && commits.length >= LOG_PAGE_MAX;
   const footer = filtered && more ? (
@@ -356,7 +405,48 @@ function Graph({ cwd, searchRef, focusToken }: { cwd: string; searchRef: RefObje
     </T>
   ) : undefined;
 
-  const header = (
+  const header = narrow ? (
+    showNarrowSearch ? (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, paddingHorizontal: th.space.md, paddingVertical: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
+        <SearchField
+          ref={searchRef}
+          label={t("graph.search")}
+          placeholder={t("graph.searchIn", { field: t(FIELD_LABELS[graph.field]) })}
+          value={graph.search}
+          onChange={(search) => setGraph({ search })}
+          debounceMs={300}
+          count={filtered && log.data ? t("common.results", { count: commits.length }) : undefined}
+          style={{ flex: 1, minWidth: 80 }}
+          testID="ag-graph-search"
+        />
+        <View ref={fieldAnchor} collapsable={false} style={{ flexShrink: 0 }}>
+          <Pressable
+            {...fieldHint}
+            accessibilityRole="button"
+            accessibilityLabel={t(FIELD_LABELS[graph.field])}
+            onPress={() => fieldMenu.open(fieldAnchor.current, fieldItems)}
+            testID="ag-graph-field"
+            style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 2,
+              height: th.row + 4,
+              paddingHorizontal: th.space.sm,
+              borderRadius: th.radius.md,
+              borderWidth: 1,
+              borderColor: th.c.border,
+              backgroundColor: pressed ? th.c.surface2 : hovered ? th.hover : th.c.surface1,
+            })}
+          >
+            <T size={th.small} tone="muted" weight="500" lines={1}>
+              {t(FIELD_LABELS[graph.field])}
+            </T>
+            <Glyph icon={codicon.chevronDown} size={th.icon - 5} color={th.c.foregroundMuted} />
+          </Pressable>
+        </View>
+      </View>
+    ) : null
+  ) : (
     <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, paddingHorizontal: th.space.sm, paddingVertical: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
       <SearchField
         ref={searchRef}

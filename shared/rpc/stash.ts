@@ -4,7 +4,7 @@
 
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { MESSAGE_MAX } from "../limits.ts";
+import { LIST_MAX, MESSAGE_MAX } from "../limits.ts";
 import { confirmed, cwdSchema, fileSchema, hashSchema, stashEntrySchema } from "../schemas.ts";
 import { cwdInput, nothing, pathsSchema } from "./common.ts";
 
@@ -52,8 +52,20 @@ export const stashDropRpc = defineRpc({
   output: nothing,
 });
 
-/** Drops every stash. Needs the `allowForceDelete` setting. */
-export const stashClearRpc = defineRpc({ name: "git.stash.clear", input: z.object({ cwd: cwdSchema, confirm: confirmed }), output: nothing });
+/** Drops every stash. Needs the `allowForceDelete` setting. When `expected` is provided, requires the full list to still match (else STALE_STATE; fails closed past LIST_MAX). */
+export const stashClearRpc = defineRpc({
+  name: "git.stash.clear",
+  input: z.object({
+    cwd: cwdSchema,
+    confirm: confirmed,
+    expected: z
+      .object({
+        hashes: z.array(hashSchema).max(LIST_MAX),
+      })
+      .optional(),
+  }),
+  output: nothing,
+});
 
 /**
  * The files a stash changed against the commit it was made on, untracked ones (stashed with -u) as added, at most

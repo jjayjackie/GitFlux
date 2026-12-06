@@ -197,6 +197,27 @@ test("clear needs the allowForceDelete switch", async (t) => {
   assert.equal((await stashes(repo)).length, 0);
 });
 
+test("clear with expected rejects STALE_STATE when a stash is added externally and clears when matched", async (t) => {
+  const repo = base(t);
+  repo.write("a.txt", "first\n");
+  await save(repo);
+  const initial = await stashes(repo);
+  const allowed = startPlugin({ policy: { allowForceDelete: true } });
+  t.after(() => allowed.stop());
+
+  repo.write("a.txt", "second\n");
+  await save(repo);
+  const stale = await failure(allowed.call(stashClearRpc, { cwd: repo.cwd, confirm: true, expected: { hashes: initial.map((s) => s.hash) } }));
+  assert.equal(stale.code, "STALE_STATE");
+  assert.equal((await failure(allowed.call(stashClearRpc, { cwd: repo.cwd, confirm: true, expected: { hashes: [] } }))).code, "STALE_STATE");
+  const updated = await stashes(repo);
+  assert.equal(updated.length, 2);
+
+  await allowed.call(stashClearRpc, { cwd: repo.cwd, confirm: true, expected: { hashes: updated.map((s) => s.hash) } });
+  assert.equal((await stashes(repo)).length, 0);
+  await allowed.call(stashClearRpc, { cwd: repo.cwd, confirm: true, expected: { hashes: [] } });
+});
+
 test("show refuses what is not a stash; saving amid conflicts is MERGE_CONFLICT", async (t) => {
   const repo = base(t);
   const commit = repo.head();

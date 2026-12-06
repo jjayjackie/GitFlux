@@ -56,7 +56,12 @@ export interface Floating {
   root: RefObject<View | null>;
   hint(anchor: View, text: string): void;
   unhint(): void;
-  menu(anchor: Anchor, items: MenuItem[]): void;
+  /** Opens a menu and returns its id (0 outside a PanelRoot). */
+  menu(anchor: Anchor, items: MenuItem[]): number;
+  /** Replaces the items of the open (or pending-measurement) menu `id`, keeping its surface mounted. */
+  updateMenu(id: number, items: MenuItem[]): void;
+  /** Whether menu `id` is currently open or awaiting anchor measurement. */
+  isMenuOpen(id: number): boolean;
   closeMenu(): void;
   /** A hover card for a row; `area` is the part of the panel it keeps clear of; `pinned` stays until something else is pressed. */
   card(row: View, area: View | null, content: ReactNode, pinned: boolean): void;
@@ -74,7 +79,9 @@ const NOTHING: Floating = {
   root: { current: null },
   hint() {},
   unhint() {},
-  menu() {},
+  menu: () => 0,
+  updateMenu() {},
+  isMenuOpen: () => false,
   closeMenu() {},
   card() {},
   uncard() {},

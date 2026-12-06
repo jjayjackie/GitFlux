@@ -18,19 +18,22 @@ type Mode = "ff" | "no-ff" | "ff-only" | "squash";
 
 export interface MergeDialogProps {
   cwd: string;
-  /** What to merge (a branch, tag or commit). */
+  /** What to merge (a branch, full ref, tag or commit). */
   revision: string;
+  /** Optional short label for display; defaults to `revision`. */
+  label?: string;
   /** The current branch; null when HEAD is detached. */
   current: string | null;
 }
 
-export function MergeDialog({ open, onClose, cwd, revision, current }: DialogProps & MergeDialogProps) {
+export function MergeDialog({ open, onClose, cwd, revision, label, current }: DialogProps & MergeDialogProps) {
   const { t } = useT();
   const toast = useToast();
   const [mode, setMode] = useState<Mode>("ff");
   const [message, setMessage] = useState("");
   const merge = useGitMutation(branchMergeRpc, { cwd, label: "merging" });
-  const words = { ref: revision, current: current ?? "HEAD" };
+  const display = label ?? revision;
+  const words = { ref: display, current: current ?? "HEAD" };
   const report = (result: MergeResult) => {
     if (result === "conflict") toast.show(t("branch.mergeDialog.conflict", words), { variant: "warning" });
     else if (result === "up-to-date") toast.show(t("branch.mergeDialog.upToDate", words), { variant: "info" });
@@ -44,7 +47,7 @@ export function MergeDialog({ open, onClose, cwd, revision, current }: DialogPro
     <FormDialog
       open={open}
       onClose={onClose}
-      title={t("branch.mergeDialog.title", { ref: revision })}
+      title={t("branch.mergeDialog.title", { ref: display })}
       icon="GitMerge"
       submitLabel={t("branch.mergeDialog.submit")}
       canSubmit={!merge.disabled}

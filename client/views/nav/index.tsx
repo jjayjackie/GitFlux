@@ -7,15 +7,17 @@
 // Dialogs are in client/dialogs/refs/; the ref commands (checkout, merge, rebase, create-branch, create-tag, stash)
 // are dispatched to RefActions, which is mounted whatever the layout shows.
 
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import type { TextInput } from "react-native";
 import type { Repository } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
+import { NarrowTabActionsContext, useLayoutMode } from "../../layout/pane.ts";
 import { useFormatTime } from "../../state/format.ts";
 import { useCommand, useDetail, useDispatch } from "../../state/selection.ts";
 import { toggleId, useExpanded, useView } from "../../state/view.ts";
 import { useDialogs } from "../../ui/Dialog.tsx";
+import { IconButton } from "../../ui/IconButton.tsx";
 import { List } from "../../ui/List.tsx";
 import { SearchField } from "../../ui/SearchField.tsx";
 import { useTheme } from "../../ui/theme.ts";
@@ -46,11 +48,15 @@ const sectionId = (section: NavSection) => `nav.${section}`;
 export function NavView({ repositories, selected, onSelect, cwd, truncated }: NavViewProps) {
   const th = useTheme();
   const { t } = useT();
+  const narrow = useLayoutMode() === "narrow";
+  const setNarrowTabActions = useContext(NarrowTabActionsContext);
   const { view, setView } = useView();
   const [expanded, toggleKey] = useExpanded("nav");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [focused, setFocused] = useState<string | null>(null);
   const filtering = normalizeFilter(filter) !== "";
+  const showNarrowSearch = searchOpen || filter !== "";
 
   const collapsedIds = view.collapsed;
   const collapsed = useMemo(() => new Set(NAV_SECTIONS.filter((section) => collapsedIds.includes(sectionId(section)))), [collapsedIds]);
@@ -64,6 +70,7 @@ export function NavView({ repositories, selected, onSelect, cwd, truncated }: Na
         expanded,
         repositories,
         repositoriesTruncated: truncated,
+        hideSingleRepository: narrow,
         branches: data.branches,
         remotes: data.remotes,
         tags: data.tags,
@@ -71,14 +78,41 @@ export function NavView({ repositories, selected, onSelect, cwd, truncated }: Na
         worktrees: data.worktrees,
         submodules: data.submodules,
       }),
-    [filter, collapsed, expanded, repositories, truncated, data.branches, data.remotes, data.tags, data.stashes, data.worktrees, data.submodules],
+    [filter, collapsed, expanded, repositories, truncated, narrow, data.branches, data.remotes, data.tags, data.stashes, data.worktrees, data.submodules],
   );
 
   const search = useRef<TextInput>(null);
+  const toggleFilter = useCallback(() => {
+    if (showNarrowSearch) {
+      setSearchOpen(false);
+      setFilter("");
+    } else {
+      setSearchOpen(true);
+      setTimeout(() => search.current?.focus(), 0);
+    }
+  }, [showNarrowSearch]);
   useCommand(["focus-search"], (command) => {
     if (command.type !== "focus-search" || command.area !== "nav") return false; // another area's: pass it on
-    search.current?.focus();
+    if (narrow) {
+      setSearchOpen(true);
+      setTimeout(() => search.current?.focus(), 0);
+    } else {
+      search.current?.focus();
+    }
   });
+  const filterToggleLabel = t("nav.filter");
+  const narrowActions = useMemo(
+    () => <IconButton icon="Search" label={filterToggleLabel} toggled={showNarrowSearch} onPress={toggleFilter} testID="ag-nav-filter-toggle" />,
+    [filterToggleLabel, showNarrowSearch, toggleFilter],
+  );
+  useLayoutEffect(() => {
+    if (!narrow || !setNarrowTabActions) return;
+    setNarrowTabActions(narrowActions);
+  }, [narrow, narrowActions, setNarrowTabActions]);
+  useLayoutEffect(() => {
+    if (!narrow || !setNarrowTabActions) return;
+    return () => setNarrowTabActions(null);
+  }, [narrow, setNarrowTabActions]);
 
   const [detail, setDetail] = useDetail();
   const dispatch = useDispatch();
@@ -93,6 +127,7 @@ export function NavView({ repositories, selected, onSelect, cwd, truncated }: Na
     current: data.status ? data.status.branch : selected.branch,
     repositories,
     stashes: data.stashes.items ?? [],
+    stashesTruncated: data.stashes.truncated,
     selectedRoot: selected.root,
     onSelect,
     dispatch,
@@ -114,17 +149,19 @@ export function NavView({ repositories, selected, onSelect, cwd, truncated }: Na
 
   return (
     <View style={{ flex: 1, minHeight: 0 }} testID="ag-nav">
-      <View style={{ paddingHorizontal: th.space.sm, paddingVertical: th.space.xs }}>
-        <SearchField
-          ref={search}
-          label={t("nav.filterLabel")}
-          placeholder={t("nav.filter")}
-          value={filter}
-          onChange={setFilter}
-          debounceMs={150}
-          testID="ag-nav-filter"
-        />
-      </View>
+      {(!narrow || showNarrowSearch) && (
+        <View style={{ paddingHorizontal: narrow ? th.space.md : th.space.sm, paddingVertical: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
+          <SearchField
+            ref={search}
+            label={t("nav.filterLabel")}
+            placeholder={t("nav.filter")}
+            value={filter}
+            onChange={setFilter}
+            debounceMs={150}
+            testID="ag-nav-filter"
+          />
+        </View>
+      )}
       <List data={rows} keyOf={(row) => row.key} renderRow={(row) => <NavRowView row={row} env={env} />} extraData={env} accessibilityLabel={t("nav.title")} testID="ag-nav-list" />
     </View>
   );

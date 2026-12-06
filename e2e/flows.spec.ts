@@ -628,6 +628,190 @@ test("promotional media screenshots", async ({ page }) => {
   expect(problems).toEqual([]);
 });
 
+test("narrow: unified collapsible search, single-repo hiding, parity submenus, and live reactive busy menu", async ({ page }) => {
+  const problems = watchProblems(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "320", host: "e2e-ui-parity" }).toString()}`);
+  const sidebar = page.getByTestId("preview-panel");
+  await expect(sidebar.getByTestId("ag-commit-message")).toBeVisible();
+
+  // 1. Changes tab: collapsible filter sits above the commit composer in narrow mode.
+  await expect(sidebar.getByTestId("ag-changes-filter")).toHaveCount(0);
+  await sidebar.getByTestId("ag-changes-filter-toggle").click();
+  await expect(sidebar.getByTestId("ag-changes-filter")).toBeVisible();
+  const changesFilterBox = await sidebar.getByTestId("ag-changes-filter").boundingBox();
+  const composerBox = await sidebar.getByTestId("ag-commit-message").boundingBox();
+  expect(changesFilterBox && composerBox && changesFilterBox.y < composerBox.y).toBe(true);
+  await sidebar.getByTestId("ag-changes-filter-toggle").click();
+  await expect(sidebar.getByTestId("ag-changes-filter")).toHaveCount(0);
+
+  // 2. Graph tab: search hidden until toggled; toggle off clears and collapses.
+  await sidebar.getByTestId("ag-narrow-tabs-graph").click();
+  await expect(sidebar.getByTestId("ag-graph-list")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-graph-search")).toHaveCount(0);
+  await expect(sidebar.getByTestId("ag-graph-filter-toggle")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-graph-more")).toBeVisible();
+  await sidebar.getByTestId("ag-graph-filter-toggle").click();
+  await expect(sidebar.getByTestId("ag-graph-search")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-graph-field")).toBeVisible();
+  await page.screenshot({ path: join(SCREENSHOTS, "flow-narrow-graph.png") });
+  await sidebar.getByTestId("ag-graph-search").fill("configuration");
+  await expect(sidebar.getByTestId("ag-graph-filtered")).toBeVisible();
+  await sidebar.getByTestId("ag-graph-filter-toggle").click();
+  await expect(sidebar.getByTestId("ag-graph-search")).toHaveCount(0);
+  await expect(sidebar.getByTestId("ag-graph-filtered")).toHaveCount(0);
+
+  // 3. Branches tab: filter hidden until toggled; multi-repo workspace keeps repositories section visible.
+  await sidebar.getByTestId("ag-narrow-tabs-branches").click();
+  await expect(sidebar.getByTestId("ag-nav-filter")).toHaveCount(0);
+  await expect(sidebar.getByTestId("ag-nav-section-repositories")).toBeVisible();
+  await sidebar.getByTestId("ag-nav-filter-toggle").click();
+  await expect(sidebar.getByTestId("ag-nav-filter")).toBeVisible();
+  await sidebar.getByTestId("ag-nav-filter-toggle").click();
+  await expect(sidebar.getByTestId("ag-nav-filter")).toHaveCount(0);
+
+  // 4. Toolbar menu: no duplicate "Show in Navigation", no right-edge shortcut clipping, and VS Code-parity entries.
+  await sidebar.getByTestId("ag-toolbar-more").click();
+  const menu = sidebar.getByTestId("ag-menu");
+  await expect(menu).toBeVisible();
+  const shortcutFits = await menu.evaluate((menuEl) => {
+    const pushEl = menuEl.querySelector('[data-testid="ag-toolbar-push"]');
+    if (!pushEl) return false;
+    const menuRight = menuEl.getBoundingClientRect().right;
+    return Array.from(pushEl.querySelectorAll("*")).every((node) => {
+      if (node.childElementCount > 0 || !(node.textContent ?? "").trim()) return true;
+      return node.getBoundingClientRect().right <= menuRight + 1;
+    });
+  });
+  expect(shortcutFits).toBe(true);
+
+  const submenuChecks: readonly [string, readonly string[], string?][] = [
+    ["ag-toolbar-menu-changes", ["ag-toolbar-changes-mode", "ag-toolbar-stage-all", "ag-toolbar-unstage-all", "ag-toolbar-discard-all"]],
+    [
+      "ag-toolbar-menu-branch",
+      [
+        "ag-toolbar-merge-branch",
+        "ag-toolbar-rebase-branch",
+        "ag-toolbar-create-branch",
+        "ag-toolbar-create-branch-from",
+        "ag-toolbar-switch-branch",
+        "ag-toolbar-compare-base",
+        "ag-toolbar-rename-branch",
+        "ag-toolbar-delete-branch",
+        "ag-toolbar-delete-remote-branch",
+        "ag-toolbar-publish-branch",
+        "ag-toolbar-set-upstream",
+      ],
+      "flow-toolbar-branch-menu.png",
+    ],
+    ["ag-toolbar-menu-remote", ["ag-toolbar-add-remote", "ag-toolbar-rename-remote", "ag-toolbar-edit-remote-url", "ag-toolbar-remove-remote", "ag-toolbar-remote-fetch-all"]],
+    [
+      "ag-toolbar-menu-stash",
+      [
+        "ag-toolbar-stash",
+        "ag-toolbar-stash-untracked",
+        "ag-toolbar-stash-staged",
+        "ag-toolbar-stash-apply-latest",
+        "ag-toolbar-stash-apply",
+        "ag-toolbar-stash-pop-latest",
+        "ag-toolbar-stash-pop",
+        "ag-toolbar-stash-drop",
+        "ag-toolbar-stash-drop-all",
+        "ag-toolbar-stash-view",
+      ],
+      "flow-toolbar-stash-menu.png",
+    ],
+    ["ag-toolbar-menu-tags", ["ag-toolbar-create-tag", "ag-toolbar-push-tag", "ag-toolbar-delete-tag", "ag-toolbar-delete-remote-tag"]],
+    ["ag-toolbar-menu-worktrees", ["ag-toolbar-add-worktree", "ag-toolbar-remove-worktree", "ag-toolbar-prune-worktrees"]],
+  ];
+  for (const [groupId, childIds, shot] of submenuChecks) {
+    await menu.getByTestId(groupId).click();
+    for (const childId of childIds) {
+      await expect(menu.getByTestId(childId)).toBeAttached();
+    }
+    await expect(menu.getByRole("menuitem", { name: /show in navigation/i })).toHaveCount(0);
+    if (shot) await page.screenshot({ path: join(SCREENSHOTS, shot) });
+  }
+  await menu.getByTestId("ag-toolbar-menu-stash").click();
+  await menu.getByTestId("ag-toolbar-stash-view").click();
+  await expect(page.getByTestId("ag-pick-view-stash")).toBeVisible();
+  await expect(page.getByTestId("ag-pick-view-stash-0")).toBeVisible();
+  await page.getByTestId("ag-pick-view-stash-cancel").click();
+  await expect(page.getByTestId("ag-pick-view-stash")).toHaveCount(0);
+
+  // 5. Open menu updates reactively when a running fetch finishes, and deduplicates the shared busy reason.
+  let markFetchStarted!: () => void;
+  let releaseFetch!: () => void;
+  let markSecondFetch!: () => void;
+  let fetchCount = 0;
+  let unrouting = false;
+  const fetchStarted = new Promise<void>((resolve) => {
+    markFetchStarted = resolve;
+  });
+  const fetchGate = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  const secondFetch = new Promise<void>((resolve) => {
+    markSecondFetch = resolve;
+  });
+  const fetchUrl = "**/rpc/e2e-ui-parity/git.remote.fetch";
+  await page.route(fetchUrl, async (route) => {
+    fetchCount += 1;
+    if (fetchCount === 1) {
+      markFetchStarted();
+      await fetchGate;
+    } else {
+      markSecondFetch();
+    }
+    if (unrouting) return;
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, value: {} }) });
+  });
+  try {
+    await sidebar.getByTestId("ag-toolbar-more").click();
+    await expect(menu).toBeVisible();
+    await menu.getByTestId("ag-toolbar-fetch").click();
+    await fetchStarted;
+
+    await sidebar.getByTestId("ag-toolbar-more").click();
+    await expect(menu).toBeVisible();
+    await expect(menu.getByTestId("ag-menu-notice")).toHaveCount(1);
+    await expect(menu.getByText(/wait for the running operation/i)).toHaveCount(1);
+    for (const id of ["ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-fetch"]) {
+      await expect(menu.getByTestId(id)).toHaveCSS("opacity", "0.5");
+    }
+    // Pressing a disabled item keeps the menu open and does not trigger a second fetch.
+    await menu.getByTestId("ag-toolbar-fetch").click();
+    await expect(menu).toBeVisible();
+    expect(fetchCount).toBe(1);
+    await page.screenshot({ path: join(SCREENSHOTS, "flow-toolbar-busy-menu.png") });
+
+    releaseFetch();
+    await expect(menu).toBeVisible();
+    await expect(menu.getByTestId("ag-menu-notice")).toHaveCount(0);
+    for (const id of ["ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-fetch"]) {
+      await expect(menu.getByTestId(id)).toHaveCSS("opacity", "1");
+    }
+    // Clicking Fetch on the exact same still-open menu now succeeds and triggers a new fetch.
+    await menu.getByTestId("ag-toolbar-fetch").click();
+    await secondFetch;
+    await expect(menu).toHaveCount(0);
+    expect(fetchCount).toBe(2);
+  } finally {
+    unrouting = true;
+    releaseFetch();
+    await page.unroute(fetchUrl);
+  }
+
+  // 6. Single-repo narrow Branches tab omits the redundant Repositories section.
+  await page.goto(`/?${new URLSearchParams({ cwd: fixture.conflict, lang: "en", theme: "dark", location: "explorer", width: "320", host: "e2e-single-repo" }).toString()}`);
+  await sidebar.getByTestId("ag-narrow-tabs-branches").click();
+  await expect(sidebar.getByTestId("ag-nav-section-branches")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-nav-section-repositories")).toHaveCount(0);
+  await page.screenshot({ path: join(SCREENSHOTS, "flow-narrow-branches.png") });
+
+  expect(problems).toEqual([]);
+});
+
 test("the host going offline shows a banner and coming back clears it", async ({ page }) => {
   const problems = watchProblems(page);
   await open(page);

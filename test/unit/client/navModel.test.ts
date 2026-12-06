@@ -292,6 +292,20 @@ test("stashes match by message, branch and ref", () => {
   );
 });
 
+test("hideSingleRepository omits the repositories section only for a single non-truncated repo", () => {
+  const one = [repo("/w/app")];
+  const two = [repo("/w/app"), repo("/w/other")];
+  assert.ok(sectionOf(buildNavRows(input({ repositories: one })), "repositories"));
+  assert.equal(sectionOf(buildNavRows(input({ repositories: one, hideSingleRepository: true })), "repositories"), undefined);
+  assert.equal(
+    buildNavRows(input({ repositories: one, hideSingleRepository: true })).some((row) => row.kind === "repository"),
+    false,
+  );
+  assert.equal(sectionOf(buildNavRows(input({ repositories: [], hideSingleRepository: true })), "repositories"), undefined);
+  assert.ok(sectionOf(buildNavRows(input({ repositories: one, repositoriesTruncated: true, hideSingleRepository: true })), "repositories"));
+  assert.ok(sectionOf(buildNavRows(input({ repositories: two, hideSingleRepository: true })), "repositories"));
+});
+
 test("small helpers", () => {
   assert.equal(matches("", "anything"), true);
   assert.equal(matches("ab", null, undefined, "xABy"), true);
