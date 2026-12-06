@@ -293,20 +293,28 @@ One panel, three columns, drawn with React Native primitives and the host's them
 - Every divider drags; sizes and collapsed sections persist per tab (`useTabState`).
 - **Responsive**, by the panel's measured width rather than by platform: three columns when wide; two when medium
   (navigation becomes a collapsible rail); one when narrow or `layout.compact` (a flat underline tab strip between
-  Changes, Graph and Branches, with the detail view pushed over it and a back control). The explorer location is simply
+  Changes, Graph and Branches with unified right-aligned `NarrowTabActionsContext` controls and collapsible top search
+  strips, omitting the redundant single-repository section in narrow `NavView`, and pushing the detail view over the
+  panel with a back control). The explorer location is simply
   narrow. The Graph pane also measures its own width (`< 520 px` hides author/hash columns; `< 420 px` moves scope and
   merge toggles into its `⋯` menu) so dragging a wide split narrow protects commit subjects and CI badges.
 - Density first: 24 px rows on desktop, 34 px where touched; icon buttons with hover hints; primary actions inline,
   everything else in a context menu (right-click on the web, long-press on touch, and a `⋯` button always). Floating
-  menus (`PanelRoot.tsx`) guard asynchronous `measureInWindow` commits with a monotonic request counter, render parent
-  titles on nested submenus, keep keyboard focus (`focused`) separate from pointer hover (`hovered`), and return focus
-  to the trigger (falling back to the panel root) on close.
+  menus (`PanelRoot.tsx`, `Menu.tsx`) guard asynchronous `measureInWindow` commits with a monotonic request counter,
+  support live in-place updates (`updateMenu` / `isMenuOpen`) without unmounting `MenuSurface`, track open and focused
+  entries by NUL-joined stable `item.id` paths (independent of pointer `hovered`), deduplicate repeated disabled reasons
+  into a single top notice banner per menu level, and return focus to the trigger (falling back to the panel root) on
+  close.
 - The VS Code-style repository header (`views/toolbar/`, remounted via `key={cwd}` so open menus close on repository
   switch) shows the active repository (with a quick switcher when multiple repositories are discovered), the branch
   button with non-truncating dirty marks (`*`, `+`, `!`), a unified Sync / Publish control (`↻ behind↓ ahead↑`), and a
-  categorized `⋯` menu (top-level Pull, Push/Publish, Checkout to… and Fetch plus Commit, Changes, Pull/Push, Branch,
-  Remote, Stash, Tags and Worktrees submenus). It stays on one row across desktop and sidebar widths and wraps onto two
-  compact rows only below 256 px.
+  categorized `⋯` menu (`useToolbarMenu.tsx` + reusable lazy `QuickPickDialog.tsx`: top-level Pull, Push/Publish,
+  Checkout to… and Fetch plus Commit, Changes, Pull/Push, Branch, Remote, Stash, Tags and Worktrees submenus, passing
+  full `refs/heads/`, `refs/remotes/`, and `refs/tags/` refnames for branch/tag pickers and using direct sequenced
+  `callStashList` reads kept local to avoid polluting the shared TanStack Query cache). It stays on one row across
+  desktop and sidebar widths and wraps onto two compact rows only below 256 px. Snapshot-bound `git.stash.clear`
+  verifies the complete stash reflog atomically under Git's ref lock via `deleteRefWithCheck` (`server/core/exec.ts`,
+  interactive `git update-ref --stdin -z --no-deref`) and fails closed past `LIST_MAX`.
 - In Changes, the primary split Commit button sits directly beneath the message box, followed by the compact AI helper
   strip and a bounded-height single-surface suggestion card. Filtering shows `shown/total` counts per section and labels
   section-level batch actions with the matched count. Ctrl/Cmd-click toggles files and folders; Shift-click selects a
