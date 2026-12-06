@@ -1179,6 +1179,35 @@
       "truncated": "Only the first {{count}} files are listed.",
       "noDifference": "No differences.",
       "selectFile": "Select a file to see how it differs."
+    },
+    "ai": {
+      "explainButton": "AI Explain",
+      "explainCommitTitle": "AI Explain · {{hash}}",
+      "explainCompareTitle": "AI Explain · {{from}}..{{to}}",
+      "explainCaption": "Generated on demand by an isolated, tool-free Paseo agent from redacted diff evidence.",
+      "highlights": "Key Changes",
+      "risks": "Risks & Caveats",
+      "references": "Referenced Files & Commits",
+      "copyMarkdown": "Copy Markdown",
+      "copied": "Markdown copied to clipboard.",
+      "rerun": "Regenerate",
+      "commits_one": "{{count}} commit",
+      "commits_other": "{{count}} commits",
+      "files_one": "{{count}} file",
+      "files_other": "{{count}} files",
+      "draftButton": "PR / Changelog",
+      "draftTitle": "Draft Notes · {{from}}..{{to}}",
+      "draftCaption": "Editable Markdown draft grounded strictly in commits and redacted diff evidence for this range.",
+      "draftKindLabel": "Draft type",
+      "draftKind": {
+        "pr": "PR Description",
+        "changelog": "Changelog"
+      },
+      "draftTitleLabel": "Title",
+      "draftMarkdownLabel": "Markdown",
+      "copyTitle": "Copy title",
+      "copiedTitle": "Title copied to clipboard.",
+      "disabled": "Turn on AI features in GitFlux settings to use this action."
     }
   },
   "diff": {

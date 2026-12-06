@@ -10,12 +10,16 @@ import { historyCompareRpc } from "../../../../shared/rpc/history.ts";
 import type { CompareMode } from "../../../../shared/rpc/history.ts";
 import type { FileChange } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
+import { useAiSettings } from "../../../state/aiPrefs.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
 import { buildFileSiblings } from "../../../state/diffTabStore.ts";
+import { useHost } from "../../../state/host.ts";
 import { useReviewedFiles } from "../../../state/reviewed.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
 import { Badge } from "../../../ui/Badge.tsx";
+import { Button } from "../../../ui/Button.tsx";
+import { useDialogs } from "../../../ui/Dialog.tsx";
 import { EmptyState } from "../../../ui/EmptyState.tsx";
 import { ErrorNotice } from "../../../ui/ErrorNotice.tsx";
 import { IconButton } from "../../../ui/IconButton.tsx";
@@ -28,6 +32,7 @@ import { FileTree } from "../../files/FileTree.tsx";
 import { shortHash } from "../../graph/model.ts";
 import { useFileMenu } from "../commit/fileMenu.ts";
 import { useSplitSize } from "../commit/split.ts";
+import { AiDraftNotesDialog, AiExplainDialog } from "../AiHistoryDialogs.tsx";
 import { FileDiffView } from "../diff/FileDiffView.tsx";
 
 const EMPTY_FILES: readonly FileChange[] = [];
@@ -35,6 +40,9 @@ const EMPTY_FILES: readonly FileChange[] = [];
 export function CompareView({ cwd, from, to, mode = "direct" }: { cwd: string; from: string; to: string; mode?: CompareMode }) {
   const th = useTheme();
   const { t } = useT();
+  const host = useHost();
+  const dialogs = useDialogs();
+  const { ai } = useAiSettings();
   const [, setDetail] = useDetail();
   const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
   const comparison = useGitQuery(historyCompareRpc, { cwd, from, to, mode });
@@ -73,6 +81,30 @@ export function CompareView({ cwd, from, to, mode = "direct" }: { cwd: string; f
         <T size={th.small} tone="muted" style={{ flex: 1, minWidth: 120 }} testID="ag-compare-counts">
           {t("detail.comparePane.counts", { ahead: t("detail.comparePane.ahead", { count: data.ahead, name: shortHash(to) }), behind: t("detail.comparePane.behind", { count: data.behind, name: shortHash(from) }) })}
         </T>
+      )}
+      {data && ai.enabled && (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs }}>
+          <Button
+            small
+            variant="ghost"
+            icon="Sparkles"
+            label={t("detail.ai.explainButton")}
+            disabled={!host.online}
+            reason={!host.online ? t("host.offlineAction", { host: host.label }) : null}
+            onPress={() => dialogs.open(AiExplainDialog, { cwd, target: { kind: "compare", from, to, mode } })}
+            testID="ag-compare-ai-explain"
+          />
+          <Button
+            small
+            variant="ghost"
+            icon="FileDiff"
+            label={t("detail.ai.draftButton")}
+            disabled={!host.online}
+            reason={!host.online ? t("host.offlineAction", { host: host.label }) : null}
+            onPress={() => dialogs.open(AiDraftNotesDialog, { cwd, from, to, mode, initialKind: "pr" })}
+            testID="ag-compare-ai-draft"
+          />
+        </View>
       )}
       {data && data.files.length > 0 && (
         <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs }}>

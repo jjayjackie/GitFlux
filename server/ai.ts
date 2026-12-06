@@ -17,16 +17,23 @@ import { AI_ACTIVE_JOBS_MAX, AI_COLLECT_TIMEOUT_MS } from "../shared/limits.ts";
 import {
   aiCatalogRpc,
   aiCommitContextRpc,
+  aiDraftNotesSub,
+  aiExplainSub,
   aiGenerateCommitSub,
   aiModelsRpc,
   aiReviewDiffSub,
   aiScanSecretsRpc,
+  type AiDraftKind,
+  type AiDraftNotesEvent,
+  type AiExplainEvent,
+  type AiExplainTarget,
   type AiGenerateEvent,
   type AiModelEntry,
   type AiProviderEntry,
   type AiProviderIneligibleCode,
   type AiReviewEvent,
 } from "../shared/rpc/ai.ts";
+import type { CompareMode } from "../shared/rpc/history.ts";
 import { aiCommitSettingsSchema, type AiCommitSettings } from "../shared/settings.ts";
 import {
   buildProviderCommitLaunch,
@@ -35,13 +42,19 @@ import {
   type ProviderConfigSpecLike,
   type ProviderCommitLaunch,
 } from "./aiProviderOptions.ts";
-import { collectAiCommitContext, scanSecretsForScope } from "./aiCollector.ts";
+import { collectAiCommitContext, collectAiHistoryContext, scanSecretsForScope } from "./aiCollector.ts";
 import {
   AI_COMMIT_OUTPUT_SCHEMA,
+  AI_DRAFT_NOTES_OUTPUT_SCHEMA,
+  AI_EXPLAIN_OUTPUT_SCHEMA,
   AI_REVIEW_OUTPUT_SCHEMA,
   buildCommitPrompt,
   buildDiffReviewPrompt,
+  buildDraftNotesPrompt,
+  buildExplainPrompt,
   parseAiCommitOutput,
+  parseAiDraftNotesOutput,
+  parseAiExplainOutput,
   parseAiReviewOutput,
 } from "./aiPrompt.ts";
 import { GitError } from "./core/errors.ts";
@@ -116,6 +129,8 @@ export function register(server: Registrar, deps: ServerDeps): void {
   );
   handleSubscription(server, deps, aiGenerateCommitSub, { kind: "read" }, (input, ctx) => runGenerateSubscription(input, ctx));
   handleSubscription(server, deps, aiReviewDiffSub, { kind: "read" }, (input, ctx) => runReviewSubscription(input, ctx));
+  handleSubscription(server, deps, aiExplainSub, { kind: "read" }, (input, ctx) => runExplainSubscription(input, ctx));
+  handleSubscription(server, deps, aiDraftNotesSub, { kind: "read" }, (input, ctx) => runDraftNotesSubscription(input, ctx));
 }
 
 const GITFLUX_EPHEMERAL_AI_TASKS = new Set(["commit-message", "diff-review", "explain", "draft-notes"]);
@@ -1759,5 +1774,284 @@ async function runReviewSubscription(
     cancelMessage: REVIEW_MESSAGES.cancelled,
     busyMessage: REVIEW_MESSAGES.busy,
     execute: (signal, emit) => executeReview(input, ctx, signal, emit),
+  });
+}
+
+interface ExplainInput {
+  cwd: string;
+  requestId: string;
+  workspaceId?: string;
+  target: AiExplainTarget;
+  providerId?: string;
+  modelId?: string;
+  thinkingOptionId?: string;
+  language?: "follow-ui" | "en" | "zh-CN";
+  uiLocale?: string;
+}
+
+interface DraftNotesInput {
+  cwd: string;
+  requestId: string;
+  workspaceId?: string;
+  kind: AiDraftKind;
+  from: string;
+  to: string;
+  mode: CompareMode;
+  providerId?: string;
+  modelId?: string;
+  thinkingOptionId?: string;
+  language?: "follow-ui" | "en" | "zh-CN";
+  uiLocale?: string;
+}
+
+const EXPLAIN_MESSAGES: EphemeralTurnMessages = {
+  timeout: "AI explanation timed out",
+  cancelled: "AI explanation was cancelled",
+  disabled: "AI commit message generation is turned off in GitFlux settings",
+  permission: "The model requested tool permissions, which are disabled for AI explanation",
+  failed: "The selected model failed to explain the changes",
+  busy: "Too many concurrent AI tasks are running on this host",
+};
+
+const DRAFT_MESSAGES: EphemeralTurnMessages = {
+  timeout: "PR/Changelog draft generation timed out",
+  cancelled: "PR/Changelog draft generation was cancelled",
+  disabled: "AI commit message generation is turned off in GitFlux settings",
+  permission: "The model requested tool permissions, which are disabled for draft generation",
+  failed: "The selected model failed to draft notes",
+  busy: "Too many concurrent AI tasks are running on this host",
+};
+
+function hashExplainInput(cwd: string, input: ExplainInput): string {
+  return createHash("sha1")
+    .update(
+      JSON.stringify({
+        cwd,
+        target: input.target,
+        providerId: input.providerId ?? "",
+        modelId: input.modelId ?? "",
+        thinkingOptionId: input.thinkingOptionId ?? "",
+        language: input.language ?? "",
+        uiLocale: input.uiLocale ?? "",
+      }),
+    )
+    .digest("hex");
+}
+
+function hashDraftNotesInput(cwd: string, input: DraftNotesInput): string {
+  return createHash("sha1")
+    .update(
+      JSON.stringify({
+        cwd,
+        kind: input.kind,
+        from: input.from,
+        to: input.to,
+        mode: input.mode,
+        providerId: input.providerId ?? "",
+        modelId: input.modelId ?? "",
+        thinkingOptionId: input.thinkingOptionId ?? "",
+        language: input.language ?? "",
+        uiLocale: input.uiLocale ?? "",
+      }),
+    )
+    .digest("hex");
+}
+
+async function executeExplain(
+  input: ExplainInput,
+  ctx: SubscriptionHandlerContext<typeof aiExplainSub.event>,
+  signal: AbortSignal,
+  emit: (event: AiExplainEvent) => Promise<void>,
+): Promise<AiExplainEvent> {
+  return withEphemeralAiTurn(ctx.deps, ctx.paseo, ctx.cwd, signal, EXPLAIN_MESSAGES, async (turn) => {
+    await emit({ type: "progress", phase: "collecting" });
+    let collected;
+    try {
+      collected = await collectAiHistoryContext(ctx, {
+        target: input.target,
+        timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, turn.remainingMs()),
+        signal: turn.signal,
+      });
+    } catch (error) {
+      if (turn.signal.aborted && turn.isTimedOut()) throw turn.makeAbortError();
+      throw error;
+    }
+    turn.remainingMs();
+
+    await emit({ type: "progress", phase: "resolving-model", fileCount: collected.totalFiles });
+
+    const { rawText, resolvedModel } = await turn.runModel({
+      task: "explain",
+      idempotencyKey: `gitflux:explain:${input.requestId}`,
+      title: "GitFlux explain changes",
+      providerId: input.providerId,
+      modelId: input.modelId,
+      thinkingOptionId: input.thinkingOptionId,
+      outputSchema: AI_EXPLAIN_OUTPUT_SCHEMA,
+      buildPrompt: (inlineSystemPrompt) =>
+        buildExplainPrompt({
+          kind: collected.kind,
+          label: collected.label,
+          base: collected.base,
+          commitHeader: collected.commitHeader,
+          commitMessage: collected.commitMessage,
+          commits: collected.commits,
+          commitCount: collected.commitCount,
+          files: collected.files,
+          diffEvidence: collected.diffEvidence,
+          truncated: collected.truncated,
+          sensitiveSkipped: collected.sensitiveSkipped,
+          language: input.language ?? turn.saved.language,
+          uiLocale: input.uiLocale,
+          inlineSystemPrompt,
+        }),
+      onGenerating: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "generating",
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+      onParsing: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "parsing",
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+    });
+
+    const parsed = parseAiExplainOutput(rawText);
+    return {
+      type: "result",
+      title: parsed.title,
+      summary: parsed.summary,
+      highlights: parsed.highlights,
+      risks: parsed.risks,
+      references: parsed.references,
+      provider: resolvedModel.providerId,
+      model: resolvedModel.modelId,
+      filesIncluded: collected.filesIncluded,
+      totalFiles: collected.totalFiles,
+      commitCount: collected.commitCount,
+      truncated: collected.truncated,
+      sensitiveSkipped: collected.sensitiveSkipped,
+      ...(collected.base ? { base: collected.base } : {}),
+    };
+  });
+}
+
+async function executeDraftNotes(
+  input: DraftNotesInput,
+  ctx: SubscriptionHandlerContext<typeof aiDraftNotesSub.event>,
+  signal: AbortSignal,
+  emit: (event: AiDraftNotesEvent) => Promise<void>,
+): Promise<AiDraftNotesEvent> {
+  return withEphemeralAiTurn(ctx.deps, ctx.paseo, ctx.cwd, signal, DRAFT_MESSAGES, async (turn) => {
+    await emit({ type: "progress", phase: "collecting" });
+    let collected;
+    try {
+      collected = await collectAiHistoryContext(ctx, {
+        target: { kind: "compare", from: input.from, to: input.to, mode: input.mode },
+        timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, turn.remainingMs()),
+        signal: turn.signal,
+      });
+    } catch (error) {
+      if (turn.signal.aborted && turn.isTimedOut()) throw turn.makeAbortError();
+      throw error;
+    }
+    turn.remainingMs();
+
+    await emit({ type: "progress", phase: "resolving-model", fileCount: collected.totalFiles });
+
+    const { rawText, resolvedModel } = await turn.runModel({
+      task: "draft-notes",
+      idempotencyKey: `gitflux:draft-notes:${input.requestId}`,
+      title: "GitFlux draft notes",
+      providerId: input.providerId,
+      modelId: input.modelId,
+      thinkingOptionId: input.thinkingOptionId,
+      outputSchema: AI_DRAFT_NOTES_OUTPUT_SCHEMA,
+      buildPrompt: (inlineSystemPrompt) =>
+        buildDraftNotesPrompt({
+          draftKind: input.kind,
+          kind: "compare",
+          label: collected.label,
+          base: collected.base,
+          commits: collected.commits,
+          commitCount: collected.commitCount,
+          files: collected.files,
+          diffEvidence: collected.diffEvidence,
+          truncated: collected.truncated,
+          sensitiveSkipped: collected.sensitiveSkipped,
+          language: input.language ?? turn.saved.language,
+          uiLocale: input.uiLocale,
+          inlineSystemPrompt,
+        }),
+      onGenerating: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "generating",
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+      onParsing: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "parsing",
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+    });
+
+    const parsed = parseAiDraftNotesOutput(rawText);
+    return {
+      type: "result",
+      kind: input.kind,
+      title: parsed.title,
+      markdown: parsed.markdown,
+      provider: resolvedModel.providerId,
+      model: resolvedModel.modelId,
+      filesIncluded: collected.filesIncluded,
+      totalFiles: collected.totalFiles,
+      commitCount: collected.commitCount,
+      truncated: collected.truncated,
+      sensitiveSkipped: collected.sensitiveSkipped,
+      ...(collected.base ? { base: collected.base } : {}),
+    };
+  });
+}
+
+async function runExplainSubscription(
+  input: ExplainInput,
+  ctx: SubscriptionHandlerContext<typeof aiExplainSub.event>,
+): Promise<void> {
+  return runDedupedAiSubscription<AiExplainEvent>({
+    key: `explain\0${ctx.cwd}\0${input.requestId}`,
+    inputHash: hashExplainInput(ctx.cwd, input),
+    signal: ctx.signal,
+    push: (event) => ctx.push(event),
+    cancelMessage: EXPLAIN_MESSAGES.cancelled,
+    busyMessage: EXPLAIN_MESSAGES.busy,
+    execute: (signal, emit) => executeExplain(input, ctx, signal, emit),
+  });
+}
+
+async function runDraftNotesSubscription(
+  input: DraftNotesInput,
+  ctx: SubscriptionHandlerContext<typeof aiDraftNotesSub.event>,
+): Promise<void> {
+  return runDedupedAiSubscription<AiDraftNotesEvent>({
+    key: `draft-notes\0${ctx.cwd}\0${input.requestId}`,
+    inputHash: hashDraftNotesInput(ctx.cwd, input),
+    signal: ctx.signal,
+    push: (event) => ctx.push(event),
+    cancelMessage: DRAFT_MESSAGES.cancelled,
+    busyMessage: DRAFT_MESSAGES.busy,
+    execute: (signal, emit) => executeDraftNotes(input, ctx, signal, emit),
   });
 }

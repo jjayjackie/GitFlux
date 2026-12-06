@@ -10,15 +10,18 @@ import { COMMIT_FILES_MAX } from "../../../../shared/limits.ts";
 import { historyShowRpc } from "../../../../shared/rpc/history.ts";
 import type { CommitDetail, FileChange, Person } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
+import { useAiSettings } from "../../../state/aiPrefs.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
 import { buildFileSiblings } from "../../../state/diffTabStore.ts";
 import { useFormatTime } from "../../../state/format.ts";
+import { useHost } from "../../../state/host.ts";
 import { useReviewedFiles } from "../../../state/reviewed.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
 import { Badge } from "../../../ui/Badge.tsx";
 import { Button } from "../../../ui/Button.tsx";
 import * as codicon from "../../../ui/codicons.ts";
+import { useDialogs } from "../../../ui/Dialog.tsx";
 import { EmptyState } from "../../../ui/EmptyState.tsx";
 import { ErrorNotice } from "../../../ui/ErrorNotice.tsx";
 import { isSeparator } from "../../../ui/floating/context.ts";
@@ -37,6 +40,7 @@ import { useLoadedCommits } from "../../graph/loaded.ts";
 import { ancestry } from "../../graph/model.ts";
 import type { Followed } from "../../graph/model.ts";
 import { RefBadges } from "../../graph/RefBadges.tsx";
+import { AiExplainDialog } from "../AiHistoryDialogs.tsx";
 import { FileDiffView } from "../diff/FileDiffView.tsx";
 import { useFileMenu } from "./fileMenu.ts";
 import { useSplitSize } from "./split.ts";
@@ -202,6 +206,9 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
 function Header({ cwd, data }: { cwd: string; data: CommitDetail }) {
   const th = useTheme();
   const { t } = useT();
+  const host = useHost();
+  const dialogs = useDialogs();
+  const { ai } = useAiSettings();
   const copy = useCopy();
   const status = useRepoStatus(cwd);
   const loaded = useLoadedCommits(cwd);
@@ -281,6 +288,18 @@ function Header({ cwd, data }: { cwd: string; data: CommitDetail }) {
             testID={`ag-commit-action-${item.id}`}
           />
         ))}
+        {ai.enabled && (
+          <Button
+            small
+            variant="ghost"
+            icon="Sparkles"
+            label={t("detail.ai.explainButton")}
+            disabled={!host.online}
+            reason={!host.online ? t("host.offlineAction", { host: host.label }) : null}
+            onPress={() => dialogs.open(AiExplainDialog, { cwd, target: { kind: "commit", hash: data.hash } })}
+            testID="ag-commit-ai-explain"
+          />
+        )}
         <MoreButton items={rest} testID="ag-commit-more" />
       </View>
     </>

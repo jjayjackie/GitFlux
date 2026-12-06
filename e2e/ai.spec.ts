@@ -742,3 +742,51 @@ test("ai: runs local secret check and on-demand pre-commit AI diff review", asyn
   await page.getByTestId("ag-review-close").click();
   expect(problems).toEqual([]);
 });
+
+test("ai: explains a commit, explains a comparison range, and drafts PR & Changelog notes", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-explain-draft");
+
+  // 1. Open the top commit in the graph and run AI Explain.
+  const commits = page.locator(
+    '[data-testid^="ag-graph-row-"]:not([data-testid$="-more"]):not([data-testid*="-refs"]):not([data-testid="ag-graph-row-incoming"]):not([data-testid="ag-graph-row-outgoing"])',
+  );
+  await expect(commits.first()).toBeVisible();
+  await commits.first().click();
+  await expect(page.getByTestId("ag-commit-detail")).toBeVisible();
+  await page.getByTestId("ag-commit-ai-explain").click();
+  await expect(page.getByTestId("ag-explain-dialog")).toBeVisible();
+  await expect(page.getByTestId("ag-explain-title")).toContainText("Commit change explanation");
+  await expect(page.getByTestId("ag-explain-highlights")).toBeVisible();
+  await expect(page.getByTestId("ag-explain-risks")).toBeVisible();
+  await page.screenshot({ path: join(SCREENSHOTS, "flow-ai-explain.png") });
+  await page.getByTestId("ag-explain-close").click();
+  await expect(page.getByTestId("ag-explain-dialog")).toHaveCount(0);
+
+  // 2. Open Compare with Base from toolbar Branch submenu (wide panel opens side flyout).
+  await expect(page.getByTestId("ag-toolbar-sync-counts")).toBeVisible();
+  await page.getByTestId("ag-toolbar-more").click();
+  await page.getByTestId("ag-toolbar-menu-branch").click();
+  await expect(page.getByTestId("ag-toolbar-compare-base")).toBeVisible();
+  await page.getByTestId("ag-toolbar-compare-base").click();
+  await expect(page.getByTestId("ag-compare")).toBeVisible();
+
+  // Range AI Explain.
+  await page.getByTestId("ag-compare-ai-explain").click();
+  await expect(page.getByTestId("ag-explain-title")).toContainText("Range change overview");
+  await page.getByTestId("ag-explain-close").click();
+  await expect(page.getByTestId("ag-explain-dialog")).toHaveCount(0);
+
+  // PR Description & Changelog Draft switcher (editable markdown).
+  await page.getByTestId("ag-compare-ai-draft").click();
+  await expect(page.getByTestId("ag-draft-dialog")).toBeVisible();
+  await expect(page.getByTestId("ag-draft-markdown")).toHaveValue(/## Summary/);
+  await page.screenshot({ path: join(SCREENSHOTS, "flow-ai-draft.png") });
+  await page.getByTestId("ag-draft-kind-changelog").click();
+  await expect(page.getByTestId("ag-draft-markdown")).toHaveValue(/### Added/);
+  await page.getByTestId("ag-draft-kind-pr").click();
+  await expect(page.getByTestId("ag-draft-markdown")).toHaveValue(/## Summary/);
+  await page.getByTestId("ag-draft-close").click();
+  await expect(page.getByTestId("ag-draft-dialog")).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
