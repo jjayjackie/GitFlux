@@ -40,6 +40,7 @@ import type { Availability, CommitKind } from "./composer.ts";
 import { draftKey, getDraft, getDraftRevision, keptDraft, setDraft, subscribeDrafts } from "./drafts.ts";
 import { operationKey } from "./useOperation.ts";
 import type { OperationControl } from "./useOperation.ts";
+import { PreCommitReviewDialog } from "./PreCommitReviewDialog.tsx";
 
 const KEEP_DELAY_MS = 500; // the tab's copy of the draft is written once typing pauses
 
@@ -193,6 +194,15 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
     { id: "push", label: t("commit.commitPush"), ...itemState("smart"), onPress: () => void commit("smart", "push"), testID: "ag-commit-menu-push" },
     { id: "sync", label: t("commit.commitSync"), ...itemState("smart"), onPress: () => void commit("smart", "sync"), testID: "ag-commit-menu-sync" },
     separator("options"),
+    {
+      id: "review",
+      label: t("commit.ai.review.menuItem"),
+      icon: "Lock",
+      disabled: !host.online || busyReason !== null,
+      reason: !host.online ? t("host.offlineAction", { host: host.label }) : busyReason,
+      onPress: () => dialogs.open(PreCommitReviewDialog, { cwd, status, initialScope: "auto" }),
+      testID: "ag-commit-menu-review",
+    },
     { id: "signoff", label: t("commit.signoff"), checked: signoff === "on", onPress: () => setSignoff(signoff === "on" ? "off" : "on"), testID: "ag-commit-menu-signoff" },
   ];
 

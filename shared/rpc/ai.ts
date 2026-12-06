@@ -155,3 +155,119 @@ export const aiGenerateCommitSub = defineSubscription({
   }),
   event: aiGenerateEventSchema,
 });
+
+// --- local daemon secret scan (no LLM call, strictly redacted output) -----------------------------
+
+export const aiSecretFindingKindSchema = z.enum([
+  "github-token",
+  "gitlab-token",
+  "bitbucket-token",
+  "atlassian-token",
+  "aws-access-key",
+  "slack-token",
+  "npm-token",
+  "stripe-key",
+  "google-api-key",
+  "api-key",
+  "jwt",
+  "private-key",
+  "auth-header",
+  "url-credential",
+  "secret-assignment",
+  "sensitive-file",
+]);
+export type AiSecretFindingKind = z.infer<typeof aiSecretFindingKindSchema>;
+
+export const aiSecretSeveritySchema = z.enum(["high", "medium"]);
+export type AiSecretSeverity = z.infer<typeof aiSecretSeveritySchema>;
+
+export const aiSecretFindingSchema = z.object({
+  path: z.string(),
+  source: z.enum(["staged", "changes"]),
+  line: z.number().int().positive().nullable(),
+  kind: aiSecretFindingKindSchema,
+  severity: aiSecretSeveritySchema,
+  /** Redacted preview of the matching line; raw secret values are never returned. */
+  snippet: z.string(),
+});
+export type AiSecretFinding = z.infer<typeof aiSecretFindingSchema>;
+
+/** Scans added diff lines and sensitive paths 100% locally on the daemon; works even when AI is disabled. */
+export const aiScanSecretsRpc = defineRpc({
+  name: "git.ai.scan-secrets",
+  input: z.object({
+    cwd: cwdSchema,
+    scope: aiCommitScopeSchema.default("auto"),
+    includeUntracked: z.boolean().default(true),
+  }),
+  output: z.object({
+    resolvedScope: z.enum(["staged", "all", "unstaged"]),
+    filesScanned: countSchema,
+    truncated: z.boolean(),
+    findings: z.array(aiSecretFindingSchema),
+  }),
+});
+
+// --- pre-commit AI diff review --------------------------------------------------------------------
+
+export const aiReviewSeveritySchema = z.enum(["error", "warning", "info"]);
+export type AiReviewSeverity = z.infer<typeof aiReviewSeveritySchema>;
+
+export const aiReviewRiskSchema = z.enum(["low", "medium", "high"]);
+export type AiReviewRisk = z.infer<typeof aiReviewRiskSchema>;
+
+export const aiReviewFindingSchema = z.object({
+  severity: aiReviewSeveritySchema,
+  category: z.string(),
+  path: z.string(),
+  line: z.number().int().positive().nullable(),
+  title: z.string(),
+  detail: z.string(),
+  suggestion: z.string(),
+});
+export type AiReviewFinding = z.infer<typeof aiReviewFindingSchema>;
+
+export const aiReviewEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("progress"),
+    phase: aiGenerateProgressPhaseSchema,
+    resolvedScope: aiResolvedScopeSchema.optional(),
+    fileCount: countSchema.optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("result"),
+    summary: z.string(),
+    risk: aiReviewRiskSchema,
+    findings: z.array(aiReviewFindingSchema),
+    provider: z.string(),
+    model: z.string(),
+    resolvedScope: aiResolvedScopeSchema,
+    fingerprint: z.string(),
+    filesIncluded: countSchema,
+    totalFiles: countSchema,
+    truncated: z.boolean(),
+    sensitiveSkipped: countSchema,
+  }),
+]);
+export type AiReviewEvent = z.infer<typeof aiReviewEventSchema>;
+
+/** Streams progress and structured pre-commit diff review findings from an isolated tool-free Paseo agent. */
+export const aiReviewDiffSub = defineSubscription({
+  name: "git.ai.review-diff",
+  input: z.object({
+    cwd: cwdSchema,
+    requestId: z.string().trim().min(1, invalid("requestId cannot be empty")).max(128, invalid("requestId is too long")),
+    workspaceId: z.string().trim().min(1).max(NAME_MAX).optional(),
+    scope: aiCommitScopeSchema.default("auto"),
+    amend: z.boolean().default(false),
+    providerId: z.string().trim().max(NAME_MAX).optional(),
+    modelId: z.string().trim().max(NAME_MAX).optional(),
+    thinkingOptionId: z.string().trim().max(NAME_MAX).optional(),
+    language: aiCommitLanguageSchema.optional(),
+    uiLocale: z.string().trim().max(32).optional(),
+    includeUntrackedContent: z.boolean().optional(),
+  }),
+  event: aiReviewEventSchema,
+});

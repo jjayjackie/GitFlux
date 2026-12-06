@@ -877,12 +877,14 @@
         "auto": "Auto (Staged first · {{count}})",
         "staged": "Staged changes ({{count}})",
         "all": "All changes ({{count}})",
-        "unstaged": "Unstaged & untracked ({{count}})"
+        "unstaged": "Unstaged & untracked ({{count}})",
+        "amend": "Amend HEAD commit"
       },
       "scopePill": {
         "staged": "Staged · {{count}}",
         "all": "All · {{count}}",
         "unstaged": "Unstaged · {{count}}",
+        "amend": "Amend HEAD",
         "checking": "Checking…",
         "auto": "Auto",
         "stagedUnknown": "Staged"
@@ -896,7 +898,85 @@
       "emptyScope": {
         "staged": "Stage at least one file or switch scope to All changes.",
         "all": "There are no changes to describe.",
-        "unstaged": "There are no unstaged or untracked changes."
+        "unstaged": "There are no unstaged or untracked changes.",
+        "amend": "There is no commit to amend yet."
+      },
+      "candidatePrev": "Previous suggestion",
+      "candidateNext": "Next suggestion",
+      "candidateCounter": "{{current}}/{{total}}",
+      "refine": {
+        "shorter": "Shorter",
+        "addBody": "Add body",
+        "conventional": "Conventional",
+        "toZh": "中文",
+        "toEn": "EN"
+      },
+      "secrets": {
+        "heading": "Local Secret Check",
+        "caption": "Scans added lines and sensitive filenames strictly inside the daemon (no AI call). Detected values are masked before display.",
+        "clean": "Clean",
+        "found_one": "{{count}} potential secret",
+        "found_other": "{{count}} potential secrets",
+        "truncated": "Partial scan",
+        "rescan": "Rescan for secrets",
+        "noneFound_one": "No hardcoded secrets found across {{count}} scanned file.",
+        "noneFound_other": "No hardcoded secrets found across {{count}} scanned files.",
+        "severity": {
+          "high": "High",
+          "medium": "Medium"
+        },
+        "source": {
+          "staged": "Staged",
+          "changes": "Working Tree"
+        },
+        "kind": {
+          "github-token": "GitHub token",
+          "gitlab-token": "GitLab token",
+          "bitbucket-token": "Bitbucket token",
+          "atlassian-token": "Atlassian token",
+          "aws-access-key": "AWS access key",
+          "slack-token": "Slack token",
+          "npm-token": "npm token",
+          "stripe-key": "Stripe key",
+          "google-api-key": "Google API key",
+          "api-key": "API key",
+          "jwt": "JWT token",
+          "private-key": "Private key",
+          "auth-header": "Auth header",
+          "url-credential": "URL credential",
+          "secret-assignment": "Secret literal",
+          "sensitive-file": "Sensitive file"
+        }
+      },
+      "review": {
+        "title": "Pre-Commit Review & Secret Check",
+        "menuItem": "Check Changes & Secrets…",
+        "openHint": "Pre-commit diff review and local secret check",
+        "scopeLabel": "Review scope",
+        "scope": {
+          "auto": "Auto",
+          "staged": "Staged",
+          "all": "All",
+          "unstaged": "Unstaged"
+        },
+        "heading": "AI Diff Review",
+        "caption": "Runs on demand with an isolated, tool-free Paseo agent. Sensitive files are omitted and secrets are redacted before sending.",
+        "aiDisabled": "Turn on AI features in GitFlux settings to run AI diff review.",
+        "aiDisabledHint": "AI features are currently off in settings; the local secret check above still runs without any model.",
+        "run": "Run AI Review",
+        "rerun": "Re-run Review",
+        "noFindings": "No bugs, regressions, or risky leftovers flagged in this diff.",
+        "suggestion": "Suggestion: {{text}}",
+        "risk": {
+          "low": "Low risk",
+          "medium": "Medium risk",
+          "high": "High risk"
+        },
+        "severity": {
+          "error": "Error",
+          "warning": "Warning",
+          "info": "Info"
+        }
       },
       "replace": {
         "title": "Replace current commit message?",

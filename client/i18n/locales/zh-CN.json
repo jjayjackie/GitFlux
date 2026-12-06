@@ -846,12 +846,14 @@
         "auto": "自动（优先暂存区 · {{count}}）",
         "staged": "仅暂存区更改（{{count}}）",
         "all": "全部更改（{{count}}）",
-        "unstaged": "未暂存与未跟踪（{{count}}）"
+        "unstaged": "未暂存与未跟踪（{{count}}）",
+        "amend": "修补 HEAD 提交"
       },
       "scopePill": {
         "staged": "暂存区 · {{count}}",
         "all": "全部 · {{count}}",
         "unstaged": "未暂存 · {{count}}",
+        "amend": "修补 HEAD",
         "checking": "检查中…",
         "auto": "自动",
         "stagedUnknown": "暂存区"
@@ -865,7 +867,83 @@
       "emptyScope": {
         "staged": "请先暂存至少一个文件，或将范围切换为“全部更改”。",
         "all": "当前没有可描述的更改。",
-        "unstaged": "当前没有未暂存或未跟踪的更改。"
+        "unstaged": "当前没有未暂存或未跟踪的更改。",
+        "amend": "当前尚无可供修补的提交。"
+      },
+      "candidatePrev": "上一条候选",
+      "candidateNext": "下一条候选",
+      "candidateCounter": "{{current}}/{{total}}",
+      "refine": {
+        "shorter": "缩短",
+        "addBody": "补正文",
+        "conventional": "Conventional",
+        "toZh": "中文",
+        "toEn": "EN"
+      },
+      "secrets": {
+        "heading": "本地密钥检查",
+        "caption": "仅在守护进程本地扫描新增行与敏感文件名（不调用 AI）。命中的敏感值在返回界面前已脱敏。",
+        "clean": "未检出",
+        "found_other": "发现 {{count}} 处疑似密钥",
+        "truncated": "部分扫描",
+        "rescan": "重新扫描密钥",
+        "noneFound_other": "已扫描 {{count}} 个文件，未发现硬编码密钥。",
+        "severity": {
+          "high": "高风险",
+          "medium": "中风险"
+        },
+        "source": {
+          "staged": "已暂存",
+          "changes": "工作区"
+        },
+        "kind": {
+          "github-token": "GitHub 令牌",
+          "gitlab-token": "GitLab 令牌",
+          "bitbucket-token": "Bitbucket 令牌",
+          "atlassian-token": "Atlassian 令牌",
+          "aws-access-key": "AWS 访问密钥",
+          "slack-token": "Slack 令牌",
+          "npm-token": "npm 令牌",
+          "stripe-key": "Stripe 密钥",
+          "google-api-key": "Google API 密钥",
+          "api-key": "API 密钥",
+          "jwt": "JWT 令牌",
+          "private-key": "私钥",
+          "auth-header": "认证请求头",
+          "url-credential": "URL 凭据",
+          "secret-assignment": "密钥字面量",
+          "sensitive-file": "敏感文件"
+        }
+      },
+      "review": {
+        "title": "提交前审阅与密钥检查",
+        "menuItem": "检查更改与密钥…",
+        "openHint": "提交前 AI Diff 审阅与本地密钥检查",
+        "scopeLabel": "审阅范围",
+        "scope": {
+          "auto": "自动",
+          "staged": "暂存区",
+          "all": "全部",
+          "unstaged": "未暂存"
+        },
+        "heading": "AI Diff 审阅",
+        "caption": "按需通过隔离的无工具 Paseo 代理运行。发送前会自动跳过敏感文件并对密钥脱敏。",
+        "aiDisabled": "请在 GitFlux 设置中开启 AI 功能后再运行 AI Diff 审阅。",
+        "aiDisabledHint": "当前设置已关闭 AI 功能；上方的本地密钥检查仍可离线免费运行。",
+        "run": "运行 AI 审阅",
+        "rerun": "重新审阅",
+        "noFindings": "本次差异未发现明显缺陷、回归或风险残留。",
+        "suggestion": "建议：{{text}}",
+        "risk": {
+          "low": "低风险",
+          "medium": "中风险",
+          "high": "高风险"
+        },
+        "severity": {
+          "error": "严重",
+          "warning": "警告",
+          "info": "提示"
+        }
       },
       "replace": {
         "title": "替换当前提交信息？",

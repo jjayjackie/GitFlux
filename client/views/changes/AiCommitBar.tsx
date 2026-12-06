@@ -29,7 +29,7 @@ import { Button } from "../../ui/Button.tsx";
 import * as codicon from "../../ui/codicons.ts";
 import { useDialogs } from "../../ui/Dialog.tsx";
 import { ErrorNotice } from "../../ui/ErrorNotice.tsx";
-import { useMenu } from "../../ui/floating/Menu.tsx";
+import { separator, useMenu } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
 import { useHint } from "../../ui/floating/Tooltip.tsx";
 import { Glyph } from "../../ui/Glyph.tsx";
@@ -37,11 +37,14 @@ import { IconButton } from "../../ui/IconButton.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { isMac, isWeb } from "../../web.ts";
+import { buildRefineOverrides, pushCandidate, resolveToggleLanguage, stepCandidateIndex } from "./aiRefine.ts";
+import type { AiRefineAction } from "./aiRefine.ts";
 import { resolveUiScope, scopeFileCount, shortModelLabel, statusChangeSignature } from "./aiScope.ts";
 import type { EffectiveUiScope } from "./aiScope.ts";
 import { AiSettingsDialog } from "./AiSettingsDialog.tsx";
 import { registerAiGenerator } from "./commitRequests.ts";
 import { getDraft, getDraftRevision } from "./drafts.ts";
+import { PreCommitReviewDialog } from "./PreCommitReviewDialog.tsx";
 
 type GenerateInput = {
   cwd: string;
@@ -66,7 +69,8 @@ type AiSuggestion = Extract<AiGenerateEvent, { type: "result" }> & {
   receivedAt: number;
 };
 
-const SCOPES: readonly AiCommitScope[] = ["auto", "staged", "all", "unstaged"];
+type UiScopeChoice = AiCommitScope | "amend";
+const SCOPE_CHOICES: readonly UiScopeChoice[] = ["auto", "staged", "all", "unstaged", "amend"];
 
 function newRequestId(): string {
   const uuid = globalThis.crypto?.randomUUID?.();
@@ -93,13 +97,18 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const { ai, ready } = useAiSettings();
   const scopeAnchor = useRef<View>(null);
 
-  const [scopeOverride, setScopeOverride] = useViewExtra<AiCommitScope | "default">("ai.scope", "default", ["default", ...SCOPES]);
-  const activeScope: AiCommitScope = scopeOverride === "default" ? ai.defaultScope : scopeOverride;
+  const [scopeOverride, setScopeOverride] = useViewExtra<UiScopeChoice | "default">("ai.scope", "default", ["default", ...SCOPE_CHOICES]);
+  const activeScopeChoice: UiScopeChoice = scopeOverride === "default" ? ai.defaultScope : scopeOverride;
+  const isAmendScope = activeScopeChoice === "amend";
+  const activeScope: AiCommitScope = isAmendScope ? "auto" : activeScopeChoice;
 
   const [activeRequest, setActiveRequest] = useState<GenerateInput | null>(null);
   const [phase, setPhase] = useState<AiGenerateProgressPhase>("collecting");
   const [liveModel, setLiveModel] = useState<string>("");
-  const [suggestion, setSuggestion] = useState<AiSuggestion | null>(null);
+  const [history, setHistory] = useState<{ items: AiSuggestion[]; index: number }>({ items: [], index: 0 });
+  const candidates = history.items;
+  const candidateIndex = history.index;
+  const suggestion = candidates[candidateIndex] ?? null;
   const [verifiedStale, setVerifiedStale] = useState(false);
   const [aiError, setAiError] = useState<unknown>(null);
   const [checkingApply, setCheckingApply] = useState(false);
@@ -116,6 +125,10 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   const currentCwdRef = useRef(cwd);
   currentCwdRef.current = cwd;
 
+  const clearCandidates = useCallback(() => {
+    setHistory({ items: [], index: 0 });
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -128,18 +141,18 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
   useEffect(() => {
     applyTokenRef.current += 1;
     setActiveRequest(null);
-    setSuggestion(null);
+    clearCandidates();
     setVerifiedStale(false);
     setAiError(null);
     lastApplied.current = null;
-  }, [cwd]);
+  }, [cwd, clearCandidates]);
 
   // When AI is enabled and git status was truncated at STATUS_LIMIT with no staged files in the prefix, perform a
   // lightweight scope-only index/count probe (`scopeOnly: true`, no diff collection or file hashing). Never run
   // background probes when AI is disabled, never trust cached probe data while refetching or after an error, and
   // always send both requested & displayed scopes so the daemon rejects any index drift with STALE_STATE.
   const needsTruncatedProbe =
-    ai.enabled && (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
+    ai.enabled && !isAmendScope && (activeScope === "auto" || activeScope === "staged") && status.cutAt !== null && status.staged.length === 0;
 
   const truncatedProbe = useGitQuery(
     aiCommitContextRpc,
@@ -201,11 +214,15 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       ? t("commit.ai.loadingSettings")
       : busy
         ? t("host.busyOther")
-        : checkingScope
-          ? t("commit.ai.checkingScope")
-          : !probeFailed && targetCount === 0
-            ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
-            : null;
+        : isAmendScope
+          ? status.head === null
+            ? t("commit.ai.emptyScope.amend")
+            : null
+          : checkingScope
+            ? t("commit.ai.checkingScope")
+            : !probeFailed && targetCount === 0
+              ? tx(`commit.ai.emptyScope.${resolvedUiScope}`)
+              : null;
   const canGenerate = !running && disabledReason === null;
 
   const startGenerate = useCallback(() => {
@@ -221,8 +238,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       // so the daemon enforces Auto's staged-first rule and rejects any index drift with STALE_STATE before collecting
       // outbound diffs or calling a model.
       scope: activeScope,
-      ...(probeFailed ? {} : { expectedResolvedScope: resolvedUiScope }),
-      amend: false,
+      ...(!isAmendScope && !probeFailed ? { expectedResolvedScope: resolvedUiScope } : {}),
+      amend: isAmendScope,
       providerId: ai.providerId || undefined,
       modelId: ai.modelId || undefined,
       thinkingOptionId: ai.thinkingOptionId || undefined,
@@ -233,7 +250,44 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       draftMessage: draft.trim() ? draft : undefined,
       includeUntrackedContent: ai.includeUntrackedContent,
     });
-  }, [canGenerate, cwd, workspaceId, activeScope, probeFailed, resolvedUiScope, ai, locale, draft]);
+  }, [canGenerate, cwd, workspaceId, activeScope, isAmendScope, probeFailed, resolvedUiScope, ai, locale, draft]);
+
+  const startRefine = useCallback(
+    (action: AiRefineAction) => {
+      const current = activeSuggestionRef.current;
+      if (!current || running || !host.online || !ready || busy) return;
+      const refineAmend = current.resolvedScope === "amend";
+      if (refineAmend && status.head === null) return;
+      const overrides = buildRefineOverrides(action, {
+        currentMessage: current.message,
+        baseCustomPrompt: ai.customPrompt,
+        configuredStyle: ai.style,
+        configuredLanguage: ai.language,
+        uiLocale: locale,
+      });
+      setAiError(null);
+      setPhase("collecting");
+      setLiveModel(shortModelLabel(ai.providerId, ai.modelId));
+      setActiveRequest({
+        cwd,
+        requestId: newRequestId(),
+        workspaceId,
+        scope: refineAmend ? "auto" : current.resolvedScope,
+        ...(!refineAmend ? { expectedResolvedScope: current.resolvedScope } : {}),
+        amend: refineAmend,
+        providerId: ai.providerId || undefined,
+        modelId: ai.modelId || undefined,
+        thinkingOptionId: ai.thinkingOptionId || undefined,
+        style: overrides.style,
+        language: overrides.language,
+        uiLocale: locale,
+        customPrompt: overrides.customPrompt || undefined,
+        draftMessage: overrides.draftMessage,
+        includeUntrackedContent: ai.includeUntrackedContent,
+      });
+    },
+    [running, host.online, ready, busy, status.head, ai, locale, cwd, workspaceId],
+  );
 
   const cancelGenerate = useCallback(() => {
     setActiveRequest(null);
@@ -259,7 +313,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         }
       } else {
         applyTokenRef.current += 1;
-        setSuggestion({ ...event, statusSignature: currentSignature, receivedAt: Date.now() });
+        const nextItem: AiSuggestion = { ...event, statusSignature: currentSignature, receivedAt: Date.now() };
+        setHistory((prev) => pushCandidate(prev.items, nextItem));
         setVerifiedStale(false);
         setActiveRequest(null);
         setAiError(null);
@@ -358,7 +413,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     if (getDraftRevision(host.id, targetCwd) !== draftRevBeforeReplace) return;
     lastApplied.current = target.message;
     onApplyMessage(target.message, draftRevBeforeReplace);
-    setSuggestion(null);
+    clearCandidates();
     setVerifiedStale(false);
   };
 
@@ -370,30 +425,40 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     {
       id: "auto",
       label: t("commit.ai.scopeMenu.auto", { count: effectiveAutoCount }),
-      checked: activeScope === "auto",
+      checked: activeScopeChoice === "auto",
       onPress: () => setScopeOverride("auto"),
       testID: "ag-ai-scope-auto",
     },
     {
       id: "staged",
       label: t("commit.ai.scopeMenu.staged", { count: effectiveStagedCount }),
-      checked: activeScope === "staged",
+      checked: activeScopeChoice === "staged",
       onPress: () => setScopeOverride("staged"),
       testID: "ag-ai-scope-staged",
     },
     {
       id: "all",
       label: t("commit.ai.scopeMenu.all", { count: allCount }),
-      checked: activeScope === "all",
+      checked: activeScopeChoice === "all",
       onPress: () => setScopeOverride("all"),
       testID: "ag-ai-scope-all",
     },
     {
       id: "unstaged",
       label: t("commit.ai.scopeMenu.unstaged", { count: unstagedCount }),
-      checked: activeScope === "unstaged",
+      checked: activeScopeChoice === "unstaged",
       onPress: () => setScopeOverride("unstaged"),
       testID: "ag-ai-scope-unstaged",
+    },
+    separator("amend"),
+    {
+      id: "amend",
+      label: t("commit.ai.scopeMenu.amend"),
+      checked: activeScopeChoice === "amend",
+      disabled: status.head === null,
+      reason: status.head === null ? t("commit.ai.emptyScope.amend") : null,
+      onPress: () => setScopeOverride("amend"),
+      testID: "ag-ai-scope-amend",
     },
   ];
 
@@ -410,13 +475,15 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         ? t("commit.ai.generateHintChord", { chord: chordText })
         : t("commit.ai.generateHint");
 
-  const scopePillText = checkingScope
-    ? t("commit.ai.scopePill.checking")
-    : probeFailed || (needsTruncatedProbe && !probeFresh)
-      ? activeScope === "staged"
-        ? t("commit.ai.scopePill.stagedUnknown")
-        : t("commit.ai.scopePill.auto")
-      : tx(`commit.ai.scopePill.${resolvedUiScope}`, { count: targetCount });
+  const scopePillText = isAmendScope
+    ? t("commit.ai.scopePill.amend")
+    : checkingScope
+      ? t("commit.ai.scopePill.checking")
+      : probeFailed || (needsTruncatedProbe && !probeFresh)
+        ? activeScope === "staged"
+          ? t("commit.ai.scopePill.stagedUnknown")
+          : t("commit.ai.scopePill.auto")
+        : tx(`commit.ai.scopePill.${resolvedUiScope}`, { count: targetCount });
   const scopeHint = useHint(t("commit.ai.scopeHint"));
 
   if (!ai.enabled) return null;
@@ -515,6 +582,15 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         )}
 
         <IconButton
+          icon="Lock"
+          label={t("commit.ai.review.openHint")}
+          size={th.icon - 3}
+          disabled={!host.online || busy}
+          onPress={() => dialogs.open(PreCommitReviewDialog, { cwd, status, initialScope: activeScope })}
+          testID="ag-ai-review-open"
+        />
+
+        <IconButton
           icon="Settings"
           label={t("commit.ai.settings")}
           size={th.icon - 3}
@@ -532,9 +608,13 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
             padding: 8,
             gap: 6,
             borderRadius: th.radius.sm,
-            borderWidth: 1,
-            borderColor: th.c.border,
+            borderTopWidth: 1,
+            borderRightWidth: 1,
+            borderBottomWidth: 1,
             borderLeftWidth: 2,
+            borderTopColor: th.c.border,
+            borderRightColor: th.c.border,
+            borderBottomColor: th.c.border,
             borderLeftColor: th.c.accent,
             backgroundColor: th.c.surface1,
           }}
@@ -556,13 +636,44 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
               <Badge text={t("commit.ai.sensitiveSkipped", { count: suggestion.sensitiveSkipped })} tone="warning" />
             )}
             <View style={{ flex: 1 }} />
+            {candidates.length > 1 && (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                <IconButton
+                  icon="ChevronLeft"
+                  label={t("commit.ai.candidatePrev")}
+                  size={th.icon - 4}
+                  disabled={candidateIndex <= 0}
+                  onPress={() => {
+                    applyTokenRef.current += 1;
+                    setVerifiedStale(false);
+                    setHistory((prev) => ({ ...prev, index: stepCandidateIndex(prev.index, prev.items.length, -1) }));
+                  }}
+                  testID="ag-ai-candidate-prev"
+                />
+                <T size={th.small} tone="muted" testID="ag-ai-candidate-count">
+                  {t("commit.ai.candidateCounter", { current: candidateIndex + 1, total: candidates.length })}
+                </T>
+                <IconButton
+                  icon="ChevronRight"
+                  label={t("commit.ai.candidateNext")}
+                  size={th.icon - 4}
+                  disabled={candidateIndex >= candidates.length - 1}
+                  onPress={() => {
+                    applyTokenRef.current += 1;
+                    setVerifiedStale(false);
+                    setHistory((prev) => ({ ...prev, index: stepCandidateIndex(prev.index, prev.items.length, 1) }));
+                  }}
+                  testID="ag-ai-candidate-next"
+                />
+              </View>
+            )}
             <IconButton
               icon="X"
               label={t("common.dismiss")}
               size={th.icon - 4}
               onPress={() => {
                 applyTokenRef.current += 1;
-                setSuggestion(null);
+                clearCandidates();
               }}
               testID="ag-ai-dismiss"
             />
@@ -584,6 +695,51 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
               {t("commit.ai.staleWarning")}
             </T>
           )}
+
+          {/* Quick-refine chips: re-run against the current suggestion without altering saved settings */}
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+            {(
+              [
+                { action: "shorter", label: t("commit.ai.refine.shorter"), testID: "ag-ai-refine-shorter" },
+                { action: "add-body", label: t("commit.ai.refine.addBody"), testID: "ag-ai-refine-body" },
+                { action: "conventional", label: t("commit.ai.refine.conventional"), testID: "ag-ai-refine-conventional" },
+                {
+                  action: "toggle-lang",
+                  label:
+                    resolveToggleLanguage(suggestion.message, ai.language, locale) === "zh-CN"
+                      ? t("commit.ai.refine.toZh")
+                      : t("commit.ai.refine.toEn"),
+                  testID: "ag-ai-refine-lang",
+                },
+              ] as const
+            ).map((chip) => {
+              const chipDisabled = running || !host.online || !ready || busy || (suggestion.resolvedScope === "amend" && status.head === null);
+              return (
+                <Pressable
+                  key={chip.action}
+                  accessibilityRole="button"
+                  accessibilityLabel={chip.label}
+                  disabled={chipDisabled}
+                  onPress={() => startRefine(chip.action)}
+                  testID={chip.testID}
+                  style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
+                    paddingHorizontal: 6,
+                    height: th.compact ? 24 : 20,
+                    justifyContent: "center",
+                    borderRadius: th.radius.sm,
+                    borderWidth: 1,
+                    borderColor: th.c.border,
+                    backgroundColor: !chipDisabled && hovered ? th.hover : th.c.background,
+                    opacity: chipDisabled ? 0.5 : pressed ? 0.72 : 1,
+                  })}
+                >
+                  <T size={th.small - 1} tone="muted" lines={1}>
+                    {chip.label}
+                  </T>
+                </Pressable>
+              );
+            })}
+          </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, justifyContent: "flex-end" }}>
             <Button
