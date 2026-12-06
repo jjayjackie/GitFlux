@@ -36,9 +36,10 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
   file-extension and semantic folder icons, each file's state and `+added −removed` counts. Use **Ctrl/⌘-click** to
   toggle and **Shift-click** to select a contiguous visible range across files and folders within a section (folder
   chevrons control folding; press **Escape** or Clear to exit batch selection). Stage, unstage, discard, resolve or copy
-  paths for a single file, a folder, a deduplicated multi-selection (via the selection bar, inline buttons or context
-  menu) or a whole group; open a file's diff, the file itself, its history or its blame; add it to `.gitignore`. A
-  filter narrows the lists.
+  paths for a single file, a folder, a deduplicated multi-selection (preserved across Tree/List view toggles and folder
+  compaction on refresh, via the selection bar, inline buttons or context menu) or a whole group; open a file's diff,
+  the file itself, its history or its blame; add it to `.gitignore`. A filter narrows the lists, shows `shown/total`
+  counts per section and labels group actions with the matched count.
 - **Discarding** asks first, listing the files (unless that confirmation is turned off in the settings). Untracked
   files go to the Trash; where the Trash cannot take them, the panel asks again before deleting them for good. Tracked
   changes are recorded in a safety snapshot first.

@@ -101,7 +101,7 @@ client/                  app half: React Native only, no DOM outside web.ts
   views/nav/             left column: repositories, branches, remotes, tags, stashes, worktrees, submodules
   views/changes/         centre top: commit composer, AI commit bar & settings dialog, staged / unstaged / conflicts
   views/graph/           centre bottom: commit graph, search and filters
-  views/toolbar/         centre top bar: repository, branch, fetch / pull / push / sync, auto-fetch, diff placement toggle
+  views/toolbar/         centre top bar: VS Code-style repository header, branch dirty marks (branchDisplay.ts), unified Sync/Publish, categorized ⋯ menu, auto-fetch, diff placement toggle
   views/files/           the changed-files tree used by changes, commit, stash and comparison
   views/detail/          inspector column: commit, comparison, stash, file history, plus inline diff/conflict/blame in panel mode
   views/diffTab/         dedicated main-window workspace tab (DiffTabPanel.tsx) for full-width diffs, conflicts and blame
@@ -278,12 +278,12 @@ One panel, three columns, drawn with React Native primitives and the host's them
 
 ```text
 ┌──────────────┬───────────────────────────────┬──────────────────────────────┐
-│ Navigation   │ Toolbar: repo ▸ branch ↑2 ↓1  │ Detail tabs:                 │
-│  Repositories│  Fetch  Pull  Push  Sync  ⋯   │  Diff │ Commit │ History      │
+│ Navigation   │ Toolbar: repo ▾ branch*+      │ Detail tabs:                 │
+│  Repositories│          ↻ 1↓ 2↑  ⋯           │  Diff │ Commit │ History      │
 │  Branches    ├───────────────────────────────┤                              │
 │  Remotes     │ Changes                       │  split / unified, syntax     │
-│  Tags        │  commit box · AI bar · staged │  colours, hunk actions,      │
-│  Stashes     │  unstaged · conflicts         │  commit metadata and files,  │
+│  Tags        │  commit box · commit · AI bar │  colours, hunk actions,      │
+│  Stashes     │  staged · unstaged · conflicts│  commit metadata and files,  │
 │  Worktrees   ├───────────────────────────────┤  file history, blame         │
 │  Submodules  │ Graph  [search / filters]     │                              │
 │  [filter]    │  lanes · refs · subject       │                              │
@@ -292,14 +292,27 @@ One panel, three columns, drawn with React Native primitives and the host's them
 
 - Every divider drags; sizes and collapsed sections persist per tab (`useTabState`).
 - **Responsive**, by the panel's measured width rather than by platform: three columns when wide; two when medium
-  (navigation becomes a collapsible rail); one when narrow or `layout.compact` (a segmented switch between Changes,
-  Graph, Branches, with the detail view pushed over it and a back control). The explorer location is simply narrow.
+  (navigation becomes a collapsible rail); one when narrow or `layout.compact` (a flat underline tab strip between
+  Changes, Graph and Branches, with the detail view pushed over it and a back control). The explorer location is simply
+  narrow. The Graph pane also measures its own width (`< 520 px` hides author/hash columns; `< 420 px` moves scope and
+  merge toggles into its `⋯` menu) so dragging a wide split narrow protects commit subjects and CI badges.
 - Density first: 24 px rows on desktop, 34 px where touched; icon buttons with hover hints; primary actions inline,
-  everything else in a context menu (right-click on the web, long-press on touch, and a `⋯` button always).
-- Fetch, Pull, Push, Sync and More stay in the toolbar at every width. Below 400 px they move below the repository and
-  branch row, with wrapping for the controls.
-- In Changes, Ctrl/Cmd-click toggles files and folders. Shift-click selects a visible range within a section. The
-  selection bar offers batch actions on the unique files covered by the selection. The folder chevron controls folding.
+  everything else in a context menu (right-click on the web, long-press on touch, and a `⋯` button always). Floating
+  menus (`PanelRoot.tsx`) guard asynchronous `measureInWindow` commits with a monotonic request counter, render parent
+  titles on nested submenus, keep keyboard focus (`focused`) separate from pointer hover (`hovered`), and return focus
+  to the trigger (falling back to the panel root) on close.
+- The VS Code-style repository header (`views/toolbar/`, remounted via `key={cwd}` so open menus close on repository
+  switch) shows the active repository (with a quick switcher when multiple repositories are discovered), the branch
+  button with non-truncating dirty marks (`*`, `+`, `!`), a unified Sync / Publish control (`↻ behind↓ ahead↑`), and a
+  categorized `⋯` menu (top-level Pull, Push/Publish, Checkout to… and Fetch plus Commit, Changes, Pull/Push, Branch,
+  Remote, Stash, Tags and Worktrees submenus). It stays on one row across desktop and sidebar widths and wraps onto two
+  compact rows only below 256 px.
+- In Changes, the primary split Commit button sits directly beneath the message box, followed by the compact AI helper
+  strip and a bounded-height single-surface suggestion card. Filtering shows `shown/total` counts per section and labels
+  section-level batch actions with the matched count. Ctrl/Cmd-click toggles files and folders; Shift-click selects a
+  visible range within a section. `reconcileFileSelection` (`views/files/selection.ts`) tracks resolved file paths so
+  valid selections survive folder compaction on refresh and Tree/List mode toggles while retaining deselected anchors
+  as long as the row remains in the view. The folder chevron controls folding.
 - `view.showCiStatus` defaults to on. The graph requests CI status as soon as history loads and follows the visible
   row range with a 48-row minimum and up to 16 rows of overscan on each side, capped at 100 rows per request. It
   retains a bounded set of badges while scrolling and clears it when switching repositories or turning CI badges

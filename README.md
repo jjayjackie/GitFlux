@@ -76,8 +76,9 @@ where it does not.
   <tr>
     <td valign="top">
       <h3>📱 Desktop to phone</h3>
-      A resizable three-column layout that folds into tabs on a narrow screen, while keeping Fetch, Pull, Push, Sync and
-      More visible in a compact two-row toolbar below 400 px. Light and dark themes follow Paseo.
+      A resizable three-column layout that folds into sleek underline tabs on narrow screens, paired with a compact
+      VS Code-style repository header (<code>repo · branch*+ · ↻ ↓ ↑ · ⋯</code>) and categorized submenus—staying on
+      one row across sidebars and wrapping only below 256 px. Light and dark themes follow Paseo.
     </td>
     <td valign="top">
       <h3>🌐 English and 简体中文</h3>
