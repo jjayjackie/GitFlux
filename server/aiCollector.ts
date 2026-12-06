@@ -17,6 +17,7 @@ import {
   AI_DIFF_MAX_CHARS,
   AI_FILE_MAX_CHARS,
   AI_FILE_PATCH_MAX_BYTES,
+  AI_RANGE_COMMITS_MAX,
   AI_RECENT_COMMITS_MAX,
   AI_SECRET_FINDINGS_MAX,
   AI_SECRET_SCAN_FILES_MAX,
@@ -24,13 +25,13 @@ import {
   BINARY_SNIFF_BYTES,
   MESSAGE_MAX,
 } from "../shared/limits.ts";
-import type { AiResolvedScope, AiSecretFinding } from "../shared/rpc/ai.ts";
+import type { AiExplainTarget, AiResolvedScope, AiSecretFinding } from "../shared/rpc/ai.ts";
 import type { AiCommitScope } from "../shared/settings.ts";
 import type { PromptFileEntry } from "./aiPrompt.ts";
 import { GitError, isGitError } from "./core/errors.ts";
 import type { GitTools } from "./core/exec.ts";
 import { redactContent, redactFileLines, type RedactMode } from "./core/sanitize.ts";
-import { realOrSelf, resolveInside, samePathText } from "./core/validate.ts";
+import { assertRevision, realOrSelf, resolveInside, samePathText } from "./core/validate.ts";
 import { parseStatusRecords, readPorcelain } from "./repo.ts";
 import { extractUnifiedAddedLines, scanFilesForSecrets, type AddedDiffLine, type SecretScanFileInput } from "./secretScan.ts";
 
@@ -1723,5 +1724,225 @@ export async function scanSecretsForScope(
     filesScanned,
     truncated: truncated || scanned.truncated,
     findings: scanned.findings,
+  };
+}
+
+export interface CollectedAiHistoryContext {
+  kind: "commit" | "compare";
+  label: string;
+  base?: string;
+  commitHeader?: string;
+  commitMessage?: string;
+  commits: string[];
+  commitCount: number;
+  files: PromptFileEntry[];
+  totalFiles: number;
+  filesIncluded: number;
+  filesSummarized: number;
+  sensitiveSkipped: number;
+  truncated: boolean;
+  diffEvidence: string;
+}
+
+/**
+ * Collects bounded, two-sided full-file redacted Git history context for a single commit or a revision comparison
+ * (`direct` or `merge-base`), skipping sensitive files and summarizing binary/lockfile artifacts.
+ */
+export async function collectAiHistoryContext(
+  tools: GitTools,
+  options: { target: AiExplainTarget; timeoutMs?: number; signal?: AbortSignal },
+): Promise<CollectedAiHistoryContext> {
+  const deadlineAt = Date.now() + Math.max(500, options.timeoutMs ?? AI_COLLECT_TIMEOUT_MS);
+  const { signal, target } = options;
+  const remainingMs = (): number => {
+    if (signal?.aborted) throw new GitError("AI_CANCELLED", "AI analysis was cancelled");
+    const left = deadlineAt - Date.now();
+    if (left <= 0) throw new GitError("TIMEOUT", "Timed out while collecting Git history context");
+    return left;
+  };
+  const runRead = (args: readonly string[], accept: readonly number[] = []) =>
+    tools.git(["-c", "core.quotepath=false", ...args], { kind: "read", accept, timeoutMs: remainingMs(), signal });
+
+  let diffBaseArgs: string[];
+  let diffSides: { oldSide: DiffSideSpec; newSide: DiffSideSpec };
+  let label: string;
+  let base: string | undefined;
+  let commitHeader: string | undefined;
+  let commitMessage: string | undefined;
+  let commits: string[] = [];
+  let commitCount = 0;
+  let truncated = false;
+
+  if (target.kind === "commit") {
+    const rev = await assertRevision(tools.cwd, target.hash);
+    const resolved = (await runRead(["rev-parse", "--verify", "--quiet", "--end-of-options", `${rev}^{commit}`], [1])).stdout.trim();
+    if (!resolved) {
+      throw new GitError("INVALID_ARGUMENT", `Commit '${target.hash}' was not found`);
+    }
+    const parentHash = (await runRead(["rev-parse", "--verify", "--quiet", "--end-of-options", `${resolved}^1`], [1])).stdout.trim();
+    const oldRev = parentHash
+      ? parentHash
+      : (await tools.git(["hash-object", "-t", "tree", "--stdin"], { kind: "read", stdin: "", timeoutMs: remainingMs(), signal })).stdout.trim();
+    diffBaseArgs = ["diff", ...SAFE_DIFF_FLAGS, oldRev, resolved];
+    diffSides = {
+      oldSide: parentHash ? { kind: "revision", rev: parentHash } : { kind: "empty" },
+      newSide: { kind: "revision", rev: resolved },
+    };
+    const metaOut = (await runRead(["show", "-s", "--format=%H%x00%an%x00%aI%x00%B", "--end-of-options", resolved])).stdout;
+    const [fullHash = resolved, author = "", date = "", rawBody = ""] = metaOut.split("\0");
+    label = fullHash.slice(0, 12);
+    commitHeader = redactContent(`${fullHash.slice(0, 12)} · ${author} · ${date}`.trim());
+    commitMessage = redactContent(rawBody.trim().slice(0, MESSAGE_MAX));
+    const subject = commitMessage.split(/\r?\n/)[0]?.trim() ?? "";
+    if (subject) commits = [`${fullHash.slice(0, 7)} ${subject}`];
+    commitCount = 1;
+  } else {
+    const fromRev = await assertRevision(tools.cwd, target.from);
+    const toRev = await assertRevision(tools.cwd, target.to);
+    const [fromHash, toHash] = await Promise.all([
+      runRead(["rev-parse", "--verify", "--quiet", "--end-of-options", `${fromRev}^{commit}`], [1]).then((r) => r.stdout.trim()),
+      runRead(["rev-parse", "--verify", "--quiet", "--end-of-options", `${toRev}^{commit}`], [1]).then((r) => r.stdout.trim()),
+    ]);
+    if (!fromHash || !toHash) {
+      throw new GitError("INVALID_ARGUMENT", "One or both compared revisions were not found");
+    }
+    let effectiveFrom = fromHash;
+    if (target.mode === "merge-base") {
+      const mergedBase = (await runRead(["merge-base", "--end-of-options", fromHash, toHash], [1])).stdout.trim();
+      if (mergedBase) {
+        effectiveFrom = mergedBase;
+        base = mergedBase;
+      }
+    }
+    diffBaseArgs = ["diff", ...SAFE_DIFF_FLAGS, effectiveFrom, toHash];
+    diffSides = {
+      oldSide: { kind: "revision", rev: effectiveFrom },
+      newSide: { kind: "revision", rev: toHash },
+    };
+    label = `${target.from}..${target.to}`;
+    const [countOut, logOut] = await Promise.all([
+      runRead(["rev-list", "--count", "--end-of-options", `${effectiveFrom}..${toHash}`], [1]),
+      runRead([
+        "log",
+        `--max-count=${AI_RANGE_COMMITS_MAX + 1}`,
+        "--format=%h%x09%s",
+        "--end-of-options",
+        `${effectiveFrom}..${toHash}`,
+      ], [1]),
+    ]);
+    const parsedLines = logOut.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (parsedLines.length > AI_RANGE_COMMITS_MAX) {
+      truncated = true;
+    }
+    commits = parsedLines.slice(0, AI_RANGE_COMMITS_MAX).map((line) => redactContent(line.replace("\t", " ")));
+    const exactCount = Number(countOut.stdout.trim());
+    commitCount = Number.isFinite(exactCount) && exactCount >= 0 ? exactCount : commits.length;
+  }
+
+  const [nameStatusOut, numstatOut] = await Promise.all([
+    runRead([...diffBaseArgs, "--name-status", "-z"]),
+    runRead([...diffBaseArgs, "--numstat", "-z"]),
+  ]);
+  const trackedEntries = parseNameStatusZ(nameStatusOut.stdout);
+  const numstats = parseNumstatZ(numstatOut.stdout);
+  const allEntries: DiffEntry[] = trackedEntries.map((entry) => {
+    const st = numstats.get(entry.path);
+    return {
+      ...entry,
+      additions: st?.additions,
+      deletions: st?.deletions,
+      binary: st?.binary,
+    };
+  });
+
+  let sensitiveSkipped = 0;
+  let filesSummarized = 0;
+  const promptFiles: PromptFileEntry[] = [];
+  const patchCandidates: DiffEntry[] = [];
+
+  for (const entry of allEntries) {
+    if (isSensitiveEntry(entry)) {
+      sensitiveSkipped += 1;
+      promptFiles.push({
+        path: entry.path,
+        from: entry.from,
+        status: entry.status,
+        note: "sensitive file omitted",
+      });
+      continue;
+    }
+    if (entry.binary || isSummaryOnlyPath(entry.path)) {
+      filesSummarized += 1;
+      promptFiles.push({
+        path: entry.path,
+        from: entry.from,
+        status: entry.status,
+        additions: entry.additions,
+        deletions: entry.deletions,
+        binary: entry.binary,
+        note: entry.binary ? "binary" : "summary only",
+      });
+      continue;
+    }
+    promptFiles.push({
+      path: entry.path,
+      from: entry.from,
+      status: entry.status,
+      additions: entry.additions,
+      deletions: entry.deletions,
+    });
+    patchCandidates.push(entry);
+  }
+
+  patchCandidates.sort((a, b) => filePriority(a) - filePriority(b));
+  const selected = patchCandidates.slice(0, AI_DETAILED_FILES_MAX);
+  if (patchCandidates.length > AI_DETAILED_FILES_MAX) {
+    truncated = true;
+    filesSummarized += patchCandidates.length - AI_DETAILED_FILES_MAX;
+  }
+
+  const diffBlocks: string[] = [];
+  let remainingBudget = AI_DIFF_MAX_CHARS;
+  let filesIncluded = 0;
+
+  for (const entry of selected) {
+    remainingMs();
+    if (remainingBudget <= 0) {
+      truncated = true;
+      filesSummarized += 1;
+      continue;
+    }
+    const cap = Math.min(AI_FILE_MAX_CHARS, remainingBudget);
+    const streamed = await streamFilePatch(tools, diffBaseArgs, diffSides, entry, cap, remainingMs, signal);
+    if (streamed.truncated) truncated = true;
+    if (!streamed.text) {
+      if ((entry.additions ?? 0) > 0 || (entry.deletions ?? 0) > 0) truncated = true;
+      filesSummarized += 1;
+      continue;
+    }
+    const block = streamed.truncated ? `${streamed.text}\n... [truncated]` : streamed.text;
+    diffBlocks.push(block);
+    remainingBudget -= block.length;
+    filesIncluded += 1;
+  }
+
+  return {
+    kind: target.kind,
+    label,
+    ...(base ? { base } : {}),
+    ...(commitHeader ? { commitHeader } : {}),
+    ...(commitMessage ? { commitMessage } : {}),
+    commits,
+    commitCount,
+    files: promptFiles,
+    totalFiles: allEntries.length,
+    filesIncluded,
+    filesSummarized,
+    sensitiveSkipped,
+    truncated,
+    diffEvidence: diffBlocks.join("\n\n"),
   };
 }

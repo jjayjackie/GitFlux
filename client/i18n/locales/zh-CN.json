@@ -1137,6 +1137,33 @@
       "truncated": "仅列出前 {{count}} 个文件。",
       "noDifference": "没有差异。",
       "selectFile": "选择一个文件以查看其差异。"
+    },
+    "ai": {
+      "explainButton": "AI 解释",
+      "explainCommitTitle": "AI 解释 · {{hash}}",
+      "explainCompareTitle": "AI 解释 · {{from}}..{{to}}",
+      "explainCaption": "按需通过隔离的无工具 Paseo 代理基于脱敏后的差异证据生成。",
+      "highlights": "主要改动",
+      "risks": "风险与注意事项",
+      "references": "关联文件与提交",
+      "copyMarkdown": "复制 Markdown",
+      "copied": "已复制 Markdown 到剪贴板。",
+      "rerun": "重新生成",
+      "commits_other": "{{count}} 个提交",
+      "files_other": "{{count}} 个文件",
+      "draftButton": "PR / 变更日志",
+      "draftTitle": "起草说明 · {{from}}..{{to}}",
+      "draftCaption": "严格基于当前区间的提交与脱敏差异生成的可编辑 Markdown 草稿。",
+      "draftKindLabel": "草稿类型",
+      "draftKind": {
+        "pr": "PR 描述",
+        "changelog": "Changelog"
+      },
+      "draftTitleLabel": "标题",
+      "draftMarkdownLabel": "Markdown 正文",
+      "copyTitle": "复制标题",
+      "copiedTitle": "已复制标题到剪贴板。",
+      "disabled": "请在 GitFlux 设置中开启 AI 功能后再使用此操作。"
     }
   },
   "diff": {

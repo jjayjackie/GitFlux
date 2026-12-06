@@ -207,3 +207,9 @@ export const AI_SECRET_SCAN_FILE_BYTES = 256 * 1024;
 
 /** Maximum structured findings returned by `git.ai.review-diff`. */
 export const AI_REVIEW_FINDINGS_MAX = 30;
+
+/** Maximum commits serialized for `git.ai.explain` (compare) and `git.ai.draft-notes`. */
+export const AI_RANGE_COMMITS_MAX = 60;
+
+/** Maximum highlights, risks, or references returned by `git.ai.explain`. */
+export const AI_EXPLAIN_ITEMS_MAX = 12;
