@@ -59,7 +59,7 @@ export function Segmented<Value extends string>({ label, value, options, onChang
           ? {
               flexDirection: "row",
               alignItems: "stretch",
-              paddingHorizontal: th.space.lg,
+              paddingHorizontal: th.space.md,
               gap: th.compact ? 20 : 18,
               borderBottomWidth: 1,
               borderColor: th.c.border,

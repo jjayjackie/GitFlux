@@ -241,7 +241,7 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
           reason={busyReason ?? blockedWords(primaryAvailability)}
           onPress={() => void runPrimary()}
           block
-          style={{ flex: 1, borderRadius: 0, borderWidth: 0, height: th.compact ? th.row + 4 : th.row + 6 }}
+          style={{ flex: 1, borderRadius: 0, borderWidth: 0, backgroundColor: "transparent", height: th.compact ? th.row + 4 : th.row + 6 }}
           testID="ag-commit-button"
         />
         <View

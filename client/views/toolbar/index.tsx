@@ -321,7 +321,7 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
         ...syncModeItems(),
         separator("pull-modes"),
         ...pullModeItems(),
-        separator("fetch-all"),
+        separator("s-fetch-all"),
         {
           id: "fetch-all",
           label: t("toolbar.fetchAllPrune"),
