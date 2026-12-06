@@ -38,12 +38,8 @@ where it does not.
       counts and state. Branches, remotes, tags, stashes, worktrees and submodules sit beside them.
     </td>
     <td width="50%" valign="top">
-      <h3>✏️ Precise staging &amp; AI commits</h3>
-      Stage, unstage or discard a file, a folder, a multi-selection (<kbd>Ctrl</kbd>/<kbd>⌘</kbd> or <kbd>Shift</kbd>-click across files and folders), a hunk or a single line. Commit, amend, sign off, commit &amp; push
-      or commit &amp; sync, with a per-repository draft and optional AI commit messages powered by any enabled Paseo
-      provider on the host (built-in, plugin such as Antigravity and Muse Code, or custom/derived providers with custom
-      model IDs and thinking effort), scoped to staged or working-tree changes with custom prompt injection and
-      non-destructive preview.
+      <h3>✏️ Precise staging, secret check &amp; AI workflow</h3>
+      Stage, unstage or discard files, folders, multi-selections (<kbd>Ctrl</kbd>/<kbd>⌘</kbd> or <kbd>Shift</kbd>-click), hunks or single lines directly from the diff gutter without switching views. Run instant local daemon secret checks (works offline even with AI disabled, masked previews only). Generate and refine AI commit messages (<code>Shorter</code>, <code>Add body</code>, <code>Conventional</code>, <code>EN</code>/<code>中文</code>, candidate history, <code>Amend HEAD</code>), run on-demand pre-commit AI diff reviews, explain commits/ranges, and draft editable PR or Changelog Markdown via any enabled Paseo provider on the host.
     </td>
   </tr>
   <tr>
@@ -92,11 +88,14 @@ Every feature, pane by pane: [docs/features.md](docs/features.md).
 
 ## A quick tour
 
-### AI commit messages
+### AI workflow &amp; pre-commit checks
 
-Generate commit messages directly from **Auto**, **Staged**, **All** or **Unstaged** changes using any enabled Paseo
-provider and catalog or custom model on the host, with custom prompt instructions, secret screening and a
-non-destructive preview card before applying.
+Generate commit messages from **Auto**, **Staged**, **All**, **Unstaged**, or **Amend HEAD** using any enabled Paseo
+provider and catalog or custom model on the host, with quick-refine chips (**Shorter**, **Add body**, **Conventional**,
+**EN / 中文**), candidate history stepping, custom prompt injection, and a non-destructive preview card. Open
+**Pre-Commit Review &amp; Secret Check** for an instant local daemon secret scan (zero AI calls, strictly redacted
+snippets) plus on-demand AI diff review. Inside any commit or comparison view, use **AI Explain** and
+**PR / Changelog** to generate copyable Markdown grounded in redacted diff evidence.
 
 ![An AI commit message suggestion with scope, model badge and preview](media/ai-commit.png)
 
@@ -106,15 +105,17 @@ non-destructive preview card before applying.
 
 By default, clicking any changed file or commit file opens a full-width diff in Paseo's main workspace window beside the
 Explorer sidebar — side by side or inline, changed words marked, unchanged regions folded, whitespace shown or ignored,
-with previous/next file stepping and a one-click switch back to classic inline panel mode. In **Hunks** mode you stage,
-unstage or discard single hunks or selected lines.
+with direct line selection right in the diff gutter (stage, unstage or discard selected lines without switching to
+**Hunks**), per-file **Mark Reviewed** checkmarks (auto-invalidated on content changes), **Merge-base** vs **Direct**
+range comparison, previous/next file stepping, and a one-click switch back to classic inline panel mode.
 
 ![Full-width main-window diff beside the Explorer sidebar with syntax colours and file-type icons](media/diff.png)
 
 ### Conflicts
 
-The current and incoming sides under git's own labels, the common base and the result. Choose a side per block, edit
-the text, and mark the file resolved when no markers are left.
+The current and incoming sides under git's own labels, the common base (`Use Base` for `diff3` blocks), and the result
+— shown side by side on wide panels with continuous previous/next conflict navigation (`↑` / `↓`) and a live remaining
+conflict counter. Choose a side per block, edit the text, and mark the file resolved when no markers are left.
 
 ![A merge conflict being resolved](media/conflict.png)
 
