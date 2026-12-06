@@ -152,7 +152,7 @@ client invalidates.
 | `conflict` | `git.conflict.sides`, `git.conflict.resolve` |
 | `operation` | `git.operation.control` (continue / abort / skip a merge, rebase, cherry-pick or revert under way) |
 | `commit` | `git.commit.create`, `.revert`, `.cherryPick` |
-| `history` | `git.history.log`, `.show`, `.compare`, `.file`, `.blame` |
+| `history` | `git.history.log`, `.show`, `.compare` (supports `mode: "direct" \| "merge-base"`), `.file`, `.blame` |
 | `ci` | `git.ci.status` |
 | `branch` | `git.branch.list`, `.create`, `.checkout`, `.rename`, `.delete`, `.merge`, `.rebase`, `.reset`, `.setUpstream` |
 | `rebase` | `git.rebase.plan`, `git.rebase.start` (interactive: pick, reword, squash, fixup, drop, reorder) |
@@ -163,7 +163,7 @@ client invalidates.
 | `submodule` | `git.submodule.list`, `.update`, `.sync` |
 | `diff` | `git.diff.file` (line changes from `vscode-diff`, optional syntax tokens) |
 | `safety` | `git.safety.snapshots`, `git.safety.restore` |
-| `ai` | `git.ai.catalog`, `git.ai.models`, `git.ai.commit-context`; subscription `git.ai.generate-commit` |
+| `ai` | `git.ai.catalog`, `git.ai.models`, `git.ai.commit-context`, `git.ai.scan-secrets` (local daemon, redacted-only, works without AI); subscriptions `git.ai.generate-commit`, `git.ai.review-diff`, `git.ai.explain`, `git.ai.draft-notes` |
 
 ### Errors
 

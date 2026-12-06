@@ -48,16 +48,21 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
   staged only, commit all (staging everything first), amend, add a sign-off, commit and push, commit and sync.
   Amending a commit that is already pushed asks first, since it then needs a force push. Hooks always run. ⌘Enter /
   Ctrl+Enter commits.
-- **AI commit message generation.** An inline AI bar inside the composer generates commit messages through any enabled
+- **AI commit message generation & refinement.** An inline AI bar inside the composer generates commit messages through any enabled
   Paseo provider on the host — built-in (`Claude`, `Codex`, `Copilot`, `Oh My Pi`, `OpenCode`, `Pi`), plugin
   (`Antigravity`, `Muse Code`, and other ACP/plugin providers), or custom/derived providers (including slash-separated
   custom model IDs and thinking effort options) — using per-adapter read-only/restricted launch options on Paseo
   0.18.1+. A scope selector lets you explicitly choose **Auto** (staged changes when present, otherwise all changes),
-  **Staged**, **All**, or **Unstaged** changes. You can inject custom prompt instructions (prefixes, ticket tags, tone,
-  team conventions), pick style (`Conventional`, `Concise`, `Detailed`) and language (`Follow UI`, `English`,
-  `简体中文`), cancel in-flight generations, and review suggestions in a non-destructive preview card before applying.
-  Sensitive files (`.env`, keys, credentials) are withheld and diff evidence is redacted and isolated from instructions.
-  Alt+G triggers generation.
+  **Staged**, **All**, **Unstaged**, or **Amend HEAD** (which includes `HEAD`'s previous message and amended diff). Inside the
+  non-destructive preview card, quick-refine chips (**Shorter**, **Add body**, **Conventional**, **EN / 中文**) request transient
+  revisions without modifying saved global settings, and a bounded in-memory candidate stepper (`1/N`) lets you flip between
+  recent suggestions. Sensitive files (`.env`, keys, credentials) are withheld and diff evidence is redacted and isolated from
+  instructions. Alt+G triggers generation.
+- **Pre-commit secret check & AI diff review.** Accessible from both the AI utility strip and the commit button's dropdown menu
+  (**Check Changes & Secrets…**). The **Local Secret Check** runs strictly inside the daemon over added lines, untracked text
+  files (`O_NOFOLLOW`), and sensitive filenames — working offline with zero token cost even when AI is disabled, and returning
+  only redacted snippets (`***`). Below it, **AI Diff Review** runs on demand with an isolated, tool-free Paseo agent and lists
+  clickable risk-rated findings that jump directly to the file's diff.
 - **Operations under way.** During a merge, rebase, cherry-pick or revert, a banner says what is happening (step 3 of
   7, the commit being applied) with Continue, Skip and Abort. Continue waits until no file is in conflict; Abort says
   what it discards and takes a snapshot first.
@@ -66,7 +71,7 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
 
 ## Toolbar
 
-A compact VS Code-style repository header bar: active repository on the left (opens a quick repository switcher when multiple repositories are discovered), and on the right the branch switcher (with VS Code dirty indicators: `*` unstaged, `+` staged, `!` conflict or operation in progress), a unified **Sync** action (`↻ 0↓ 3↑`, or **Publish Branch** when no upstream is set), and `⋯`. Clicking `⋯` opens a categorized menu with top-level **Pull**, **Push** (or **Publish Branch**), **Checkout to…** and **Fetch**, followed by **Commit**, **Changes**, **Pull, Push** (pull/sync modes, fetch all & prune, and force push with lease), **Branch**, **Remote**, **Stash**, **Tags** and **Worktrees** submenus, plus panel diff-placement, refresh, safety snapshots and shortcuts. It stays on a single clean row across desktop and sidebar widths, wrapping onto two compact rows only below 256 px. Force push is always with lease, only when the host's settings allow it, never to a protected branch, and after a confirmation naming the remote branch it replaces. Running sync operations show a spinner right inside the Sync button.
+A compact VS Code-style repository header bar: active repository on the left (opens a quick repository switcher when multiple repositories are discovered), and on the right the branch switcher (with VS Code dirty indicators: `*` unstaged, `+` staged, `!` conflict or operation in progress), a unified **Sync** action (`↻ 0↓ 3↑`, or **Publish Branch** when no upstream is set), and `⋯`. Clicking `⋯` opens a categorized menu with top-level **Pull**, **Push** (or **Publish Branch**), **Checkout to…** and **Fetch**, followed by **Commit**, **Changes**, **Pull, Push** (pull/sync modes, fetch all & prune, and force push with lease), **Branch** (including **Compare with Base**), **Remote**, **Stash**, **Tags** and **Worktrees** submenus, plus panel diff-placement, refresh, safety snapshots and shortcuts. On wide panels with side room (`>= 176 px`), submenus expand on hover as a clamped side flyout; on narrow sidebars (inline accordions) and nested submenus, hover only highlights rows and expanding requires explicit click, tap or keyboard so vertical reflow never shifts items beneath the pointer. On narrow layouts, the tab strip sits on one row with a live `Changes` count badge (capped at `99+`) and right-aligned contextual search/view actions. It stays on a single clean row across desktop and sidebar widths, wrapping onto two compact rows only below 256 px. Force push is always with lease, only when the host's settings allow it, never to a protected branch, and after a confirmation naming the remote branch it replaces. Running sync operations show a spinner right inside the Sync button.
 The selected repository is fetched in the background every few minutes when auto-fetch is on (a setting), paused while
 the host is offline or the window is in the background. Pull and push results, and failures such as an unknown host
 key, a refused login, a rejected push or a missing upstream, are explained in words, with the next step offered (pull
@@ -129,14 +134,21 @@ with their reason and time, and restore with one press.
 
 - **Diff**: VS Code's diff algorithm and layout, side by side or inline, the changed words marked, syntax colours for
   some 40 languages, long lines wrapped or scrolled, unchanged regions folded, whitespace changes shown or ignored, an
-  overview ruler, and next / previous change (F7, Shift+F7). Binary, very large and one-sided files have their own
-  views. For changes and staged files, a **Hunks** mode stages, unstages or discards single hunks or selected lines.
-- **Conflicts**: the current and incoming sides under git's own labels, the common base, and the result with its
-  conflict blocks. Accept a side for the whole file, choose current, incoming or both block by block and save, or edit
-  the result as text; mark it resolved once no markers are left.
-- **Commit**: subject, body, author and committer with their times, parents (open them), refs, signature status, and
-  the files with their diffs. Actions as in the graph.
-- **Comparison** of two commits or branches, with the commits each has that the other lacks, and the files.
+  overview ruler, and next / previous change (F7, Shift+F7). Click gutter line numbers directly inside Split or Inline
+  views (or switch to **Hunks** mode) to stage, unstage or discard selected lines without changing views. Toggle
+  **Mark Reviewed** on any file to track review checkmarks across file trees (stored per host/repository/scope and
+  auto-invalidated when the file's diff signature changes). Binary, very large and one-sided files have their own views.
+- **Conflicts**: the current and incoming sides under git's own labels, the common base (`Use Base` on `diff3` blocks),
+  and the result with its conflict blocks — arranged side by side on wide views (`>= 860 px`), with continuous
+  previous/next conflict navigation (`↑` / `↓`) and a live remaining conflict counter. Accept a side for the whole file,
+  choose current, incoming, base or both block by block and save, or edit the result as text; mark it resolved once no
+  markers are left.
+- **Commit**: subject, body, author and committer with their times, parents (open them), refs, signature status, review
+  progress count, optional **AI Explain** dialog (structured summary, key changes, risks, references, and Copy Markdown),
+  and the files with their diffs. Actions as in the graph.
+- **Comparison** of two commits or branches, switching between **Merge-base** (`A...B`, PR-style since common ancestor)
+  and **Direct** (`A..B`) modes, with ahead/behind counts, reviewed progress badge, optional **AI Explain**, and editable
+  **PR / Changelog** Markdown drafts with one-click copy.
 - **File history**, following renames, each commit with the path the file had then and its diff.
 - **Blame**: each line's commit, author and age, runs of a commit shaded, uncommitted lines marked; open the commit, or
   blame the file as it was before that commit.
