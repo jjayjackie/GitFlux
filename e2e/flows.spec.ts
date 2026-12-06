@@ -263,11 +263,14 @@ test("toolbar menu: hover opens a cascading flyout beside the menu on wide panel
   const midPanel = page.getByTestId("preview-panel");
   const midMore = midPanel.getByTestId("ag-toolbar-more");
   await expect(midMore).toBeVisible();
+  await expect(midPanel.getByTestId("ag-toolbar-sync-counts")).toBeVisible();
   await midMore.click();
   const midMenu = midPanel.getByTestId("ag-menu");
   const midSub = midPanel.getByTestId("ag-menu-submenu");
   await expect(midMenu).toBeVisible();
-  await midMenu.getByTestId("ag-toolbar-menu-sync").focus();
+  const midSync = midMenu.getByTestId("ag-toolbar-menu-sync");
+  await midSync.focus();
+  await expect(midSync).toBeFocused();
   await page.keyboard.press("ArrowRight");
   await expect(midSub).toBeVisible();
   await expect(midSub.locator('[role="menuitem"]:focus')).toHaveCount(1);
@@ -385,8 +388,31 @@ test("a merge stopped on a conflict: the banner, the conflicted file and the con
   await expect(page.getByTestId("ag-conflict")).toBeVisible();
   await expect(page.getByTestId("ag-conflict-ours-label")).toBeVisible();
   await expect(page.getByTestId("ag-conflict-theirs-label")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-remaining")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-prev")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-next")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-position")).toHaveText("1 / 1");
+  await page.getByTestId("ag-conflict-next").click();
+  await expect(page.getByTestId("ag-conflict-position")).toHaveText("1 / 1");
+  // On wide panels (>= 860px), inputs sit beside result and can toggle to tabs mode and back.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const layoutToggle = page.getByTestId("ag-conflict-layout-toggle");
+  await expect(layoutToggle).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-inputs-pane")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-result-pane")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-split-divider")).toBeVisible();
+  await layoutToggle.click();
+  await expect(page.getByTestId("ag-conflict-tabs")).toBeVisible();
+  await layoutToggle.click();
+  await expect(page.getByTestId("ag-conflict-inputs-pane")).toBeVisible();
+  await expect(page.getByTestId("ag-conflict-result-pane")).toBeVisible();
   await page.mouse.move(0, 0);
   await page.screenshot({ path: join(SCREENSHOTS, "flow-conflict.png") });
+  // Resolving the sole block updates the remaining badge to "All resolved" without saving to disk yet.
+  await page.getByTestId("ag-conflict-block-0-ours").click();
+  await expect(page.getByTestId("ag-conflict-remaining")).toHaveText(/All resolved/i);
+  await page.getByTestId("ag-conflict-discard-draft").click();
+  await expect(page.getByTestId("ag-conflict-position")).toHaveText("1 / 1");
   expect(problems).toEqual([]);
 });
 

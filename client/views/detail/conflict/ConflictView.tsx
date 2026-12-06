@@ -8,7 +8,7 @@
 //   Base — the common ancestor, when there is one.
 // VS Code's merge-conflict colours (extensions/merge-conflict, merge.* colours) tint the blocks: the theme has none.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, ScrollView, View } from "react-native";
 import { CONFLICT_EDIT_MAX_CHARS, CONFLICT_SIDE_MAX_BYTES } from "../../../../shared/limits.ts";
 import { changesMarkersRpc } from "../../../../shared/rpc/changes.ts";
@@ -19,13 +19,14 @@ import { useT } from "../../../i18n/messages.ts";
 import { usePrefs } from "../../../state/prefs.ts";
 import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { useViewExtra } from "../../../state/view.ts";
-import { Banner, Button, codicon, EmptyState, ErrorNotice, Loading, T, Tabs, TextField, useDialogs, useOpenFile, useTheme, useToast } from "../../../ui/index.ts";
+import { Badge, Banner, Button, codicon, EmptyState, ErrorNotice, IconButton, Loading, SplitPane, T, Tabs, TextField, useDialogs, useOpenFile, useTheme, useToast } from "../../../ui/index.ts";
+import { useSplitSize } from "../commit/split.ts";
 import { DiffBody } from "../diff/DiffBody.tsx";
 import type { Found } from "../diff/DiffBody.tsx";
 import { SPLIT_MIN } from "../diff/FileDiffView.tsx";
 import { lineDiff, textLines } from "../diff/lineDiff.ts";
 import { codeMetrics, lineColumns, numberWidth } from "../diff/wrap.ts";
-import { conflictCount, hasConflictMarkers, parseConflicts, resolveBlock, splitKeepingBreaks } from "./markers.ts";
+import { clampConflictIndex, CONFLICT_SPLIT_MIN, conflictCount, conflictProgress, hasConflictMarkers, parseConflicts, resolveBlock, splitKeepingBreaks, stepConflictIndex } from "./markers.ts";
 import type { BlockChoice } from "./markers.ts";
 
 export interface ConflictViewProps {
@@ -35,6 +36,9 @@ export interface ConflictViewProps {
 
 const TABS = ["result", "sides", "base"] as const;
 type Tab = (typeof TABS)[number];
+type InputTab = "sides" | "base";
+const LAYOUTS = ["split", "tabs"] as const;
+type ConflictLayout = (typeof LAYOUTS)[number];
 
 const REFRESH_MS = 3000;
 /** The most pixels unwrapped result lines are drawn across. */
@@ -62,10 +66,24 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
   const openFile = useOpenFile();
   const { prefs } = usePrefs();
   const [tab, setTab] = useViewExtra<Tab>("conflict.tab", "result", TABS);
+  const [layoutPref, setLayoutPref] = useViewExtra<ConflictLayout>("conflict.layout", "split", LAYOUTS);
+  const [splitSize, setSplitSize] = useSplitSize("detail.conflictSplit");
   const [draft, setDraft] = useState<string | null>(null);
   const [draftBaseFingerprint, setDraftBaseFingerprint] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [width, setWidth] = useState(0);
+  const [inputWidth, setInputWidth] = useState(0);
+  const [activeBlock, setActiveBlock] = useState(0);
+  const [scrollRequest, setScrollRequest] = useState<{ index: number; seq: number } | null>(null);
+  const scrollSeq = useRef(0);
+
+  useEffect(() => {
+    setDraft(null);
+    setDraftBaseFingerprint(null);
+    setEditing(false);
+    setActiveBlock(0);
+    setScrollRequest(null);
+  }, [cwd, path]);
 
   const status = useGitQuery(repoStatusRpc, { cwd }, { refetchInterval: (data) => (data?.cutAt ? false : REFRESH_MS) });
   const resolved = status.data !== undefined && status.data.cutAt === null && !status.data.conflicts.some((file) => file.path === path);
@@ -80,6 +98,9 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
   const text = draft ?? merged;
   const edited = draft !== null && draft !== merged;
   const markersLeft = merged !== null && hasConflictMarkers(merged);
+  const baselineTotal = useMemo(() => (merged === null ? undefined : conflictCount(parseConflicts(merged))), [merged]);
+  const progress = useMemo(() => (text === null ? null : conflictProgress(text, baselineTotal)), [text, baselineTotal]);
+  const activeIndex = progress ? clampConflictIndex(activeBlock, progress.remaining) : -1;
 
   const updateDraft = (next: string | null) => {
     if (next === null) {
@@ -131,6 +152,123 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
   const tooLong = draft !== null && draft.length > CONFLICT_SIDE_MAX_BYTES;
   const saveReason = !edited ? t("conflict.nothingToSave") : draftMarkers ? t("conflict.resolveAllFirst") : tooLong ? t("conflict.tooLongToSave") : data.truncated ? t("conflict.truncated") : resolve.reason;
 
+  const canSplit = !data.binary && width >= CONFLICT_SPLIT_MIN;
+  const splitActive = canSplit && layoutPref === "split";
+  const inputTab: InputTab = tab === "base" && data.base !== null ? "base" : "sides";
+
+  const stepConflict = (delta: 1 | -1) => {
+    if (!progress || progress.remaining === 0) return;
+    const next = stepConflictIndex(activeIndex, progress.remaining, delta);
+    setActiveBlock(next);
+    setScrollRequest({ index: next, seq: ++scrollSeq.current });
+  };
+  const chooseBlock = (index: number, choice: BlockChoice) => {
+    if (text === null) return;
+    const nextText = resolveBlock(text, index, choice);
+    updateDraft(nextText);
+    const nextRemaining = conflictCount(parseConflicts(nextText));
+    const nextIndex = clampConflictIndex(index, nextRemaining);
+    setActiveBlock(nextIndex);
+    if (nextIndex >= 0) setScrollRequest({ index: nextIndex, seq: ++scrollSeq.current });
+  };
+
+  const resultPane =
+    text === null ? (
+      <EmptyState title={t("conflict.noWorkTreeFile")} testID="ag-conflict-no-file" />
+    ) : (
+      <View style={{ flex: 1, minHeight: 0 }} testID="ag-conflict-result-pane">
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: th.space.sm, paddingHorizontal: th.space.md, paddingVertical: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border, backgroundColor: splitActive ? th.c.surface1 : undefined }}>
+          {splitActive && (
+            <T size={th.small + 1} weight="600" lines={1}>
+              {t("conflict.tabResult")}
+            </T>
+          )}
+          {progress && (
+            <Badge
+              text={
+                progress.remaining > 0
+                  ? t("conflict.remaining", { count: progress.remaining })
+                  : progress.unparsedMarkers
+                    ? t("conflict.unparsedMarkers")
+                    : t("conflict.allResolved")
+              }
+              tone={progress.remaining > 0 || progress.unparsedMarkers ? "warning" : "success"}
+              testID="ag-conflict-remaining"
+            />
+          )}
+          {progress && progress.remaining > 0 && !editing && (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs }}>
+              <IconButton icon="ArrowUp" label={t("conflict.previousConflict")} onPress={() => stepConflict(-1)} testID="ag-conflict-prev" />
+              <T size={th.small} tone="muted" mono lines={1} testID="ag-conflict-position">
+                {t("conflict.positionOf", { current: activeIndex + 1, total: progress.remaining })}
+              </T>
+              <IconButton icon="ArrowDown" label={t("conflict.nextConflict")} onPress={() => stepConflict(1)} testID="ag-conflict-next" />
+            </View>
+          )}
+          <T size={th.small + 1} tone="muted" lines={1} style={{ flex: 1, minWidth: 80 }}>
+            {edited ? t("conflict.draftEdited") : t("conflict.draftHint")}
+          </T>
+          {text.length <= CONFLICT_EDIT_MAX_CHARS && !data.truncated && (
+            <Button small variant="ghost" label={editing ? t("conflict.showBlocks") : t("conflict.editAsText")} onPress={() => setEditing(!editing)} testID="ag-conflict-edit-text" />
+          )}
+          {edited && <Button small variant="ghost" label={t("conflict.discardDraft")} onPress={() => updateDraft(null)} testID="ag-conflict-discard-draft" />}
+          <Button
+            small
+            variant="primary"
+            label={t("conflict.saveResult")}
+            disabled={saveReason !== null}
+            reason={saveReason}
+            busy={resolve.pending}
+            onPress={save}
+            testID="ag-conflict-save"
+          />
+        </View>
+        {editing && text.length <= CONFLICT_EDIT_MAX_CHARS && !data.truncated ? (
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: th.space.md }}>
+            <TextField label={t("conflict.resultText")} hideLabel value={text} onChange={updateDraft} multiline minLines={12} maxLines={40} mono testID="ag-conflict-text" />
+          </ScrollView>
+        ) : (
+          <ResultLines
+            text={text}
+            fontSize={prefs.codeFontSize}
+            disabled={data.truncated}
+            activeIndex={activeIndex}
+            scrollRequest={scrollRequest}
+            onChoose={chooseBlock}
+          />
+        )}
+      </View>
+    );
+
+  const inputsPane = (
+    <View
+      style={{ flex: 1, minHeight: 0 }}
+      testID="ag-conflict-inputs-pane"
+      onLayout={(event) => {
+        const next = event.nativeEvent.layout.width;
+        if (next) setInputWidth(next);
+      }}
+    >
+      <Tabs
+        label={t("conflict.inputTabs")}
+        value={inputTab}
+        tabs={[
+          { value: "sides", label: t("conflict.tabSides") },
+          { value: "base", label: t("conflict.tabBase"), disabled: data.base === null, hint: data.base === null ? t("conflict.noBase") : undefined },
+        ]}
+        onChange={(next) => setTab(next)}
+        testID="ag-conflict-input-tabs"
+      />
+      {inputTab === "sides" ? (
+        <Sides data={data} width={inputWidth || Math.floor(width / 2)} />
+      ) : data.base === null ? (
+        <EmptyState title={t("conflict.noBase")} testID="ag-conflict-no-base" />
+      ) : (
+        <PlainText key="base" text={data.base} />
+      )}
+    </View>
+  );
+
   return (
     <View
       testID="ag-conflict"
@@ -143,7 +281,7 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
       <View style={{ paddingHorizontal: th.space.md, paddingVertical: th.space.sm, gap: th.space.sm, borderBottomWidth: 1, borderColor: th.c.border }}>
         <SideLabel title={t("conflict.current")} label={data.oursLabel} tint={TINTS.oursHeader} testID="ag-conflict-ours-label" />
         <SideLabel title={t("conflict.incoming")} label={data.theirsLabel} tint={TINTS.theirsHeader} testID="ag-conflict-theirs-label" />
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: th.space.sm }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: th.space.sm }}>
           <Button
             small
             label={t("conflict.acceptCurrent")}
@@ -178,6 +316,16 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
           {openFile && merged !== null && (
             <Button small variant="ghost" icon={codicon.goToFile} label={t("conflict.openFile")} onPress={() => openFile(`${cwd.replace(/[\\/]+$/, "")}/${path}`)} testID="ag-conflict-open" />
           )}
+          {canSplit && (
+            <Button
+              small
+              variant="ghost"
+              label={splitActive ? t("conflict.tabsLayout") : t("conflict.splitLayout")}
+              hint={t("conflict.splitLayoutHint")}
+              onPress={() => setLayoutPref(splitActive ? "tabs" : "split")}
+              testID="ag-conflict-layout-toggle"
+            />
+          )}
         </View>
       </View>
       {data.binary ? (
@@ -185,57 +333,43 @@ export function ConflictView({ cwd, path }: ConflictViewProps) {
       ) : (
         <>
           {data.truncated && <Banner tone="warning" text={t("conflict.truncatedNotice")} testID="ag-conflict-truncated" />}
-          <Tabs
-            label={t("conflict.tabs")}
-            value={tab}
-            tabs={[
-              { value: "result", label: t("conflict.tabResult"), count: text !== null ? conflictCount(parseConflicts(text)) : undefined },
-              { value: "sides", label: t("conflict.tabSides") },
-              { value: "base", label: t("conflict.tabBase"), disabled: data.base === null, hint: data.base === null ? t("conflict.noBase") : undefined },
-            ]}
-            onChange={setTab}
-            testID="ag-conflict-tabs"
-          />
-          {tab === "result" &&
-            (text === null ? (
-              <EmptyState title={t("conflict.noWorkTreeFile")} testID="ag-conflict-no-file" />
-            ) : (
-              <>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: th.space.sm, paddingHorizontal: th.space.md, paddingVertical: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
-                  <T size={th.small + 1} tone="muted" style={{ flex: 1, minWidth: 120 }}>
-                    {edited ? t("conflict.draftEdited") : t("conflict.draftHint")}
-                  </T>
-                  {text.length <= CONFLICT_EDIT_MAX_CHARS && !data.truncated && (
-                    <Button small variant="ghost" label={editing ? t("conflict.showBlocks") : t("conflict.editAsText")} onPress={() => setEditing(!editing)} testID="ag-conflict-edit-text" />
-                  )}
-                  {edited && <Button small variant="ghost" label={t("conflict.discardDraft")} onPress={() => updateDraft(null)} testID="ag-conflict-discard-draft" />}
-                  <Button
-                    small
-                    variant="primary"
-                    label={t("conflict.saveResult")}
-                    disabled={saveReason !== null}
-                    reason={saveReason}
-                    busy={resolve.pending}
-                    onPress={save}
-                    testID="ag-conflict-save"
-                  />
-                </View>
-                {editing && text.length <= CONFLICT_EDIT_MAX_CHARS && !data.truncated ? (
-                  <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: th.space.md }}>
-                    <TextField label={t("conflict.resultText")} hideLabel value={text} onChange={updateDraft} multiline minLines={12} maxLines={40} mono testID="ag-conflict-text" />
-                  </ScrollView>
+          {splitActive ? (
+            <SplitPane
+              direction="horizontal"
+              first={inputsPane}
+              second={resultPane}
+              size={splitSize}
+              onSize={setSplitSize}
+              defaultRatio={0.46}
+              min={260}
+              minOther={320}
+              label={t("conflict.resizeSplit")}
+              hint={t("shell.resetSize")}
+              testID="ag-conflict-split"
+            />
+          ) : (
+            <>
+              <Tabs
+                label={t("conflict.tabs")}
+                value={tab}
+                tabs={[
+                  { value: "result", label: t("conflict.tabResult"), count: progress?.remaining },
+                  { value: "sides", label: t("conflict.tabSides") },
+                  { value: "base", label: t("conflict.tabBase"), disabled: data.base === null, hint: data.base === null ? t("conflict.noBase") : undefined },
+                ]}
+                onChange={setTab}
+                testID="ag-conflict-tabs"
+              />
+              {tab === "result" && resultPane}
+              {tab === "sides" && <Sides data={data} width={width} />}
+              {tab === "base" &&
+                (data.base === null ? (
+                  <EmptyState title={t("conflict.noBase")} testID="ag-conflict-no-base" />
                 ) : (
-                  <ResultLines text={text} fontSize={prefs.codeFontSize} disabled={data.truncated} onChoose={(index, choice) => updateDraft(resolveBlock(text, index, choice))} />
-                )}
-              </>
-            ))}
-          {tab === "sides" && <Sides data={data} width={width} />}
-          {tab === "base" &&
-            (data.base === null ? (
-              <EmptyState title={t("conflict.noBase")} testID="ag-conflict-no-base" />
-            ) : (
-              <PlainText key="base" text={data.base} />
-            ))}
+                  <PlainText key="base" text={data.base} />
+                ))}
+            </>
+          )}
         </>
       )}
     </View>
@@ -260,7 +394,7 @@ function SideLabel({ title, label, tint, testID }: { title: string; label: strin
 
 type ResultRow =
   | { kind: "line"; key: string; number: number; text: string; tint: Tint | null }
-  | { kind: "block"; key: string; index: number; total: number };
+  | { kind: "block"; key: string; index: number; total: number; hasBase: boolean };
 
 /** The result's rows: each line, and before each conflict block a bar with its buttons. */
 function resultRows(text: string): ResultRow[] {
@@ -279,7 +413,7 @@ function resultRows(text: string): ResultRow[] {
       add(part.text, null);
       continue;
     }
-    rows.push({ kind: "block", key: `b${part.index}`, index: part.index, total });
+    rows.push({ kind: "block", key: `b${part.index}`, index: part.index, total, hasBase: part.base !== null });
     // The block's own lines, as they are in the file: markers in the header tints, each side's lines in its own.
     const lines = splitKeepingBreaks(part.raw);
     let stage: "ours" | "base" | "theirs" = "ours";
@@ -302,12 +436,34 @@ function resultRows(text: string): ResultRow[] {
 }
 
 /** The result, line by line, virtualised; each conflict block tinted, with its buttons above it. */
-function ResultLines({ text, fontSize, disabled, onChoose }: { text: string; fontSize: number; disabled: boolean; onChoose: (index: number, choice: BlockChoice) => void }) {
+function ResultLines({
+  text,
+  fontSize,
+  disabled,
+  activeIndex,
+  scrollRequest,
+  onChoose,
+}: {
+  text: string;
+  fontSize: number;
+  disabled: boolean;
+  activeIndex: number;
+  scrollRequest: { index: number; seq: number } | null;
+  onChoose: (index: number, choice: BlockChoice) => void;
+}) {
   const th = useTheme();
   const { t } = useT();
+  const listRef = useRef<FlatList<ResultRow>>(null);
   const code = useMemo(() => th.code(fontSize), [th, fontSize]);
   const metrics = codeMetrics(fontSize);
   const rows = useMemo(() => resultRows(text), [text]);
+  const blockRowIndices = useMemo(() => {
+    const out: number[] = [];
+    rows.forEach((row, index) => {
+      if (row.kind === "block") out.push(index);
+    });
+    return out;
+  }, [rows]);
   const bar = th.row + 8;
   const digits = numberWidth(fontSize, rows.length);
   // Estimated, not measured: these lines do not wrap, and the width only decides how far they scroll sideways.
@@ -323,19 +479,39 @@ function ResultLines({ text, fontSize, disabled, onChoose }: { text: string; fon
     return at;
   }, [rows, bar, metrics.lineHeight]);
   const [frame, setFrame] = useState({ width: 0, height: 0 });
+  useEffect(() => {
+    if (!scrollRequest || frame.height <= 0) return;
+    const rowIndex = blockRowIndices[scrollRequest.index];
+    if (rowIndex === undefined) return;
+    listRef.current?.scrollToOffset({ offset: Math.max(0, starts[rowIndex] - 4), animated: false });
+  }, [scrollRequest, frame.height, blockRowIndices, starts]);
   const draw = (row: ResultRow) => {
     if (row.kind === "block")
       return (
         <View
           testID={`ag-conflict-block-${row.index}`}
-          style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: th.space.sm, paddingHorizontal: th.space.sm, backgroundColor: th.c.surface1, borderTopWidth: 1, borderColor: th.c.border }}
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: th.space.sm,
+            paddingHorizontal: th.space.sm,
+            backgroundColor: row.index === activeIndex ? th.c.surface2 : th.c.surface1,
+            borderTopWidth: 1,
+            borderLeftWidth: 3,
+            borderTopColor: th.c.border,
+            borderLeftColor: row.index === activeIndex ? th.c.accent : "transparent",
+          }}
         >
-          <T size={th.small} tone="muted" lines={1}>
+          <T size={th.small} tone={row.index === activeIndex ? "default" : "muted"} weight={row.index === activeIndex ? "600" : "400"} lines={1}>
             {t("conflict.blockOf", { current: row.index + 1, total: row.total })}
           </T>
           <Button small variant="ghost" label={t("conflict.useCurrent")} disabled={disabled} reason={disabled ? t("conflict.truncated") : null} onPress={() => onChoose(row.index, "ours")} testID={`ag-conflict-block-${row.index}-ours`} />
           <Button small variant="ghost" label={t("conflict.useIncoming")} disabled={disabled} reason={disabled ? t("conflict.truncated") : null} onPress={() => onChoose(row.index, "theirs")} testID={`ag-conflict-block-${row.index}-theirs`} />
           <Button small variant="ghost" label={t("conflict.useBoth")} disabled={disabled} reason={disabled ? t("conflict.truncated") : null} onPress={() => onChoose(row.index, "both")} testID={`ag-conflict-block-${row.index}-both`} />
+          {row.hasBase && (
+            <Button small variant="ghost" label={t("conflict.useBase")} disabled={disabled} reason={disabled ? t("conflict.truncated") : null} onPress={() => onChoose(row.index, "base")} testID={`ag-conflict-block-${row.index}-base`} />
+          )}
         </View>
       );
     const label = String(row.number);
@@ -352,6 +528,7 @@ function ResultLines({ text, fontSize, disabled, onChoose }: { text: string; fon
   };
   const list = (
     <FlatList
+      ref={listRef}
       style={{ flex: 1 }}
       data={rows}
       keyExtractor={(row) => row.key}

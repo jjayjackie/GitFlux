@@ -181,3 +181,41 @@ export function resolveAll(text: string, choice: BlockChoice): string {
     .map((part) => (part.kind === "text" ? part.text : chosenText(part, choice)))
     .join("");
 }
+
+/** Minimum conflict-view width (px) at which reference inputs sit beside the editable merge result. */
+export const CONFLICT_SPLIT_MIN = 860;
+
+/** Clamps a 0-based active conflict block index into `[0, total - 1]`, or `-1` when none remain. */
+export function clampConflictIndex(current: number, total: number): number {
+  if (total <= 0) return -1;
+  if (!Number.isFinite(current) || current < 0) return 0;
+  return Math.min(Math.trunc(current), total - 1);
+}
+
+/** Steps to the next (`1`) or previous (`-1`) unresolved conflict block, wrapping around `[0, total - 1]`. */
+export function stepConflictIndex(current: number, total: number, delta: 1 | -1): number {
+  if (total <= 0) return -1;
+  if (!Number.isFinite(current) || current < 0 || current >= total) {
+    return delta > 0 ? 0 : total - 1;
+  }
+  return (Math.trunc(current) + delta + total) % total;
+}
+
+export interface ConflictProgress {
+  remaining: number;
+  resolved: number;
+  total: number;
+  unparsedMarkers: boolean;
+}
+
+/** Summarizes unresolved conflict blocks vs. initial baseline and flags unclosed/malformed raw markers. */
+export function conflictProgress(text: string, baselineTotal?: number): ConflictProgress {
+  const remaining = conflictCount(parseConflicts(text));
+  const total = Math.max(remaining, baselineTotal ?? remaining);
+  return {
+    remaining,
+    resolved: Math.max(0, total - remaining),
+    total,
+    unparsedMarkers: remaining === 0 && hasConflictMarkers(text),
+  };
+}
