@@ -64,7 +64,6 @@
     "typeToConfirmMismatch": "输入的内容与 {{name}} 不一致。",
     "willBeLost": "以下内容将会丢失：",
     "cannotUndo": "此操作无法撤销。",
-    "submenuBack": "返回上一级菜单",
     "dismiss": "关闭",
     "details": "详细信息",
     "hideDetails": "隐藏详细信息",

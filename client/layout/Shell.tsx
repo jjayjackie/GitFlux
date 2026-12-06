@@ -21,18 +21,20 @@ import { useCommand } from "../state/selection.ts";
 import type { NarrowTab } from "../state/selection.ts";
 import { useView } from "../state/view.ts";
 import { Button } from "../ui/Button.tsx";
+import * as codicon from "../ui/codicons.ts";
 import { CardArea } from "../ui/floating/HoverCard.tsx";
 import { IconButton } from "../ui/IconButton.tsx";
 import { Segmented } from "../ui/Segmented.tsx";
 import { SplitPane } from "../ui/SplitPane.tsx";
 import { useHostValue, useTheme } from "../ui/theme.ts";
 import { CENTRE_MIN, DETAIL, layoutMode, NAV, navWidth, PANE_MIN } from "./layoutMode.ts";
-import { LayoutModeContext, SideBySidePanesContext } from "./pane.ts";
+import { LayoutModeContext, NarrowTabActionsContext, SideBySidePanesContext } from "./pane.ts";
 
 export interface ShellProps {
   nav: ReactNode;
   toolbar: ReactNode;
   changes: ReactNode;
+  changesCount?: number;
   graph: ReactNode;
   detail: ReactNode;
   /** The detail column shows something: the narrow layout pushes it over the rest. */
@@ -55,6 +57,7 @@ export function Shell({
   nav,
   toolbar,
   changes,
+  changesCount,
   graph,
   detail,
   detailOpen,
@@ -69,8 +72,9 @@ export function Shell({
   const { layout } = useHostValue();
   const { view, setView } = useView();
   const [width, setWidth] = useState(0);
+  const [narrowTabActions, setNarrowTabActions] = useState<ReactNode>(null);
   const [drawer, setDrawer] = useState(false); // the medium layout's navigation drawer: closed until asked for
-  const mode = layoutMode(width, layout.compact);
+  const mode = layoutMode(width, layout.compact) ?? (layout.compact ? "narrow" : null);
   const backDetail = onBackDetail ?? onCloseDetail;
 
   const toggleNav = () => {
@@ -235,6 +239,8 @@ export function Shell({
     );
   } else if (mode === "narrow") {
     const tab = view.narrowTab;
+    const tightTabs = width > 0 && width < 340;
+    const tabActionsWidth = 2 * (th.icon + (th.compact ? 12 : 6)) + th.space.xs;
     body = (
       <View style={FILL}>
         <View style={FILL}>
@@ -242,18 +248,27 @@ export function Shell({
           <Segmented
             label={t("shell.viewSwitcher")}
             variant="underline"
+            tight={tightTabs}
             value={tab}
             options={[
-              { value: "changes", label: t("shell.changes") },
-              { value: "graph", label: t("shell.graph") },
-              { value: "branches", label: t("shell.branches") },
+              { value: "changes", label: t("shell.changes"), icon: tightTabs ? undefined : codicon.file, count: changesCount, reserveCount: true },
+              { value: "graph", label: t("shell.graph"), icon: tightTabs ? undefined : codicon.gitCommit },
+              { value: "branches", label: t("shell.branches"), icon: tightTabs ? undefined : codicon.gitBranch },
             ]}
+            trailing={
+              // Reserve room for both IconButtons across all tabs so switching cannot shift the tab labels.
+              <View style={{ flexDirection: "row", gap: th.space.xs, width: tabActionsWidth }}>
+                {tab === "changes" ? narrowTabActions : null}
+              </View>
+            }
             onChange={(next) => setView({ narrowTab: next })}
             testID="ag-narrow-tabs"
           />
           <CardArea style={FILL}>
             <View testID={`ag-narrow-${tab}`} style={FILL}>
-              {tab === "changes" ? changes : tab === "graph" ? graph : nav}
+              <NarrowTabActionsContext.Provider value={setNarrowTabActions}>
+                {tab === "changes" ? changes : tab === "graph" ? graph : nav}
+              </NarrowTabActionsContext.Provider>
             </View>
           </CardArea>
         </View>

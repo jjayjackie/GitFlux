@@ -8,11 +8,13 @@
 //   const mode = useLayoutMode();   // "wide" | "medium" | "narrow"
 
 import { createContext, useContext } from "react";
+import type { ReactNode } from "react";
 import { useCollapsed } from "../state/view.ts";
 import type { LayoutMode } from "./layoutMode.ts";
 
 export const LayoutModeContext = createContext<LayoutMode>("wide");
 export const SideBySidePanesContext = createContext<boolean>(false);
+export const NarrowTabActionsContext = createContext<((actions: ReactNode) => void) | null>(null);
 
 /** The panel's layout: views tighten themselves in "narrow". */
 export function useLayoutMode(): LayoutMode {

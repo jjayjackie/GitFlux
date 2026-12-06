@@ -104,6 +104,43 @@ test("changes: Ctrl/Shift multi-select survives view-mode toggle and narrow VS C
     expect(Math.abs(cy - centers[0])).toBeLessThanOrEqual(4);
   }
 
+  // Narrow tab bar stays on one row with live count and trailing actions, and drops the duplicate Changes heading.
+  await expect(sidebar.getByTestId("ag-pane-changes-narrow")).toHaveCount(0);
+  await expect(sidebar.getByTestId("ag-changes-filter-toggle")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-changes-mode")).toBeVisible();
+  const tabControls = ["ag-narrow-tabs-changes", "ag-narrow-tabs-graph", "ag-narrow-tabs-branches", "ag-changes-filter-toggle", "ag-changes-mode"] as const;
+  const tabCenters: number[] = [];
+  const tabLefts: number[] = [];
+  for (const id of tabControls) {
+    const box = await sidebar.getByTestId(id).boundingBox();
+    expect(box, id).not.toBeNull();
+    expect(box!.x, `${id} left`).toBeGreaterThanOrEqual(panelBox!.x - 1);
+    expect(box!.x + box!.width, `${id} right`).toBeLessThanOrEqual(panelBox!.x + panelBox!.width + 1);
+    tabCenters.push(box!.y + box!.height / 2);
+    if (id.startsWith("ag-narrow-tabs-")) tabLefts.push(box!.x);
+  }
+  for (const cy of tabCenters) {
+    expect(Math.abs(cy - tabCenters[0])).toBeLessThanOrEqual(4);
+  }
+  const visibleChangesTabText = () =>
+    sidebar.getByTestId("ag-narrow-tabs-changes").evaluate((el) =>
+      Array.from(el.querySelectorAll("*"))
+        .filter((node) => node.childElementCount === 0 && !node.closest('[aria-hidden="true"]'))
+        .map((node) => node.textContent?.trim() ?? "")
+        .join(" "),
+    );
+  expect(await visibleChangesTabText()).toMatch(/\b[1-9]\d*\b/);
+  await sidebar.getByTestId("ag-narrow-tabs-graph").click();
+  await expect(sidebar.getByTestId("ag-changes-mode")).toHaveCount(0);
+  expect(await visibleChangesTabText()).toMatch(/\b[1-9]\d*\b/);
+  for (const [i, id] of (["ag-narrow-tabs-changes", "ag-narrow-tabs-graph", "ag-narrow-tabs-branches"] as const).entries()) {
+    const box = await sidebar.getByTestId(id).boundingBox();
+    expect(box, `${id} after switch`).not.toBeNull();
+    expect(Math.abs(box!.x - tabLefts[i]), `${id} x stable`).toBeLessThanOrEqual(1.5);
+  }
+  await sidebar.getByTestId("ag-narrow-tabs-changes").click();
+  await expect(sidebar.getByTestId("ag-changes-mode")).toBeVisible();
+
   await sidebar.getByTestId("ag-toolbar-more").click();
   const menu = sidebar.getByTestId("ag-menu");
   await expect(menu).toBeVisible();
@@ -112,14 +149,47 @@ test("changes: Ctrl/Shift multi-select survives view-mode toggle and narrow VS C
   for (const id of ["ag-toolbar-menu-commit", "ag-toolbar-menu-changes", "ag-toolbar-menu-sync", "ag-toolbar-menu-branch", "ag-toolbar-menu-remote", "ag-toolbar-menu-stash", "ag-toolbar-menu-tags", "ag-toolbar-menu-worktrees"]) {
     await expect(menu.getByTestId(id)).toBeVisible();
   }
-  await menu.getByTestId("ag-toolbar-menu-sync").click();
-  await expect(menu.getByTestId("ag-menu-back")).toBeVisible();
+  // Narrow sidebar expands submenus inline on hover after the intent delay, without collapsing on non-submenu hover.
+  await menu.getByTestId("ag-toolbar-menu-sync").hover();
   await expect(menu.getByTestId("ag-toolbar-fetch-all")).toBeVisible();
   await expect(menu.getByTestId("ag-toolbar-force-push")).toBeVisible();
-  await menu.getByTestId("ag-menu-back").click();
-  await expect(menu.getByTestId("ag-toolbar-pull")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-menu-submenu")).toHaveCount(0);
+  await menu.getByTestId("ag-toolbar-pull").hover();
+  await page.waitForTimeout(260);
+  await expect(menu.getByTestId("ag-toolbar-fetch-all")).toBeVisible();
+  // Clicking an open inline submenu toggles it closed.
+  await menu.getByTestId("ag-toolbar-menu-sync").click();
+  await expect(menu.getByTestId("ag-toolbar-fetch-all")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
+  // Clicking non-focusable space outside the panel releases focus ownership so resize does not reclaim focus.
+  const narrowMore = sidebar.getByTestId("ag-toolbar-more");
+  await narrowMore.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu).toBeVisible();
+  await page.getByTestId("preview-empty-area").click();
+  await page.setViewportSize({ width: 1280, height: 760 });
+  await expect(menu).toHaveCount(0);
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 20))));
+  await expect(narrowMore).not.toBeFocused();
+  await expect(sidebar.getByTestId("ag-panel")).not.toBeFocused();
+  // An outside pointer press calling preventDefault() leaves the menuitem focused, yet resize still skips restoration.
+  await narrowMore.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.locator('[role="menuitem"]:focus')).toHaveCount(1);
+  await page.getByTestId("preview-empty-area").evaluate((el) => {
+    const cancel = (event: Event) => event.preventDefault();
+    el.addEventListener("pointerdown", cancel, { once: true });
+    el.addEventListener("mousedown", cancel, { once: true });
+  });
+  await page.getByTestId("preview-empty-area").click();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await expect(menu).toHaveCount(0);
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 20))));
+  await expect(narrowMore).not.toBeFocused();
+  await expect(sidebar.getByTestId("ag-panel")).not.toBeFocused();
 
   const readme = sidebar.getByTestId("ag-changes-unstaged-file-README.md");
   const notes = sidebar.getByTestId("ag-changes-unstaged-file-notes.txt");
@@ -134,6 +204,87 @@ test("changes: Ctrl/Shift multi-select survives view-mode toggle and narrow VS C
   await sidebar.getByTestId("ag-changes-mode").click();
   await sidebar.getByTestId("ag-changes-selection-clear").click();
   await expect(sidebar.getByTestId("ag-changes-selection")).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
+test("toolbar menu: hover opens a cascading flyout beside the menu on wide panels", async ({ page }) => {
+  const problems = watchProblems(page);
+  await open(page);
+  await page.getByTestId("ag-toolbar-more").click();
+  const menu = page.getByTestId("ag-menu");
+  const submenu = page.getByTestId("ag-menu-submenu");
+  await expect(menu).toBeVisible();
+  await menu.getByTestId("ag-toolbar-menu-sync").hover();
+  await expect(submenu).toBeVisible();
+  await expect(submenu.getByTestId("ag-toolbar-fetch-all")).toBeVisible();
+  const menuBox = await menu.boundingBox();
+  const subBox = await submenu.boundingBox();
+  expect(menuBox && subBox).toBeTruthy();
+  const toRight = subBox!.x >= menuBox!.x + menuBox!.width - 4;
+  const toLeft = subBox!.x + subBox!.width <= menuBox!.x + 4;
+  expect(toRight || toLeft).toBe(true);
+  // Moving into the flyout keeps it open; moving back to a plain root row closes only the flyout.
+  await submenu.getByTestId("ag-toolbar-fetch-all").hover();
+  await page.waitForTimeout(280);
+  await expect(submenu).toBeVisible();
+  await menu.getByTestId("ag-toolbar-pull").hover();
+  await expect(submenu).toHaveCount(0);
+  await expect(menu).toBeVisible();
+  // Same-layout resize dismisses the open menu and restores keyboard focus to the trigger.
+  await menu.getByTestId("ag-toolbar-menu-sync").hover();
+  await expect(submenu).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.locator('[role="menuitem"]:focus')).toHaveCount(1);
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await expect(menu).toHaveCount(0);
+  await expect(submenu).toHaveCount(0);
+  await expect(page.getByTestId("ag-toolbar-more")).toBeFocused();
+  // Crossing WIDE_MIN (1100px) remounts the toolbar; post-layout fallback restores focus to the panel root.
+  await page.getByTestId("ag-toolbar-more").click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.locator('[role="menuitem"]:focus')).toHaveCount(1);
+  await page.setViewportSize({ width: 960, height: 760 });
+  await expect(page.locator("#ag-layout-medium")).toBeVisible();
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByTestId("ag-panel")).toBeFocused();
+  // Opening via keyboard (leaving focus on the trigger) and crossing back to wide also keeps focus on the panel root.
+  const mediumMore = page.getByTestId("ag-toolbar-more");
+  await mediumMore.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu).toBeVisible();
+  await expect(mediumMore).toBeFocused();
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await expect(page.locator("#ag-layout-wide")).toBeVisible();
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByTestId("ag-panel")).toBeFocused();
+  // Flyout 220ms close timer must not re-acquire focus after an outside preventDefault() pointer press.
+  await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "650" }).toString()}`);
+  const midPanel = page.getByTestId("preview-panel");
+  const midMore = midPanel.getByTestId("ag-toolbar-more");
+  await expect(midMore).toBeVisible();
+  await midMore.click();
+  const midMenu = midPanel.getByTestId("ag-menu");
+  const midSub = midPanel.getByTestId("ag-menu-submenu");
+  await expect(midMenu).toBeVisible();
+  await midMenu.getByTestId("ag-toolbar-menu-sync").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(midSub).toBeVisible();
+  await expect(midSub.locator('[role="menuitem"]:focus')).toHaveCount(1);
+  await page.getByTestId("preview-empty-area").evaluate((el) => {
+    const cancel = (event: Event) => event.preventDefault();
+    el.addEventListener("pointerdown", cancel, { once: true });
+    el.addEventListener("mousedown", cancel, { once: true });
+  });
+  await midSub.locator('[role="menuitem"]:focus').hover();
+  await page.getByTestId("preview-empty-area").click();
+  await expect(midSub).toHaveCount(0);
+  await expect(midMenu.getByTestId("ag-toolbar-menu-sync")).not.toBeFocused();
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await expect(midMenu).toHaveCount(0);
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 20))));
+  await expect(midMore).not.toBeFocused();
+  await expect(midPanel.getByTestId("ag-panel")).not.toBeFocused();
   expect(problems).toEqual([]);
 });
 

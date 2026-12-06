@@ -7,13 +7,13 @@
 //   <PanelRoot>{…the panel…}</PanelRoot>
 // Then anywhere below: useHint(text), useMenu(), useContextMenu(items), useHoverCard(render), usePanelRoot().
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { Pressable, ScrollView, View } from "react-native";
-import type { PressableStateCallbackType, StyleProp, ViewStyle } from "react-native";
-import { useT } from "../../i18n/messages.ts";
+import type { LayoutChangeEvent, StyleProp, ViewStyle } from "react-native";
 import { formatChord } from "../../shortcuts.ts";
-import { bindBackdropContextMenu, focusElement, isMac, isWeb, onWindowKeyDown, scrollElementIntoView, suppressContextMenu } from "../../web.ts";
+import { afterLayout, bindBackdropContextMenu, containsActiveElement, focusElement, isFocusLost, isMac, isWeb, onWindowKeyDown, scrollElementIntoView, suppressContextMenu, watchFocusWithin } from "../../web.ts";
+import type { WebKeyEvent } from "../../web.ts";
 import * as codicon from "../codicons.ts";
 import { Glyph } from "../Glyph.tsx";
 import { T } from "../Text.tsx";
@@ -21,6 +21,7 @@ import { useTheme } from "../theme.ts";
 import type { Theme } from "../theme.ts";
 import { FloatingContext, isPoint, isSeparator } from "./context.ts";
 import type { Anchor, Floating, MenuAction, MenuItem } from "./context.ts";
+import { EDGE, MENU_WIDTH, submenuLayout } from "./menuLayout.ts";
 
 /** A box inside the panel, and the panel's size. */
 interface Box {
@@ -45,15 +46,10 @@ interface Menu {
   trigger: View | null;
 }
 
-interface MenuFrame {
-  title?: string;
-  items: MenuItem[];
-  parentIndex?: number;
-}
-
 const ROOM = 160; // the least height a card is put in
-const EDGE = 4; // what floating things keep clear of the panel's edges
-const MENU_WIDTH = 256; // the widest a menu is; narrower panels get a narrower one
+const MENU_INSET = 6; // border plus vertical padding
+const SUBMENU_OPEN_MS = 140;
+const SUBMENU_CLOSE_MS = 220;
 const FILL = { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } as const;
 
 /**
@@ -70,7 +66,7 @@ function placeCard(row: Box, area: Box | null, panel: Place["panel"]): Omit<Card
 }
 
 /** Under the anchor, or over it when there is no room below, or pressed against the panel's bottom when neither fits. */
-function vertical(at: Place, needs: number): ViewStyle {
+function vertical(at: Place, needs: number): { top: number } | { bottom: number } {
   const below = at.y + at.height + 2;
   if (below + needs <= at.panel.height - EDGE) return { top: below };
   if (at.y - 2 - needs >= EDGE) return { bottom: at.panel.height - at.y + 2 };
@@ -88,15 +84,61 @@ export interface PanelRootProps {
 export function PanelRoot({ children, fill = true, style, testID }: PanelRootProps) {
   const th = useTheme();
   const root = useRef<View>(null);
+  const panelSize = useRef<Place["panel"] | null>(null);
   const [hint, setHint] = useState<(Place & { text: string }) | null>(null);
-  const [shown, show] = useState<Menu | Card | null>(null);
+  const [shown, setShown] = useState<Menu | Card | null>(null);
+  const shownRef = useRef<Menu | Card | null>(null);
+  const focusOwned = useRef(false);
+  const ownsFocus = useCallback(() => focusOwned.current, []);
   const menuSeq = useRef(0);
+  const cancelRestore = useRef<(() => void) | null>(null);
   const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
   // React tells of the pointer coming onto the card before the row hears it leave, so the card remembers it.
   const onCard = useRef(false);
-  const carded = useRef(false);
-  carded.current = shown !== null && "card" in shown;
   useEffect(() => () => clearTimeout(leaving.current), []);
+  const show = useCallback((next: Menu | Card | null) => {
+    shownRef.current = next;
+    setShown(next);
+  }, []);
+  const cancelFocusRestore = useCallback(() => {
+    cancelRestore.current?.();
+    cancelRestore.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    const panel = root.current;
+    focusOwned.current = containsActiveElement(panel);
+    const stopWatching = watchFocusWithin(panel, (within) => {
+      focusOwned.current = within;
+    });
+    return () => {
+      stopWatching();
+      focusOwned.current = false;
+      cancelFocusRestore();
+    };
+  }, [cancelFocusRestore]);
+
+  const dismissMenu = useCallback((restore: boolean, deferFallback: boolean) => {
+    menuSeq.current += 1;
+    const menu = shownRef.current;
+    if (!menu || !("items" in menu)) return;
+    const { trigger } = menu;
+    show(null);
+    cancelFocusRestore();
+    if (!restore) return;
+    if (!focusElement(trigger)) focusElement(root.current);
+    if (deferFallback) {
+      // A layout breakpoint can unmount the trigger after the immediate restore.
+      cancelRestore.current = afterLayout(() => {
+        cancelRestore.current = null;
+        if (focusOwned.current && isFocusLost() && !focusElement(trigger)) focusElement(root.current);
+      });
+    }
+  }, [cancelFocusRestore, show]);
+
+  const closeMenuForLayout = useCallback(() => {
+    const hadFocus = focusOwned.current && (containsActiveElement(root.current) || isFocusLost());
+    dismissMenu(hadFocus, true);
+  }, [dismissMenu]);
 
   const floating = useMemo<Floating>(() => {
     const measureRoot = (then: (panel: Place["panel"], left: number, top: number) => void) =>
@@ -112,6 +154,8 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
       hint: (anchor, text) => locate(anchor, (place) => setHint({ ...place, text })),
       unhint: () => setHint(null),
       menu: (anchor, items) => {
+        cancelFocusRestore();
+        focusOwned.current = containsActiveElement(root.current);
         setHint(null);
         const id = ++menuSeq.current;
         const trigger = isPoint(anchor) ? null : anchor;
@@ -120,17 +164,15 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
           show({ id, place, items, trigger });
         });
       },
-      closeMenu: () => {
-        menuSeq.current += 1;
-        show((current) => (current && "items" in current ? null : current));
-      },
+      closeMenu: closeMenuForLayout,
       // A card does not take the place of an open menu, and only a pinned card stays when the pointer leaves it.
       card: (row, area, content, pinned) =>
         locate(row, (place) => {
           const put = (around: Box | null) => {
             keep();
             onCard.current = false;
-            show((current) => (current && "items" in current ? current : { card: content, pinned, ...placeCard(place, around, place.panel) }));
+            const current = shownRef.current;
+            if (!current || "card" in current) show({ card: content, pinned, ...placeCard(place, around, place.panel) });
           };
           if (area) locate(area, put);
           else put(null);
@@ -138,26 +180,31 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
       uncard: () => {
         keep();
         if (onCard.current) return;
-        leaving.current = setTimeout(() => show((current) => (current && "card" in current && !current.pinned ? null : current)), 300);
+        leaving.current = setTimeout(() => {
+          const current = shownRef.current;
+          if (current && "card" in current && !current.pinned) show(null);
+        }, 300);
       },
       keep,
-      carded: () => carded.current,
+      carded: () => shownRef.current !== null && "card" in shownRef.current,
     };
-  }, []);
+  }, [cancelFocusRestore, closeMenuForLayout, show]);
 
-  const closeMenu = (restoreFocus = true) => {
-    menuSeq.current += 1;
-    const trigger = shown && "items" in shown ? shown.trigger : null;
-    show(null);
-    if (!restoreFocus) return;
-    if (!focusElement(trigger)) focusElement(root.current); // return focus to trigger when still attached, else panel root
+  const closeMenu = (restoreFocus = true) => dismissMenu(restoreFocus, false);
+  const onLayout = (event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout;
+    const previous = panelSize.current;
+    panelSize.current = { width, height };
+    if (previous && previous.width > 0 && previous.height > 0 && (previous.width !== width || previous.height !== height)) {
+      closeMenuForLayout();
+    }
   };
   const box = { position: "absolute", borderWidth: 1, borderColor: th.c.border } as const;
   const fromRight = (at: Place) => ({ right: Math.max(EDGE, at.panel.width - at.x - at.width) });
 
   return (
     <FloatingContext.Provider value={floating}>
-      <View ref={root} focusable={fill} testID={testID} style={[fill ? { flex: 1, minHeight: 0, minWidth: 0 } : null, { backgroundColor: th.c.surface0 }, style]}>
+      <View ref={root} onLayout={onLayout} focusable={fill} testID={testID} style={[fill ? { flex: 1, minHeight: 0, minWidth: 0 } : null, { backgroundColor: th.c.surface0 }, style]}>
         {children}
         {shown && "card" in shown && (
           <>
@@ -184,7 +231,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
           <>
             {/* Anything outside the menu closes it; right-clicking another row smoothly switches the menu to it. */}
             <FloatingBackdrop rootRef={root} onDismiss={() => closeMenu(true)} />
-            <MenuSurface key={shown.id} place={shown.place} items={shown.items} onClose={closeMenu} />
+            <MenuSurface key={shown.id} place={shown.place} items={shown.items} ownsFocus={ownsFocus} onClose={closeMenu} />
           </>
         )}
         {hint && (
@@ -215,212 +262,316 @@ function FloatingBackdrop({ rootRef, onDismiss }: { rootRef: RefObject<View | nu
 }
 
 /** A menu's height before it is drawn: rows, separators, the lines that say why an entry is disabled. */
-function estimate(items: MenuItem[], th: Theme, back: boolean) {
-  let height = 10 + (back ? th.row + 11 : 0);
+function estimate(items: MenuItem[], th: Theme) {
+  let height = 2 * MENU_INSET;
   for (const item of items) height += isSeparator(item) ? 9 : th.row + 4 + (item.disabled && item.reason ? th.small + 4 : 0);
   return height;
 }
 
 const enabled = (item: MenuItem): item is MenuAction => !isSeparator(item) && !item.disabled;
 
-function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[]; onClose: (restoreFocus?: boolean) => void }) {
+type MenuPath = readonly number[];
+
+function expanded(path: MenuPath, open: MenuPath): boolean {
+  return path.every((index, depth) => open[depth] === index);
+}
+
+function itemsAt(items: MenuItem[], path: MenuPath): MenuItem[] {
+  for (const index of path) {
+    const row = items[index];
+    if (!row || !enabled(row) || !row.submenu) return [];
+    items = row.submenu;
+  }
+  return items;
+}
+
+function MenuSurface({ place, items, ownsFocus, onClose }: {
+  place: Place;
+  items: MenuItem[];
+  ownsFocus: () => boolean;
+  onClose: (restoreFocus?: boolean) => void;
+}) {
   const th = useTheme();
-  const { t } = useT();
   const surfaceRef = useRef<View>(null);
-  const backRef = useRef<View>(null);
-  const rowRefs = useRef(new Map<number, View>());
-  const pendingFocus = useRef<"none" | "scroll" | "focus">("none");
-  useEffect(() => suppressContextMenu(surfaceRef.current), []);
-  // Submenus open in place of their parent with the parent label as header; Back (or ArrowLeft, or Escape) returns to it.
-  // Keep keyboard focus (`focused`) separate from pointer hover (`hovered`) so stray mouse hover never hijacks Enter.
-  const [stack, setStack] = useState<MenuFrame[]>([{ items }]);
-  const [focused, setFocused] = useState<number | null>(null);
-  const [hovered, setHovered] = useState<number | null>(null);
-  const frame = stack[stack.length - 1];
-  const current = frame.items;
-  const nested = stack.length > 1;
+  const flyoutRef = useRef<View>(null);
+  const rowRefs = useRef(new Map<string, View>());
+  const pendingFocus = useRef<MenuPath | null>(null);
+  const opening = useRef<{ key: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const closing = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const [open, setOpen] = useState<MenuPath>([]);
+  const [focused, setFocused] = useState<MenuPath | null>(null);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [rowOffsets, setRowOffsets] = useState<Record<number, number>>({});
+  const [scrollTop, setScrollTop] = useState(0);
   const mac = isMac();
-  const width = Math.max(140, Math.min(MENU_WIDTH, place.panel.width - 2 * EDGE));
-  const needs = estimate(current, th, nested);
-  const height = Math.min(needs, place.panel.height - 2 * EDGE);
+  const width = Math.max(0, Math.min(MENU_WIDTH, place.panel.width - 2 * EDGE));
+  const height = Math.min(estimate(items, th), place.panel.height - 2 * EDGE);
   // A menu opened from a button lines up with its right edge; one opened at a point starts there. Either way it stays inside.
   const wanted = place.width === 0 ? place.x : place.x + place.width - width;
-  const left = Math.min(Math.max(EDGE, wanted), place.panel.width - width - EDGE);
+  const left = Math.max(EDGE, Math.min(wanted, place.panel.width - width - EDGE));
+  const position = vertical(place, height);
+  // Keep the top fixed as inline rows expand so the parent row stays under the pointer.
+  const top = "top" in position ? position.top : place.panel.height - position.bottom - height;
+  const rootIndex = open.at(0);
+  const flyoutItems = rootIndex === undefined ? [] : itemsAt(items, [rootIndex]);
+  const rowTop = rootIndex === undefined ? top : top + MENU_INSET + (rowOffsets[rootIndex] ?? 0) - scrollTop;
+  const layout = submenuLayout(place.panel, { left, width }, rowTop, estimate(flyoutItems, th));
+  const flyoutOpen = layout.mode === "flyout" && rootIndex !== undefined;
 
-  useEffect(() => {
-    const mode = pendingFocus.current;
-    if (mode === "none") return;
-    pendingFocus.current = "none";
-    const node = focused !== null ? rowRefs.current.get(focused) : nested ? backRef.current : null;
-    if (!node) return;
+  const cancelOpen = (key?: string) => {
+    const pending = opening.current;
+    if (!pending || (key !== undefined && key !== pending.key)) return;
+    clearTimeout(pending.timer);
+    opening.current = null;
+  };
+  const cancelClose = () => clearTimeout(closing.current);
+  useLayoutEffect(() => () => {
+    clearTimeout(opening.current?.timer);
+    clearTimeout(closing.current);
+  }, []);
+  useEffect(() => suppressContextMenu(surfaceRef.current), []);
+  useEffect(() => suppressContextMenu(flyoutRef.current), [flyoutOpen]);
+
+  const focusRow = useCallback((path: MenuPath) => {
+    const node = rowRefs.current.get(path.join("/"));
+    if (!node) {
+      pendingFocus.current = path;
+      return;
+    }
+    pendingFocus.current = null;
     scrollElementIntoView(node);
-    if (mode === "focus") focusElement(node);
-  }, [focused, nested, stack.length]);
+    focusElement(node);
+    setFocused(path);
+  }, []);
+  useLayoutEffect(() => {
+    if (pendingFocus.current !== null) focusRow(pendingFocus.current);
+  }, [open, focusRow]);
 
-  const choose = (item: MenuAction, index: number, fromKeyboard = false) => {
+  const changeOpen = (next: MenuPath, focus?: MenuPath) => {
+    // When hover hides the focused child, return to its visible parent. Hover alone never takes keyboard focus.
+    let restore = focused;
+    while (restore !== null && !expanded(restore.slice(0, -1), next)) {
+      restore = restore.slice(0, -1);
+    }
+    setOpen(next);
+    if (focus !== undefined) {
+      focusRow(focus);
+    } else if (restore !== null && restore !== focused) {
+      if (ownsFocus()) {
+        focusRow(restore);
+      } else {
+        pendingFocus.current = null;
+        setFocused(null);
+      }
+    }
+  };
+
+  const cancelHover = () => {
+    cancelOpen();
+    cancelClose();
+  };
+
+  const choose = (item: MenuAction, path: MenuPath, fromKeyboard = false) => {
     if (item.disabled) return;
+    cancelHover();
     if (item.submenu) {
-      rowRefs.current.clear();
-      const first = fromKeyboard ? item.submenu.findIndex(enabled) : -1;
-      pendingFocus.current = fromKeyboard ? "focus" : "none";
-      setStack([...stack, { title: item.label, items: item.submenu, parentIndex: index }]);
-      setFocused(first === -1 ? null : first);
-      setHovered(null);
+      if (!fromKeyboard && expanded(path, open)) {
+        changeOpen(path.slice(0, -1));
+      } else {
+        const first = fromKeyboard ? item.submenu.findIndex(enabled) : -1;
+        changeOpen(expanded(path, open) ? open : path, first === -1 ? undefined : [...path, first]);
+      }
       return;
     }
     onClose(true);
     item.onPress?.();
   };
-  const back = () => {
-    if (!nested) return onClose(true);
-    rowRefs.current.clear();
-    const parent = stack[stack.length - 2];
-    const restore = frame.parentIndex;
-    const nextFocused = restore !== undefined && restore < parent.items.length && enabled(parent.items[restore]) ? restore : null;
-    pendingFocus.current = nextFocused !== null ? "focus" : "none";
-    setStack(stack.slice(0, -1));
-    setFocused(nextFocused);
+  // The keyboard, on the web: arrows move DOM focus, Enter/Space/ArrowRight act strictly on the focused row.
+  const handleKey = (event: WebKeyEvent) => {
+    const parent = focused?.slice(0, -1) ?? [];
+    const current = itemsAt(items, parent);
+    const index = focused?.at(-1);
+    const item = index === undefined ? undefined : current[index];
+    switch (event.key) {
+      case "ArrowDown":
+      case "ArrowUp": {
+        const indexes = current.flatMap((row, index) => enabled(row) ? [index] : []);
+        if (indexes.length > 0) {
+          const forward = event.key === "ArrowDown";
+          const at = index === undefined ? -1 : indexes.indexOf(index);
+          const next = at === -1 ? (forward ? 0 : indexes.length - 1) : (at + (forward ? 1 : -1) + indexes.length) % indexes.length;
+          const nextIndex = indexes[next];
+          if (flyoutOpen && parent.length === 0 && nextIndex !== open[0]) setOpen([]);
+          focusRow([...parent, nextIndex]);
+        }
+        break;
+      }
+      case "Enter":
+      case " ":
+      case "ArrowRight":
+        if (focused !== null && item && enabled(item) && (event.key !== "ArrowRight" || item.submenu)) choose(item, focused, true);
+        break;
+      case "ArrowLeft":
+      case "Escape": {
+        const back = event.key === "ArrowLeft" && parent.length > 0 ? parent : open;
+        if (back.length === 0) onClose(true);
+        else changeOpen(back.slice(0, -1), back);
+        break;
+      }
+      case "Tab":
+        cancelHover();
+        onClose(false);
+        return false;
+      default:
+        return false;
+    }
+    cancelHover();
     setHovered(null);
+    return true;
+  };
+  const latest = useRef({ handleKey, changeOpen });
+  latest.current = { handleKey, changeOpen };
+  useEffect(() => onWindowKeyDown((event) => latest.current.handleKey(event)), []);
+
+  const closeFlyoutSoon = () => {
+    if (!flyoutOpen) return;
+    cancelClose();
+    closing.current = setTimeout(() => latest.current.changeOpen([]), SUBMENU_CLOSE_MS);
+  };
+  const leaveSurface = () => {
+    cancelOpen();
+    closeFlyoutSoon();
+  };
+  const hoverRow = (item: MenuAction, path: MenuPath, key: string) => {
+    setHovered(key);
+    cancelOpen();
+    if (enabled(item) && item.submenu) {
+      cancelClose();
+      if (expanded(path, open)) return;
+      const timer = setTimeout(() => {
+        opening.current = null;
+        latest.current.changeOpen(path);
+      }, SUBMENU_OPEN_MS);
+      opening.current = { key, timer };
+    } else if (path.length === 1) {
+      closeFlyoutSoon();
+    }
   };
 
-  // The keyboard, on the web: arrows move DOM focus, Enter/Space/ArrowRight act strictly on the focused row.
-  const latest = useRef({ current, focused, choose, back, onClose });
-  latest.current = { current, focused, choose, back, onClose };
-  useEffect(
-    () =>
-      onWindowKeyDown((event) => {
-        const { current, focused, choose, back, onClose } = latest.current;
-        const step = (delta: number) => {
-          const indexes = current.map((item, index) => (enabled(item) ? index : -1)).filter((index) => index !== -1);
-          if (indexes.length === 0) return;
-          const at = focused === null ? -1 : indexes.indexOf(focused);
-          const next = at === -1 ? (delta > 0 ? 0 : indexes.length - 1) : (at + delta + indexes.length) % indexes.length;
-          pendingFocus.current = "focus";
-          setFocused(indexes[next]);
-          setHovered(null);
-        };
-        const item = focused === null ? undefined : current[focused];
-        switch (event.key) {
-          case "ArrowDown":
-            step(1);
-            return true;
-          case "ArrowUp":
-            step(-1);
-            return true;
-          case "Enter":
-          case " ":
-            if (focused !== null && item && enabled(item)) choose(item, focused, true);
-            else if (stack.length > 1 && !current.some(enabled)) back();
-            return true;
-          case "ArrowRight":
-            if (focused !== null && item && enabled(item) && item.submenu) choose(item, focused, true);
-            return true;
-          case "ArrowLeft":
-            back();
-            return true;
-          case "Escape":
-            if (stack.length > 1) back();
-            else onClose(true);
-            return true;
-          case "Tab":
-            onClose(false);
-            return false;
-          default:
-            return false;
-        }
-      }),
-    [stack.length],
-  );
+  const focusedKey = focused?.join("/");
+  const renderRows = (rows: MenuItem[], parent: MenuPath): ReactNode => {
+    const marks = rows.some((item) => !isSeparator(item) && (item.icon !== undefined || item.checked !== undefined));
+    return rows.map((item, index) => {
+      if (isSeparator(item)) return <View key={item.id} style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />;
+      const path = [...parent, index];
+      const key = path.join("/");
+      const isOpen = expanded(path, open);
+      const inline = parent.length > 0 || layout.mode === "inline";
+      return (
+        <Fragment key={item.id}>
+          <MenuRow
+            item={item}
+            active={key === focusedKey || key === hovered || isOpen}
+            expanded={item.submenu ? isOpen : undefined}
+            inline={inline}
+            marks={marks}
+            mac={mac}
+            setNode={(node) => {
+              if (node) rowRefs.current.set(key, node);
+              else rowRefs.current.delete(key);
+            }}
+            onLayout={!inline && item.submenu ? (event) => {
+              const y = event.nativeEvent.layout.y;
+              setRowOffsets((offsets) => offsets[index] === y ? offsets : { ...offsets, [index]: y });
+            } : undefined}
+            onFocus={() => setFocused(path)}
+            onBlur={() => setFocused((current) => current?.join("/") === key ? null : current)}
+            onHoverIn={() => hoverRow(item, path, key)}
+            onHoverOut={() => {
+              cancelOpen(key);
+              setHovered((current) => current === key ? null : current);
+            }}
+            onPressIn={cancelHover}
+            onPress={() => choose(item, path)}
+          />
+          {inline && isOpen && item.submenu && (
+            <View style={{ marginLeft: th.space.lg, borderLeftWidth: 1, borderColor: th.c.border }}>
+              {renderRows(item.submenu, path)}
+            </View>
+          )}
+        </Fragment>
+      );
+    });
+  };
 
-  const marks = current.some((item) => !isSeparator(item) && (item.icon !== undefined || item.checked !== undefined));
+  const surface = { position: "absolute", borderWidth: 1, borderColor: th.c.border, borderRadius: th.radius.md, backgroundColor: th.c.surface1, paddingVertical: MENU_INSET - 1 } as const;
+  const scrollHeight = (y: number) => Math.max(0, place.panel.height - EDGE - y - 2 * MENU_INSET);
   return (
-    <View
-      ref={surfaceRef}
-      accessibilityRole="menu"
-      testID="ag-menu"
-      style={[
-        { position: "absolute", width, left, maxHeight: place.panel.height - 2 * EDGE, borderWidth: 1, borderColor: th.c.border, borderRadius: th.radius.md, backgroundColor: th.c.surface1, paddingVertical: 5 },
-        th.shadow,
-        vertical(place, height),
-      ]}
-    >
-      <ScrollView style={{ maxHeight: height - 10 }} keyboardShouldPersistTaps="handled">
-        {nested && (
-          <>
-            <Pressable
-              ref={backRef}
-              accessibilityRole="menuitem"
-              accessibilityLabel={t("common.submenuBack")}
-              testID="ag-menu-back"
-              onFocus={() => setFocused(null)}
-              onPress={back}
-              style={({ pressed, hovered: rowHovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
-                height: th.row + 4,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: th.space.sm,
-                marginHorizontal: 4,
-                paddingHorizontal: 8,
-                borderRadius: th.radius.sm,
-                backgroundColor: pressed ? th.c.surface2 : rowHovered ? th.hover : undefined,
-              })}
-            >
-              <Glyph icon="ChevronLeft" size={th.icon - 2} color={th.c.foregroundMuted} />
-              <T size={th.small + 1} weight="600" tone="muted" lines={1} style={{ flex: 1, minWidth: 0 }}>
-                {frame.title ?? t("common.back")}
-              </T>
-            </Pressable>
-            <View style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />
-          </>
-        )}
-        {current.map((item, index) =>
-          isSeparator(item) ? (
-            <View key={item.id} style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />
-          ) : (
-            <MenuRow
-              key={item.id}
-              item={item}
-              active={index === focused || index === hovered}
-              marks={marks}
-              mac={mac}
-              setNode={(node) => {
-                if (node) rowRefs.current.set(index, node);
-                else rowRefs.current.delete(index);
-              }}
-              onFocus={() => setFocused(index)}
-              onBlur={() => setFocused((prev) => (prev === index ? null : prev))}
-              onHoverIn={() => setHovered(index)}
-              onHoverOut={() => setHovered((prev) => (prev === index ? null : prev))}
-              onPress={() => choose(item, index, false)}
-            />
-          ),
-        )}
-      </ScrollView>
-    </View>
+    <>
+      <View
+        ref={surfaceRef}
+        accessibilityRole="menu"
+        testID="ag-menu"
+        onPointerEnter={cancelClose}
+        onPointerLeave={(event) => { if (event.nativeEvent.pointerType !== "touch") leaveSurface(); }}
+        style={[surface, th.shadow, { width, left, top }]}
+      >
+        <ScrollView
+          style={{ maxHeight: scrollHeight(top) }}
+          keyboardShouldPersistTaps="handled"
+          onScroll={layout.mode === "flyout" ? (event) => setScrollTop(event.nativeEvent.contentOffset.y) : undefined}
+          scrollEventThrottle={16}
+        >
+          {renderRows(items, [])}
+        </ScrollView>
+      </View>
+      {layout.mode === "flyout" && rootIndex !== undefined && (
+        <View
+          ref={flyoutRef}
+          accessibilityRole="menu"
+          testID="ag-menu-submenu"
+          onPointerEnter={cancelHover}
+          onPointerLeave={(event) => { if (event.nativeEvent.pointerType !== "touch") leaveSurface(); }}
+          style={[surface, th.shadow, { left: layout.left, width: layout.width, top: layout.top }]}
+        >
+          <ScrollView style={{ maxHeight: scrollHeight(layout.top) }} keyboardShouldPersistTaps="handled">
+            {renderRows(flyoutItems, [rootIndex])}
+          </ScrollView>
+        </View>
+      )}
+    </>
   );
 }
 
 function MenuRow({
   item,
   active,
+  expanded,
+  inline,
   marks,
   mac,
   setNode,
+  onLayout,
   onFocus,
   onBlur,
   onHoverIn,
   onHoverOut,
+  onPressIn,
   onPress,
 }: {
   item: MenuAction;
   active: boolean;
+  expanded?: boolean;
+  inline: boolean;
   marks: boolean;
   mac: boolean;
   setNode: (node: View | null) => void;
+  onLayout?: (event: LayoutChangeEvent) => void;
   onFocus: () => void;
   onBlur: () => void;
   onHoverIn: () => void;
   onHoverOut: () => void;
+  onPressIn: () => void;
   onPress: () => void;
 }) {
   const th = useTheme();
@@ -431,14 +582,16 @@ function MenuRow({
       accessibilityRole="menuitem"
       accessibilityLabel={item.label}
       accessibilityHint={item.disabled && item.reason ? item.reason : undefined}
-      accessibilityState={{ disabled: item.disabled === true, checked: item.checked }}
+      accessibilityState={{ disabled: item.disabled === true, checked: item.checked, expanded }}
       aria-disabled={item.disabled === true}
       testID={item.testID}
+      onLayout={onLayout}
       onFocus={item.disabled ? undefined : onFocus}
       onBlur={onBlur}
       onHoverIn={onHoverIn}
       onHoverOut={onHoverOut}
       // Not the disabled prop: that would also stop the hover that shows which entry the pointer is over.
+      onPressIn={item.disabled ? undefined : onPressIn}
       onPress={item.disabled ? undefined : onPress}
       style={({ pressed }) => ({
         minHeight: th.row + 4,
@@ -465,7 +618,7 @@ function MenuRow({
             {formatChord(item.shortcut, mac)}
           </T>
         )}
-        {item.submenu && <Glyph icon={codicon.chevronRight} size={th.icon - 2} color={th.c.foregroundMuted} />}
+        {item.submenu && <Glyph icon={inline && expanded ? codicon.chevronDown : codicon.chevronRight} size={th.icon - 2} color={th.c.foregroundMuted} />}
       </View>
       {item.disabled && item.reason ? (
         <T size={th.small} tone="muted" lines={2} style={{ paddingLeft: marks ? th.icon + th.space.sm : 0 }}>

@@ -13,7 +13,7 @@ import { useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Loading } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
-import { repoDiscoverRpc } from "../../shared/rpc/repo.ts";
+import { repoDiscoverRpc, repoStatusRpc } from "../../shared/rpc/repo.ts";
 import { RefMenuProvider } from "../dialogs/refs/RefMenu.tsx";
 import { useT } from "../i18n/messages.ts";
 import { allowedInInput, findShortcut } from "../shortcuts.ts";
@@ -138,6 +138,10 @@ function Repositories({ directory }: { directory: string }) {
   const selected = chosenRepo ?? list.find((repository) => repository.root === wanted) ?? list[0] ?? null;
   const selectedRoot = selected?.root ?? null;
   const chosenStillExists = chosenRepo !== null;
+  const { data: changesCount = 0 } = useGitQuery(repoStatusRpc, selectedRoot === null ? null : { cwd: selectedRoot }, {
+    enabled: false, // The toolbar keeps this repository's shared status query fresh across all tabs.
+    select: (status) => status.conflicts.length + status.staged.length + status.changes.length,
+  });
 
   // Reconcile the shared selection store with discovery: publish the resolved initial repository so a sibling
   // Diff tab can validate reloaded targets, and clear stale detail/viewer state only when a previously chosen root
@@ -257,6 +261,7 @@ function Repositories({ directory }: { directory: string }) {
       nav={<NavView repositories={list} selected={selected} onSelect={select} cwd={cwd} truncated={data.truncated} />}
       toolbar={<ToolbarView key={cwd} repository={selected} repositories={list} onSelectRepository={select} />}
       changes={<ChangesView key={cwd} cwd={cwd} />}
+      changesCount={changesCount > 0 ? changesCount : undefined}
       graph={<GraphView key={cwd} cwd={cwd} />}
       detail={<DetailView key={cwd} cwd={cwd} />}
       detailOpen={detail.kind !== "none"}

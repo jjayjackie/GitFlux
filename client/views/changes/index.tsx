@@ -9,14 +9,14 @@
 // narrows every section to the paths that hold its text; "View as Tree" / "View as List" is kept with the tab.
 
 import { Loading, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { View } from "react-native";
 import type { TextInput as NativeTextInput } from "react-native";
 import { repoStatusRpc } from "../../../shared/rpc/repo.ts";
 import type { DiffSource, FileChange, Status } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
-import { usePane } from "../../layout/pane.ts";
+import { NarrowTabActionsContext, usePane } from "../../layout/pane.ts";
 import { useHost } from "../../state/host.ts";
 import { useOpenViewer } from "../../state/diffTab.ts";
 import { buildConflictSiblings, buildFileSiblings } from "../../state/diffTabStore.ts";
@@ -66,6 +66,7 @@ export function ChangesView({ cwd }: ChangesViewProps) {
   const th = useTheme();
   const { t } = useT();
   const pane = usePane("changes");
+  const setNarrowTabActions = useContext(NarrowTabActionsContext);
   const query = useGitQuery(repoStatusRpc, { cwd }, { refetchInterval: statusRefresh });
   const status = query.data;
   const operation = useOperation(cwd, status);
@@ -75,7 +76,7 @@ export function ChangesView({ cwd }: ChangesViewProps) {
   const search = useRef<NativeTextInput>(null);
   const total = status ? status.conflicts.length + status.staged.length + status.changes.length : undefined;
 
-  const toggleFilter = () => {
+  const toggleFilter = useCallback(() => {
     if (filtering) {
       setFiltering(false);
       setFilter("");
@@ -83,7 +84,7 @@ export function ChangesView({ cwd }: ChangesViewProps) {
       setFiltering(true);
       setTimeout(() => search.current?.focus(), 0);
     }
-  };
+  }, [filtering]);
   // The `focus-search` command for this area opens the filter and puts the cursor in it; another area's passes on.
   useCommand(["focus-search"], (command) => {
     if (command.type !== "focus-search" || command.area !== "changes") return false;
@@ -91,17 +92,24 @@ export function ChangesView({ cwd }: ChangesViewProps) {
     setFiltering(true);
     setTimeout(() => search.current?.focus(), 0);
   });
-  const headingActions = (
+  const filterLabel = t("changes.filter");
+  const modeLabel = mode === "tree" ? t("changes.viewAsList") : t("changes.viewAsTree");
+  const headingActions = useMemo(() => (
     <>
-      <IconButton icon="Search" label={t("changes.filter")} toggled={filtering} onPress={toggleFilter} testID="ag-changes-filter-toggle" />
+      <IconButton icon="Search" label={filterLabel} toggled={filtering} onPress={toggleFilter} testID="ag-changes-filter-toggle" />
       <IconButton
         icon={mode === "tree" ? "List" : "ListTree"}
-        label={mode === "tree" ? t("changes.viewAsList") : t("changes.viewAsTree")}
+        label={modeLabel}
         onPress={() => setMode(mode === "tree" ? "list" : "tree")}
         testID="ag-changes-mode"
       />
     </>
-  );
+  ), [filterLabel, filtering, mode, modeLabel, setMode, toggleFilter]);
+  useLayoutEffect(() => {
+    if (pane.titled || !setNarrowTabActions) return;
+    setNarrowTabActions(headingActions);
+    return () => setNarrowTabActions(null);
+  }, [headingActions, pane.titled, setNarrowTabActions]);
 
   let body: ReactNode;
   if (!status) {
@@ -123,17 +131,11 @@ export function ChangesView({ cwd }: ChangesViewProps) {
   }
 
   return (
-    <View testID="ag-changes" style={{ flex: 1, minHeight: 0 }}>
-      {pane.titled ? (
+    <View testID="ag-changes" style={{ flex: 1, minHeight: 0, paddingTop: pane.titled ? 0 : th.space.sm }}>
+      {pane.titled && (
         <Heading title={t("shell.changes")} collapsed={pane.collapsed} onToggle={pane.toggle} collapsible={pane.collapsible} count={total} testID="ag-pane-changes">
           {headingActions}
         </Heading>
-      ) : (
-        <View style={{ paddingTop: 4 }}>
-          <Heading title={t("shell.changes")} collapsed={false} onToggle={() => {}} collapsible={false} subtle count={total} testID="ag-pane-changes-narrow">
-            {headingActions}
-          </Heading>
-        </View>
       )}
       {!pane.collapsed && body}
     </View>
