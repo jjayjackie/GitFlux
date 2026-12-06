@@ -195,3 +195,15 @@ export const AI_ARCHIVE_TIMEOUT_MS = 5_000;
 
 /** Bound on shared sandbox workspace provisioning so one hung create cannot poison subsequent generations. */
 export const AI_SANDBOX_PROVISION_TIMEOUT_MS = 10_000;
+
+/** Maximum redacted findings returned by a single local daemon `git.ai.scan-secrets` call. */
+export const AI_SECRET_FINDINGS_MAX = 100;
+
+/** Maximum changed/untracked files scanned by `git.ai.scan-secrets` before marking `truncated`. */
+export const AI_SECRET_SCAN_FILES_MAX = 200;
+
+/** Maximum bytes scanned per file by `git.ai.scan-secrets` before marking `truncated`. */
+export const AI_SECRET_SCAN_FILE_BYTES = 256 * 1024;
+
+/** Maximum structured findings returned by `git.ai.review-diff`. */
+export const AI_REVIEW_FINDINGS_MAX = 30;

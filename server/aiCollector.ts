@@ -18,10 +18,13 @@ import {
   AI_FILE_MAX_CHARS,
   AI_FILE_PATCH_MAX_BYTES,
   AI_RECENT_COMMITS_MAX,
+  AI_SECRET_FINDINGS_MAX,
+  AI_SECRET_SCAN_FILES_MAX,
+  AI_SECRET_SCAN_FILE_BYTES,
   BINARY_SNIFF_BYTES,
   MESSAGE_MAX,
 } from "../shared/limits.ts";
-import type { AiResolvedScope } from "../shared/rpc/ai.ts";
+import type { AiResolvedScope, AiSecretFinding } from "../shared/rpc/ai.ts";
 import type { AiCommitScope } from "../shared/settings.ts";
 import type { PromptFileEntry } from "./aiPrompt.ts";
 import { GitError, isGitError } from "./core/errors.ts";
@@ -29,6 +32,7 @@ import type { GitTools } from "./core/exec.ts";
 import { redactContent, redactFileLines, type RedactMode } from "./core/sanitize.ts";
 import { realOrSelf, resolveInside, samePathText } from "./core/validate.ts";
 import { parseStatusRecords, readPorcelain } from "./repo.ts";
+import { extractUnifiedAddedLines, scanFilesForSecrets, type AddedDiffLine, type SecretScanFileInput } from "./secretScan.ts";
 
 // --- pure path classifiers & scope resolution (unit-tested) ---------------------------------------
 
@@ -1499,5 +1503,225 @@ export async function collectAiCommitContext(tools: GitTools, options: CollectOp
     recentCommits,
     files: promptFiles,
     diffEvidence,
+  };
+}
+
+export interface SecretScanScopeResult {
+  resolvedScope: "staged" | "all" | "unstaged";
+  filesScanned: number;
+  truncated: boolean;
+  findings: AiSecretFinding[];
+}
+
+async function readAddedLinesForTrackedFile(
+  tools: GitTools,
+  diffBaseArgs: readonly string[],
+  entry: DiffEntry,
+  remainingMs: () => number,
+  signal?: AbortSignal,
+): Promise<{ addedLines: AddedDiffLine[]; truncated: boolean }> {
+  const literalPaths = entry.from && entry.from !== entry.path ? [entry.from, entry.path] : [entry.path];
+  const args = [
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "--literal-pathspecs",
+    ...diffBaseArgs,
+    "-U0",
+    "--",
+    ...literalPaths,
+  ];
+  const lines: string[] = [];
+  let bytes = 0;
+  let clipped = false;
+  try {
+    const { stopped } = await tools.stream(args, {
+      kind: "read",
+      delimiter: "\n",
+      timeoutMs: remainingMs(),
+      maxBytes: AI_SECRET_SCAN_FILE_BYTES + 16 * 1024,
+      signal,
+      onRecord: (rawLine) => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+        if (bytes + lineBytes > AI_SECRET_SCAN_FILE_BYTES) {
+          clipped = true;
+          return false;
+        }
+        bytes += lineBytes;
+        lines.push(line);
+        return true;
+      },
+    });
+    if (stopped) clipped = true;
+  } catch (error) {
+    if (isGitError(error) && error.code === "OUTPUT_TOO_LARGE") {
+      clipped = true;
+    } else {
+      throw error;
+    }
+  }
+  return { addedLines: extractUnifiedAddedLines(lines), truncated: clipped };
+}
+
+async function readUntrackedLinesForSecretScan(
+  cwd: string,
+  repoPath: string,
+): Promise<{ addedLines: AddedDiffLine[]; truncated: boolean } | null> {
+  const opened = await openVerifiedRegularFile(cwd, repoPath);
+  if (opened.kind !== "file") return null;
+  const { fd, stat: info } = opened;
+  const toRead = Math.min(info.size, AI_SECRET_SCAN_FILE_BYTES);
+  const clipped = info.size > AI_SECRET_SCAN_FILE_BYTES;
+  try {
+    if (toRead === 0) return { addedLines: [], truncated: false };
+    const buf = Buffer.alloc(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const { bytesRead } = await fd.read(buf, offset, toRead - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const slice = buf.subarray(0, offset);
+    const sniffEnd = Math.min(slice.length, BINARY_SNIFF_BYTES);
+    for (let i = 0; i < sniffEnd; i++) {
+      if (slice[i] === 0) return { addedLines: [], truncated: false };
+    }
+    const decoded = slice.toString("utf8");
+    const rawLines = decoded.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+    return {
+      addedLines: rawLines.map((text, idx) => ({ line: idx + 1, text })),
+      truncated: clipped,
+    };
+  } catch {
+    return null;
+  } finally {
+    await fd.close().catch(() => {});
+  }
+}
+
+/**
+ * Scans added diff lines and sensitive paths strictly inside the daemon (zero LLM calls, zero raw secrets returned).
+ * Works even when AI commit generation is disabled or no Paseo AI provider is configured.
+ */
+export async function scanSecretsForScope(
+  tools: GitTools,
+  options: { scope: AiCommitScope; includeUntracked: boolean; timeoutMs?: number; signal?: AbortSignal },
+): Promise<SecretScanScopeResult> {
+  const deadlineAt = Date.now() + Math.max(500, options.timeoutMs ?? AI_COLLECT_TIMEOUT_MS);
+  const { signal } = options;
+  const remainingMs = (): number => {
+    if (signal?.aborted) throw new GitError("AI_CANCELLED", "Secret scan was cancelled");
+    const left = deadlineAt - Date.now();
+    if (left <= 0) throw new GitError("TIMEOUT", "Timed out while scanning changes for secrets");
+    return left;
+  };
+  const runRead = (args: readonly string[], accept: readonly number[] = []) =>
+    tools.git(["-c", "core.quotepath=false", ...args], { kind: "read", accept, timeoutMs: remainingMs(), signal });
+
+  const { records, cut: statusCut } = await readPorcelain(tools, "all", { timeoutMs: remainingMs(), signal });
+  const status = parseStatusRecords(records);
+  let stagedCount = status.staged.length;
+  const untrackedFiles = status.changes.filter((entry) => entry.status === "?");
+  const unstagedCount = status.changes.length - untrackedFiles.length;
+  const untrackedCount = untrackedFiles.length;
+
+  if (stagedCount === 0 && (statusCut || options.scope === "auto")) {
+    if (status.head !== null) {
+      const probe = await runRead(["diff", "--cached", "--quiet"], [1]);
+      if (probe.code === 1) stagedCount = 1;
+    } else {
+      const stagedOut = await runRead(["ls-files", "--cached", "-z"]);
+      if (stagedOut.stdout.length > 0) stagedCount = 1;
+    }
+  }
+
+  const resolvedScope = resolveCommitScope(options.scope, false, {
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+  }) as "staged" | "all" | "unstaged";
+
+  const scanInputs: SecretScanFileInput[] = [];
+  let truncated = statusCut;
+  let filesScanned = 0;
+
+  const canScanMore = (): boolean => {
+    if (filesScanned >= AI_SECRET_SCAN_FILES_MAX) {
+      truncated = true;
+      return false;
+    }
+    return true;
+  };
+
+  if (resolvedScope === "staged" || resolvedScope === "all") {
+    let stagedBaseArgs: string[];
+    if (status.head === null) {
+      const emptyTree = (
+        await tools.git(["hash-object", "-t", "tree", "--stdin"], {
+          kind: "read",
+          stdin: "",
+          timeoutMs: remainingMs(),
+          signal,
+        })
+      ).stdout.trim();
+      stagedBaseArgs = ["diff", "--cached", ...SAFE_DIFF_FLAGS, emptyTree];
+    } else {
+      stagedBaseArgs = ["diff", "--cached", ...SAFE_DIFF_FLAGS];
+    }
+    const stagedNames = parseNameStatusZ((await runRead([...stagedBaseArgs, "--name-status", "-z"])).stdout);
+    for (const entry of stagedNames) {
+      if (entry.status === "D") continue;
+      if (!canScanMore()) break;
+      filesScanned += 1;
+      if (isSensitiveEntry(entry)) {
+        scanInputs.push({ path: entry.path, source: "staged", sensitivePath: true, addedLines: [] });
+        continue;
+      }
+      const patch = await readAddedLinesForTrackedFile(tools, stagedBaseArgs, entry, remainingMs, signal);
+      if (patch.truncated) truncated = true;
+      scanInputs.push({ path: entry.path, source: "staged", addedLines: patch.addedLines });
+    }
+  }
+
+  if (resolvedScope === "unstaged" || resolvedScope === "all") {
+    const unstagedBaseArgs = ["diff", ...SAFE_DIFF_FLAGS];
+    const unstagedNames = parseNameStatusZ((await runRead([...unstagedBaseArgs, "--name-status", "-z"])).stdout);
+    for (const entry of unstagedNames) {
+      if (entry.status === "D") continue;
+      if (!canScanMore()) break;
+      filesScanned += 1;
+      if (isSensitiveEntry(entry)) {
+        scanInputs.push({ path: entry.path, source: "changes", sensitivePath: true, addedLines: [] });
+        continue;
+      }
+      const patch = await readAddedLinesForTrackedFile(tools, unstagedBaseArgs, entry, remainingMs, signal);
+      if (patch.truncated) truncated = true;
+      scanInputs.push({ path: entry.path, source: "changes", addedLines: patch.addedLines });
+    }
+    if (options.includeUntracked) {
+      for (const file of untrackedFiles) {
+        if (file.path.endsWith("/")) continue;
+        if (!canScanMore()) break;
+        filesScanned += 1;
+        if (isSensitivePath(file.path)) {
+          scanInputs.push({ path: file.path, source: "changes", sensitivePath: true, addedLines: [] });
+          continue;
+        }
+        const read = await readUntrackedLinesForSecretScan(tools.cwd, file.path);
+        if (!read) continue;
+        if (read.truncated) truncated = true;
+        scanInputs.push({ path: file.path, source: "changes", addedLines: read.addedLines });
+      }
+    }
+  }
+
+  const scanned = scanFilesForSecrets(scanInputs, AI_SECRET_FINDINGS_MAX);
+  return {
+    resolvedScope,
+    filesScanned,
+    truncated: truncated || scanned.truncated,
+    findings: scanned.findings,
   };
 }

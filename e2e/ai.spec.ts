@@ -683,3 +683,62 @@ test("context menu: right-clicking another commit seamlessly switches menus with
     .toEqual([true, true, true, true, true]);
   expect(problems).toEqual([]);
 });
+
+test("ai: supports quick-refine chips, candidate stepping, and amend HEAD scope", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-refine");
+
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("feat(app): update staged changes");
+  await expect(page.getByTestId("ag-ai-candidate-count")).toHaveCount(0);
+
+  // Refine shorter -> concise subject, empty body, candidate history 2/2.
+  await page.getByTestId("ag-ai-refine-shorter").click();
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("short: update staged");
+  await expect(page.getByTestId("ag-ai-suggestion-body")).toHaveCount(0);
+  await expect(page.getByTestId("ag-ai-candidate-count")).toHaveText("2/2");
+
+  // Step back to candidate 1/2.
+  await page.getByTestId("ag-ai-candidate-prev").click();
+  await expect(page.getByTestId("ag-ai-candidate-count")).toHaveText("1/2");
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("feat(app): update staged changes");
+
+  // Toggle output language to Simplified Chinese -> candidate 3/3.
+  await page.getByTestId("ag-ai-refine-lang").click();
+  await expect(page.getByTestId("ag-ai-candidate-count")).toHaveText("3/3");
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("暂存");
+
+  // Switch scope to Amend HEAD and generate with amend context.
+  await page.getByTestId("ag-ai-scope").click();
+  await page.getByTestId("ag-ai-scope-amend").click();
+  await expect(page.getByTestId("ag-ai-scope")).toContainText("Amend HEAD");
+  await page.getByTestId("ag-ai-generate").click();
+  await expect(page.getByTestId("ag-ai-suggestion-subject")).toContainText("amend head commit");
+  expect(problems).toEqual([]);
+});
+
+test("ai: runs local secret check and on-demand pre-commit AI diff review", async ({ page }) => {
+  const problems = watchProblems(page);
+  await openAi(page, "e2e-ai-review");
+
+  await page.getByTestId("ag-ai-review-open").click();
+  await expect(page.getByTestId("ag-review-dialog")).toBeVisible();
+  await expect(page.getByTestId("ag-secret-status")).toHaveText("Clean");
+  await expect(page.getByTestId("ag-secret-empty")).toBeVisible();
+
+  await page.getByTestId("ag-review-run").click();
+  await expect(page.getByTestId("ag-review-result")).toBeVisible();
+  await expect(page.getByTestId("ag-review-risk")).toHaveText("Medium risk");
+  await expect(page.getByTestId("ag-review-finding-0")).toContainText("src/app.js:4");
+  await page.screenshot({ path: join(SCREENSHOTS, "flow-ai-review.png") });
+
+  await page.getByTestId("ag-review-close").click();
+  await expect(page.getByTestId("ag-review-dialog")).toHaveCount(0);
+
+  // Also reachable from the commit split-button dropdown menu.
+  await page.getByTestId("ag-commit-menu").click();
+  await page.getByTestId("ag-commit-menu-review").click();
+  await expect(page.getByTestId("ag-review-dialog")).toBeVisible();
+  await page.getByTestId("ag-review-close").click();
+  expect(problems).toEqual([]);
+});

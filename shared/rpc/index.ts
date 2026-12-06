@@ -1,7 +1,7 @@
 // Every RPC contract of the plugin (architecture §4), and the list of them all.
 
 import type { PluginRpcContract, PluginSubscriptionContract } from "@getpaseo/plugin";
-import { aiCatalogRpc, aiCommitContextRpc, aiGenerateCommitSub, aiModelsRpc } from "./ai.ts";
+import { aiCatalogRpc, aiCommitContextRpc, aiGenerateCommitSub, aiModelsRpc, aiReviewDiffSub, aiScanSecretsRpc } from "./ai.ts";
 import { branchCheckoutRpc, branchCreateRpc, branchDeleteRpc, branchListRpc, branchMergeRpc, branchRebaseRpc, branchRenameRpc, branchResetRpc, branchSetUpstreamRpc } from "./branch.ts";
 import {
   changesApplyHunksRpc,
@@ -132,7 +132,8 @@ export const ALL_RPCS = [
   aiCatalogRpc,
   aiModelsRpc,
   aiCommitContextRpc,
+  aiScanSecretsRpc,
 ] as const satisfies readonly PluginRpcContract[];
 
 /** Every streaming subscription contract registered by index.server.ts. */
-export const ALL_SUBSCRIPTIONS = [aiGenerateCommitSub] as const satisfies readonly PluginSubscriptionContract[];
+export const ALL_SUBSCRIPTIONS = [aiGenerateCommitSub, aiReviewDiffSub] as const satisfies readonly PluginSubscriptionContract[];

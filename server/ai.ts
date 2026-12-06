@@ -19,10 +19,13 @@ import {
   aiCommitContextRpc,
   aiGenerateCommitSub,
   aiModelsRpc,
+  aiReviewDiffSub,
+  aiScanSecretsRpc,
   type AiGenerateEvent,
   type AiModelEntry,
   type AiProviderEntry,
   type AiProviderIneligibleCode,
+  type AiReviewEvent,
 } from "../shared/rpc/ai.ts";
 import { aiCommitSettingsSchema, type AiCommitSettings } from "../shared/settings.ts";
 import {
@@ -32,8 +35,15 @@ import {
   type ProviderConfigSpecLike,
   type ProviderCommitLaunch,
 } from "./aiProviderOptions.ts";
-import { collectAiCommitContext } from "./aiCollector.ts";
-import { AI_COMMIT_OUTPUT_SCHEMA, buildCommitPrompt, parseAiCommitOutput } from "./aiPrompt.ts";
+import { collectAiCommitContext, scanSecretsForScope } from "./aiCollector.ts";
+import {
+  AI_COMMIT_OUTPUT_SCHEMA,
+  AI_REVIEW_OUTPUT_SCHEMA,
+  buildCommitPrompt,
+  buildDiffReviewPrompt,
+  parseAiCommitOutput,
+  parseAiReviewOutput,
+} from "./aiPrompt.ts";
 import { GitError } from "./core/errors.ts";
 import {
   handle,
@@ -97,19 +107,30 @@ export function register(server: Registrar, deps: ServerDeps): void {
       truncated: collected.truncated,
     };
   });
+  handle(server, deps, aiScanSecretsRpc, { kind: "read" }, (input, ctx) =>
+    scanSecretsForScope(ctx, {
+      scope: input.scope,
+      includeUntracked: input.includeUntracked,
+      timeoutMs: AI_COLLECT_TIMEOUT_MS,
+    }),
+  );
   handleSubscription(server, deps, aiGenerateCommitSub, { kind: "read" }, (input, ctx) => runGenerateSubscription(input, ctx));
+  handleSubscription(server, deps, aiReviewDiffSub, { kind: "read" }, (input, ctx) => runReviewSubscription(input, ctx));
 }
+
+const GITFLUX_EPHEMERAL_AI_TASKS = new Set(["commit-message", "diff-review", "explain", "draft-notes"]);
 
 /**
  * Best-effort lifecycle hook: clears any `appendSystemPrompt` chained from earlier plugins for GitFlux's ephemeral
- * commit-message agents. Note that Paseo's `SessionAttachments` passes empty `tools`/`mcpServers` to each plugin and
- * unions all plugins' contributions afterward, so tool and MCP denial across all plugins is enforced at the Claude
- * adapter layer (`buildClaudeCommitProviderOptions`), not by this hook.
+ * tool-free AI agents (commit message, diff review, explain, PR/changelog draft). Note that Paseo's
+ * `SessionAttachments` passes empty `tools`/`mcpServers` to each plugin and unions all plugins' contributions
+ * afterward, so tool and MCP denial across all plugins is enforced at the adapter layer (`buildProviderCommitLaunch`).
  */
 export function registerLifecycleHooks(server: Registrar): () => void {
   if (typeof server.addHook !== "function") return () => {};
   return server.addHook("agent.open.before", async ({ request }) => {
-    if (request.labels?.plugin !== "gitflux" || request.labels?.task !== "commit-message") return;
+    const task = request.labels?.task;
+    if (request.labels?.plugin !== "gitflux" || typeof task !== "string" || !GITFLUX_EPHEMERAL_AI_TASKS.has(task)) return;
     return {
       ...request,
       appendSystemPrompt: [],
@@ -1027,8 +1048,8 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, makeAbortError: 
 interface ActiveJob {
   inputHash: string;
   controller: AbortController;
-  subscribers: Set<(event: AiGenerateEvent) => Promise<void>>;
-  lastProgress: AiGenerateEvent | null;
+  subscribers: Set<(event: unknown) => Promise<void>>;
+  lastProgress: unknown | null;
   cancelled: boolean;
   error: unknown | null;
   done: Promise<void>;
@@ -1036,7 +1057,7 @@ interface ActiveJob {
 
 interface SettledJob {
   inputHash: string;
-  result: AiGenerateEvent | null;
+  result: unknown | null;
   error: unknown | null;
   updatedAt: number;
 }
@@ -1080,6 +1101,24 @@ function hashGenerateInput(cwd: string, input: GenerateInput): string {
     .digest("hex");
 }
 
+function hashReviewInput(cwd: string, input: ReviewInput): string {
+  return createHash("sha1")
+    .update(
+      JSON.stringify({
+        cwd,
+        scope: input.scope,
+        amend: input.amend,
+        providerId: input.providerId ?? "",
+        modelId: input.modelId ?? "",
+        thinkingOptionId: input.thinkingOptionId ?? "",
+        language: input.language ?? "",
+        uiLocale: input.uiLocale ?? "",
+        includeUntrackedContent: input.includeUntrackedContent ?? null,
+      }),
+    )
+    .digest("hex");
+}
+
 interface GenerateInput {
   cwd: string;
   requestId: string;
@@ -1098,14 +1137,66 @@ interface GenerateInput {
   includeUntrackedContent?: boolean;
 }
 
-async function executeGeneration(
-  input: GenerateInput,
-  ctx: SubscriptionHandlerContext<typeof aiGenerateCommitSub.event>,
-  signal: AbortSignal,
-  emit: (event: AiGenerateEvent) => Promise<void>,
-): Promise<AiGenerateEvent> {
-  const generateTimeoutMs = ctx.deps.aiGenerateTimeoutMs;
-  const archiveTimeoutMs = ctx.deps.aiArchiveTimeoutMs;
+interface ReviewInput {
+  cwd: string;
+  requestId: string;
+  workspaceId?: string;
+  scope: "auto" | "staged" | "all" | "unstaged";
+  amend: boolean;
+  providerId?: string;
+  modelId?: string;
+  thinkingOptionId?: string;
+  language?: "follow-ui" | "en" | "zh-CN";
+  uiLocale?: string;
+  includeUntrackedContent?: boolean;
+}
+
+interface EphemeralTurnMessages {
+  timeout: string;
+  cancelled: string;
+  disabled: string;
+  permission: string;
+  failed: string;
+  busy: string;
+}
+
+interface EphemeralTurnHelpers {
+  paseo: PaseoApi;
+  saved: AiCommitSettings;
+  signal: AbortSignal;
+  isTimedOut: () => boolean;
+  makeAbortError: () => GitError;
+  remainingMs: () => number;
+  runModel: (options: {
+    task: "commit-message" | "diff-review" | "explain" | "draft-notes";
+    idempotencyKey: string;
+    title: string;
+    providerId?: string;
+    modelId?: string;
+    thinkingOptionId?: string;
+    buildPrompt: (inlineSystemPrompt: boolean) => { systemPrompt: string; userPrompt: string };
+    outputSchema: Record<string, unknown>;
+    onGenerating: (resolved: ResolvedModel) => Promise<void>;
+    onParsing: (resolved: ResolvedModel) => Promise<void>;
+  }) => Promise<{ rawText: string; resolvedModel: ResolvedModel }>;
+}
+
+/**
+ * Runs one isolated, tool-free, background ephemeral Paseo agent turn with a single end-to-end deadline,
+ * verified host provider configuration, verified empty 0700 sandbox workspace, abort-safe creation, timeline
+ * text extraction fallback, and bounded archival cleanup. Shared across commit generation, diff review, explain,
+ * and PR/changelog drafting.
+ */
+async function withEphemeralAiTurn<TResult>(
+  deps: ServerDeps,
+  paseoMaybe: ServerPaseoApi | undefined,
+  cwd: string,
+  outerSignal: AbortSignal,
+  messages: EphemeralTurnMessages,
+  body: (helpers: EphemeralTurnHelpers) => Promise<TResult>,
+): Promise<TResult> {
+  const generateTimeoutMs = deps.aiGenerateTimeoutMs;
+  const archiveTimeoutMs = deps.aiArchiveTimeoutMs;
   const deadlineAt = Date.now() + generateTimeoutMs;
 
   // Arm a single end-to-end deadline signal at admission so stalled SDK calls (including agents.create with
@@ -1113,14 +1204,12 @@ async function executeGeneration(
   const runController = new AbortController();
   let timedOut = false;
   const makeAbortError = (): GitError =>
-    timedOut
-      ? new GitError("TIMEOUT", "Commit message generation timed out")
-      : new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+    timedOut ? new GitError("TIMEOUT", messages.timeout) : new GitError("AI_CANCELLED", messages.cancelled);
   const onOuterAbort = () => runController.abort();
-  if (signal.aborted) {
+  if (outerSignal.aborted) {
     runController.abort();
   } else {
-    signal.addEventListener("abort", onOuterAbort, { once: true });
+    outerSignal.addEventListener("abort", onOuterAbort, { once: true });
   }
   const deadlineTimer = setTimeout(() => {
     timedOut = true;
@@ -1134,12 +1223,12 @@ async function executeGeneration(
     if (left <= 0) {
       timedOut = true;
       runController.abort();
-      throw new GitError("TIMEOUT", "Commit message generation timed out");
+      throw new GitError("TIMEOUT", messages.timeout);
     }
     return left;
   };
 
-  let handle: PaseoAgentHandle | null = null;
+  const handleRef: { current: PaseoAgentHandle | null } = { current: null };
   let archived = false;
   let archiveInFlight: Promise<void> | null = null;
   const archiveHandle = async (target: PaseoAgentHandle | null) => {
@@ -1162,43 +1251,195 @@ async function executeGeneration(
     await run;
   };
   const onRunAbort = () => {
-    void archiveHandle(handle);
+    void archiveHandle(handleRef.current);
   };
   runController.signal.addEventListener("abort", onRunAbort, { once: true });
 
   try {
-    const paseo = ctx.paseo;
-    if (!providersOf(paseo) || !paseo) {
+    if (!providersOf(paseoMaybe) || !paseoMaybe) {
       throw new GitError("AI_UNAVAILABLE", "Paseo AI providers are unavailable on this host");
     }
-
-    const saved = await raceAbort(ctx.deps.aiSettings(), runController.signal, makeAbortError);
+    const paseo = paseoMaybe;
+    const saved = await raceAbort(deps.aiSettings(), runController.signal, makeAbortError);
     if (!saved.enabled) {
-      throw new GitError("AI_UNAVAILABLE", "AI commit message generation is turned off in GitFlux settings");
+      throw new GitError("AI_UNAVAILABLE", messages.disabled);
     }
 
+    const runModel: EphemeralTurnHelpers["runModel"] = async (opts) => {
+      const resolvedModel = await raceAbort(
+        resolveModelSelection(paseo, cwd, {
+          providerId: opts.providerId !== undefined ? opts.providerId : saved.providerId,
+          modelId: opts.modelId !== undefined ? opts.modelId : saved.modelId,
+          thinkingOptionId: opts.thinkingOptionId !== undefined ? opts.thinkingOptionId : saved.thinkingOptionId,
+        }),
+        runController.signal,
+        makeAbortError,
+      );
+      remainingMs();
+
+      const { launch } = await raceAbort(
+        resolveProviderLaunch(paseo, cwd, resolvedModel),
+        runController.signal,
+        makeAbortError,
+      );
+      remainingMs();
+
+      const prompt = opts.buildPrompt(Boolean(launch.inlineSystemPrompt));
+      const agentConfig = buildAgentConfigForLaunch(resolvedModel, launch, prompt.systemPrompt);
+      remainingMs();
+
+      const sandboxOpts = {
+        parentDir: deps.aiSandboxParentDir,
+        provisionTimeoutMs: Math.min(deps.aiSandboxProvisionTimeoutMs, remainingMs()),
+      };
+      const sandboxWorkspaceId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError, sandboxOpts);
+      remainingMs();
+
+      await opts.onGenerating(resolvedModel);
+
+      const createInWorkspace = (wsId: string) =>
+        paseo.workspaces.ref(wsId).agents.create({
+          background: true,
+          autoArchive: true,
+          idempotencyKey: opts.idempotencyKey,
+          title: opts.title,
+          labels: { plugin: "gitflux", task: opts.task },
+          config: agentConfig,
+          prompt: prompt.userPrompt,
+          ...(launch.useOutputSchema ? { outputSchema: opts.outputSchema } : {}),
+        });
+
+      const createPromise = createInWorkspace(sandboxWorkspaceId).catch(async (error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (
+          /workspace\b.*(?:not found|has no available directory|archived|unavailable)/i.test(msg) &&
+          !runController.signal.aborted
+        ) {
+          clearCachedSandboxWorkspace(paseo);
+          const recreatedId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError, {
+            parentDir: deps.aiSandboxParentDir,
+            provisionTimeoutMs: Math.min(deps.aiSandboxProvisionTimeoutMs, remainingMs()),
+          });
+          return createInWorkspace(recreatedId);
+        }
+        throw error;
+      });
+
+      // Even if aborted or timed out while create() is still pending, archive the handle once it settles.
+      createPromise
+        .then((created) => {
+          if (runController.signal.aborted) void archiveHandle(created);
+        })
+        .catch(() => {});
+
+      const activeHandle = await raceAbort(createPromise, runController.signal, makeAbortError);
+      handleRef.current = activeHandle;
+      const waitResult = await raceAbort(activeHandle.waitForFinish(remainingMs()), runController.signal, makeAbortError);
+      remainingMs();
+
+      if (waitResult.status === "permission") {
+        throw new GitError("AI_GENERATION_FAILED", messages.permission);
+      }
+      if (waitResult.status === "timeout") {
+        throw new GitError("TIMEOUT", messages.timeout);
+      }
+      if (waitResult.status === "error") {
+        throw new GitError("AI_GENERATION_FAILED", redact(waitResult.error ?? messages.failed));
+      }
+
+      await opts.onParsing(resolvedModel);
+
+      let rawText = waitResult.lastMessage?.trim() ?? "";
+      if (!rawText && activeHandle.timeline && typeof activeHandle.timeline.refetch === "function") {
+        try {
+          const timeline = await raceAbort(
+            activeHandle.timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true }),
+            runController.signal,
+            makeAbortError,
+          );
+          rawText = extractLastAssistantText(timeline).trim();
+        } catch (error) {
+          if (runController.signal.aborted) throw error;
+        }
+      }
+      return { rawText, resolvedModel };
+    };
+
+    return await body({
+      paseo,
+      saved,
+      signal: runController.signal,
+      isTimedOut: () => timedOut,
+      makeAbortError,
+      remainingMs,
+      runModel,
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
+    outerSignal.removeEventListener("abort", onOuterAbort);
+    runController.signal.removeEventListener("abort", onRunAbort);
+    // Bound cleanup separately so a hung archive RPC cannot permanently wedge active job capacity.
+    if (handleRef.current) {
+      let archiveTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        archiveHandle(handleRef.current),
+        new Promise<void>((resolveTimer) => {
+          archiveTimer = setTimeout(resolveTimer, archiveTimeoutMs);
+          archiveTimer.unref?.();
+        }),
+      ]);
+      if (archiveTimer !== undefined) clearTimeout(archiveTimer);
+    }
+  }
+}
+
+const COMMIT_MESSAGES: EphemeralTurnMessages = {
+  timeout: "Commit message generation timed out",
+  cancelled: "Commit message generation was cancelled",
+  disabled: "AI commit message generation is turned off in GitFlux settings",
+  permission: "The model requested tool permissions, which are disabled for commit message generation",
+  failed: "The selected model failed to generate a commit message",
+  busy: "Too many concurrent AI commit generations are running on this host",
+};
+
+const REVIEW_MESSAGES: EphemeralTurnMessages = {
+  timeout: "Diff review timed out",
+  cancelled: "Diff review was cancelled",
+  disabled: "AI commit message generation is turned off in GitFlux settings",
+  permission: "The model requested tool permissions, which are disabled for diff review",
+  failed: "The selected model failed to review the diff",
+  busy: "Too many concurrent AI tasks are running on this host",
+};
+
+async function executeGeneration(
+  input: GenerateInput,
+  ctx: SubscriptionHandlerContext<typeof aiGenerateCommitSub.event>,
+  signal: AbortSignal,
+  emit: (event: AiGenerateEvent) => Promise<void>,
+): Promise<AiGenerateEvent> {
+  return withEphemeralAiTurn(ctx.deps, ctx.paseo, ctx.cwd, signal, COMMIT_MESSAGES, async (turn) => {
     // Enforce the daemon's saved privacy restriction: a stale/loading client can never opt into untracked content
     // when the host saved `includeUntrackedContent: false`.
-    const includeUntrackedContent = saved.includeUntrackedContent && (input.includeUntrackedContent ?? true);
+    const includeUntrackedContent = turn.saved.includeUntrackedContent && (input.includeUntrackedContent ?? true);
     await emit({ type: "progress", phase: "collecting" });
 
     let collected;
     try {
       collected = await collectAiCommitContext(ctx, {
-        scope: input.scope ?? saved.defaultScope,
+        scope: input.scope ?? turn.saved.defaultScope,
         expectedResolvedScope: input.expectedResolvedScope,
         amend: input.amend,
         includeUntrackedContent,
-        timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, remainingMs()),
-        signal: runController.signal,
+        timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, turn.remainingMs()),
+        signal: turn.signal,
         includePatches: true,
       });
     } catch (error) {
-      if (runController.signal.aborted && timedOut) throw makeAbortError();
+      if (turn.signal.aborted && turn.isTimedOut()) throw turn.makeAbortError();
       throw error;
     }
 
-    remainingMs();
+    turn.remainingMs();
 
     if (!collected.hasChanges && !input.amend) {
       throw new GitError("NOTHING_TO_COMMIT", `No changes found in scope '${collected.resolvedScope}'`);
@@ -1211,134 +1452,51 @@ async function executeGeneration(
       fileCount: collected.totalFiles,
     });
 
-    const resolvedModel = await raceAbort(
-      resolveModelSelection(paseo, ctx.cwd, {
-        providerId: input.providerId !== undefined ? input.providerId : saved.providerId,
-        modelId: input.modelId !== undefined ? input.modelId : saved.modelId,
-        thinkingOptionId: input.thinkingOptionId !== undefined ? input.thinkingOptionId : saved.thinkingOptionId,
-      }),
-      runController.signal,
-      makeAbortError,
-    );
-
-    remainingMs();
-
-    const { launch } = await raceAbort(
-      resolveProviderLaunch(paseo, ctx.cwd, resolvedModel),
-      runController.signal,
-      makeAbortError,
-    );
-    remainingMs();
-
-    const prompt = buildCommitPrompt({
-      branch: collected.branch,
-      resolvedScope: collected.resolvedScope,
-      amend: input.amend,
-      style: input.style ?? saved.style,
-      language: input.language ?? saved.language,
-      uiLocale: input.uiLocale,
-      customPrompt: input.customPrompt !== undefined ? input.customPrompt : saved.customPrompt,
-      draftMessage: input.draftMessage ? redactContent(input.draftMessage) : undefined,
-      previousCommitMessage: collected.previousCommitMessage,
-      recentCommits: collected.recentCommits,
-      files: collected.files,
-      diffEvidence: collected.diffEvidence,
-      truncated: collected.truncated,
-      sensitiveSkipped: collected.sensitiveSkipped,
-      inlineSystemPrompt: launch.inlineSystemPrompt,
+    const { rawText, resolvedModel } = await turn.runModel({
+      task: "commit-message",
+      idempotencyKey: `gitflux:commit-msg:${input.requestId}`,
+      title: "GitFlux commit message",
+      providerId: input.providerId,
+      modelId: input.modelId,
+      thinkingOptionId: input.thinkingOptionId,
+      outputSchema: AI_COMMIT_OUTPUT_SCHEMA,
+      buildPrompt: (inlineSystemPrompt) =>
+        buildCommitPrompt({
+          branch: collected.branch,
+          resolvedScope: collected.resolvedScope,
+          amend: input.amend,
+          style: input.style ?? turn.saved.style,
+          language: input.language ?? turn.saved.language,
+          uiLocale: input.uiLocale,
+          customPrompt: input.customPrompt !== undefined ? input.customPrompt : turn.saved.customPrompt,
+          draftMessage: input.draftMessage ? redactContent(input.draftMessage) : undefined,
+          previousCommitMessage: collected.previousCommitMessage,
+          recentCommits: collected.recentCommits,
+          files: collected.files,
+          diffEvidence: collected.diffEvidence,
+          truncated: collected.truncated,
+          sensitiveSkipped: collected.sensitiveSkipped,
+          inlineSystemPrompt,
+        }),
+      onGenerating: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "generating",
+          resolvedScope: collected.resolvedScope,
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+      onParsing: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "parsing",
+          resolvedScope: collected.resolvedScope,
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
     });
-
-    const agentConfig = buildAgentConfigForLaunch(resolvedModel, launch, prompt.systemPrompt);
-    remainingMs();
-
-    const sandboxOpts = {
-      parentDir: ctx.deps.aiSandboxParentDir,
-      provisionTimeoutMs: Math.min(ctx.deps.aiSandboxProvisionTimeoutMs, remainingMs()),
-    };
-    const sandboxWorkspaceId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError, sandboxOpts);
-    remainingMs();
-
-    await emit({
-      type: "progress",
-      phase: "generating",
-      resolvedScope: collected.resolvedScope,
-      fileCount: collected.totalFiles,
-      provider: resolvedModel.providerId,
-      model: resolvedModel.modelId,
-    });
-
-    const createInWorkspace = (wsId: string) =>
-      paseo.workspaces.ref(wsId).agents.create({
-        background: true,
-        autoArchive: true,
-        idempotencyKey: `gitflux:commit-msg:${input.requestId}`,
-        title: "GitFlux commit message",
-        labels: { plugin: "gitflux", task: "commit-message" },
-        config: agentConfig,
-        prompt: prompt.userPrompt,
-        ...(launch.useOutputSchema ? { outputSchema: AI_COMMIT_OUTPUT_SCHEMA } : {}),
-      });
-
-    const createPromise = createInWorkspace(sandboxWorkspaceId).catch(async (error) => {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (
-        /workspace\b.*(?:not found|has no available directory|archived|unavailable)/i.test(msg) &&
-        !runController.signal.aborted
-      ) {
-        clearCachedSandboxWorkspace(paseo);
-        const recreatedId = await ensureSandboxWorkspace(paseo, runController.signal, makeAbortError, {
-          parentDir: ctx.deps.aiSandboxParentDir,
-          provisionTimeoutMs: Math.min(ctx.deps.aiSandboxProvisionTimeoutMs, remainingMs()),
-        });
-        return createInWorkspace(recreatedId);
-      }
-      throw error;
-    });
-
-    // Even if aborted or timed out while create() is still pending, archive the handle once it settles.
-    createPromise
-      .then((created) => {
-        if (runController.signal.aborted) void archiveHandle(created);
-      })
-      .catch(() => {});
-
-    handle = await raceAbort(createPromise, runController.signal, makeAbortError);
-    const waitResult = await raceAbort(handle.waitForFinish(remainingMs()), runController.signal, makeAbortError);
-    remainingMs();
-
-    if (waitResult.status === "permission") {
-      throw new GitError("AI_GENERATION_FAILED", "The model requested tool permissions, which are disabled for commit message generation");
-    }
-    if (waitResult.status === "timeout") {
-      throw new GitError("TIMEOUT", "Commit message generation timed out");
-    }
-    if (waitResult.status === "error") {
-      throw new GitError("AI_GENERATION_FAILED", redact(waitResult.error ?? "The selected model failed to generate a commit message"));
-    }
-
-    await emit({
-      type: "progress",
-      phase: "parsing",
-      resolvedScope: collected.resolvedScope,
-      fileCount: collected.totalFiles,
-      provider: resolvedModel.providerId,
-      model: resolvedModel.modelId,
-    });
-
-    let rawText = waitResult.lastMessage?.trim() ?? "";
-    if (!rawText && handle.timeline && typeof handle.timeline.refetch === "function") {
-      try {
-        const timeline = await raceAbort(
-          handle.timeline.refetch({ direction: "tail", limit: 6, wholeTurns: true }),
-          runController.signal,
-          makeAbortError,
-        );
-        rawText = extractLastAssistantText(timeline).trim();
-      } catch (error) {
-        if (runController.signal.aborted) throw error;
-        // handled by parseAiCommitOutput below
-      }
-    }
 
     const parsed = parseAiCommitOutput(rawText);
     return {
@@ -1355,34 +1513,120 @@ async function executeGeneration(
       truncated: collected.truncated,
       sensitiveSkipped: collected.sensitiveSkipped,
     };
-  } finally {
-    clearTimeout(deadlineTimer);
-    signal.removeEventListener("abort", onOuterAbort);
-    runController.signal.removeEventListener("abort", onRunAbort);
-    // Bound cleanup separately so a hung archive RPC cannot permanently wedge active job capacity.
-    if (handle) {
-      let archiveTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        archiveHandle(handle),
-        new Promise<void>((resolveTimer) => {
-          archiveTimer = setTimeout(resolveTimer, archiveTimeoutMs);
-          archiveTimer.unref?.();
-        }),
-      ]);
-      if (archiveTimer !== undefined) clearTimeout(archiveTimer);
-    }
-  }
+  });
 }
 
-async function runGenerateSubscription(
-  input: GenerateInput,
-  ctx: SubscriptionHandlerContext<typeof aiGenerateCommitSub.event>,
-): Promise<void> {
-  if (ctx.signal.aborted) return;
+async function executeReview(
+  input: ReviewInput,
+  ctx: SubscriptionHandlerContext<typeof aiReviewDiffSub.event>,
+  signal: AbortSignal,
+  emit: (event: AiReviewEvent) => Promise<void>,
+): Promise<AiReviewEvent> {
+  return withEphemeralAiTurn(ctx.deps, ctx.paseo, ctx.cwd, signal, REVIEW_MESSAGES, async (turn) => {
+    const includeUntrackedContent = turn.saved.includeUntrackedContent && (input.includeUntrackedContent ?? true);
+    await emit({ type: "progress", phase: "collecting" });
+
+    let collected;
+    try {
+      collected = await collectAiCommitContext(ctx, {
+        scope: input.scope ?? turn.saved.defaultScope,
+        amend: input.amend,
+        includeUntrackedContent,
+        timeoutMs: Math.min(AI_COLLECT_TIMEOUT_MS, turn.remainingMs()),
+        signal: turn.signal,
+        includePatches: true,
+      });
+    } catch (error) {
+      if (turn.signal.aborted && turn.isTimedOut()) throw turn.makeAbortError();
+      throw error;
+    }
+
+    turn.remainingMs();
+
+    if (!collected.hasChanges && !input.amend) {
+      throw new GitError("NOTHING_TO_COMMIT", `No changes found in scope '${collected.resolvedScope}'`);
+    }
+
+    await emit({
+      type: "progress",
+      phase: "resolving-model",
+      resolvedScope: collected.resolvedScope,
+      fileCount: collected.totalFiles,
+    });
+
+    const { rawText, resolvedModel } = await turn.runModel({
+      task: "diff-review",
+      idempotencyKey: `gitflux:diff-review:${input.requestId}`,
+      title: "GitFlux diff review",
+      providerId: input.providerId,
+      modelId: input.modelId,
+      thinkingOptionId: input.thinkingOptionId,
+      outputSchema: AI_REVIEW_OUTPUT_SCHEMA,
+      buildPrompt: (inlineSystemPrompt) =>
+        buildDiffReviewPrompt({
+          branch: collected.branch,
+          resolvedScope: collected.resolvedScope,
+          amend: input.amend,
+          language: input.language ?? turn.saved.language,
+          uiLocale: input.uiLocale,
+          previousCommitMessage: collected.previousCommitMessage,
+          files: collected.files,
+          diffEvidence: collected.diffEvidence,
+          truncated: collected.truncated,
+          sensitiveSkipped: collected.sensitiveSkipped,
+          inlineSystemPrompt,
+        }),
+      onGenerating: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "generating",
+          resolvedScope: collected.resolvedScope,
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+      onParsing: (resolved) =>
+        emit({
+          type: "progress",
+          phase: "parsing",
+          resolvedScope: collected.resolvedScope,
+          fileCount: collected.totalFiles,
+          provider: resolved.providerId,
+          model: resolved.modelId,
+        }),
+    });
+
+    const parsed = parseAiReviewOutput(rawText);
+    return {
+      type: "result",
+      summary: parsed.summary,
+      risk: parsed.risk,
+      findings: parsed.findings,
+      provider: resolvedModel.providerId,
+      model: resolvedModel.modelId,
+      resolvedScope: collected.resolvedScope,
+      fingerprint: collected.fingerprint,
+      filesIncluded: collected.filesIncluded,
+      totalFiles: collected.totalFiles,
+      truncated: collected.truncated,
+      sensitiveSkipped: collected.sensitiveSkipped,
+    };
+  });
+}
+
+async function runDedupedAiSubscription<TEvent extends { type: string }>(options: {
+  key: string;
+  inputHash: string;
+  signal: AbortSignal;
+  push: (event: TEvent) => Promise<void>;
+  cancelMessage: string;
+  busyMessage: string;
+  execute: (signal: AbortSignal, emit: (event: TEvent) => Promise<void>) => Promise<TEvent>;
+}): Promise<void> {
+  const { key, inputHash, signal, push, cancelMessage, busyMessage, execute } = options;
+  if (signal.aborted) return;
 
   pruneSettledLedger();
-  const key = `${ctx.cwd}\0${input.requestId}`;
-  const inputHash = hashGenerateInput(ctx.cwd, input);
 
   const settled = settledJobs.get(key);
   if (settled) {
@@ -1390,14 +1634,14 @@ async function runGenerateSubscription(
       throw new GitError("INVALID_ARGUMENT", "requestId was already used with different generation inputs");
     }
     if (settled.result) {
-      await ctx.push(settled.result);
+      await push(settled.result as TEvent);
       return;
     }
     if (settled.error) throw settled.error;
     return;
   }
 
-  const pushToSubscriber = (event: AiGenerateEvent) => ctx.push(event);
+  const pushToSubscriber = (event: unknown) => push(event as TEvent);
   let job = activeJobs.get(key);
 
   if (job) {
@@ -1405,15 +1649,15 @@ async function runGenerateSubscription(
       throw new GitError("INVALID_ARGUMENT", "requestId is already running with different generation inputs");
     }
     if (job.cancelled) {
-      throw new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+      throw new GitError("AI_CANCELLED", cancelMessage);
     }
     job.subscribers.add(pushToSubscriber);
   } else {
     if (activeJobs.size >= AI_ACTIVE_JOBS_MAX) {
-      throw new GitError("REPOSITORY_BUSY", "Too many concurrent AI commit generations are running on this host");
+      throw new GitError("REPOSITORY_BUSY", busyMessage);
     }
     const controller = new AbortController();
-    const subscribers = new Set<(event: AiGenerateEvent) => Promise<void>>([pushToSubscriber]);
+    const subscribers = new Set<(event: unknown) => Promise<void>>([pushToSubscriber]);
     const created: ActiveJob = {
       inputHash,
       controller,
@@ -1423,19 +1667,19 @@ async function runGenerateSubscription(
       error: null,
       done: Promise.resolve(),
     };
-    const emit = async (event: AiGenerateEvent) => {
+    const emit = async (event: TEvent) => {
       if (event.type === "progress") created.lastProgress = event;
-      await Promise.all([...created.subscribers].map((push) => push(event).catch(() => {})));
+      await Promise.all([...created.subscribers].map((send) => send(event).catch(() => {})));
     };
     activeJobs.set(key, created);
-    created.done = executeGeneration(input, ctx, controller.signal, emit)
+    created.done = execute(controller.signal, emit)
       .then(async (resultEvent) => {
         if (!controller.signal.aborted && !created.cancelled) {
           settledJobs.set(key, { inputHash, result: resultEvent, error: null, updatedAt: Date.now() });
           pruneSettledLedger();
-          await Promise.all([...created.subscribers].map((push) => push(resultEvent).catch(() => {})));
+          await Promise.all([...created.subscribers].map((send) => send(resultEvent).catch(() => {})));
         } else {
-          const cancelError = new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+          const cancelError = new GitError("AI_CANCELLED", cancelMessage);
           created.cancelled = true;
           created.error = cancelError;
           settledJobs.set(key, { inputHash, result: null, error: cancelError, updatedAt: Date.now() });
@@ -1444,7 +1688,7 @@ async function runGenerateSubscription(
       })
       .catch((error) => {
         if (controller.signal.aborted || created.cancelled) {
-          const cancelError = new GitError("AI_CANCELLED", "Commit message generation was cancelled");
+          const cancelError = new GitError("AI_CANCELLED", cancelMessage);
           created.cancelled = true;
           created.error = cancelError;
           settledJobs.set(key, { inputHash, result: null, error: cancelError, updatedAt: Date.now() });
@@ -1456,7 +1700,7 @@ async function runGenerateSubscription(
         }
       })
       .finally(() => {
-        // Release active capacity ONLY after executeGeneration's bounded cleanup finishes.
+        // Release active capacity ONLY after execute's bounded cleanup finishes.
         if (activeJobs.get(key) === created) activeJobs.delete(key);
       });
     job = created;
@@ -1469,21 +1713,51 @@ async function runGenerateSubscription(
       job.controller.abort();
     }
   };
-  ctx.signal.addEventListener("abort", onSubAbort, { once: true });
-  if (ctx.signal.aborted) {
+  signal.addEventListener("abort", onSubAbort, { once: true });
+  if (signal.aborted) {
     onSubAbort();
     return;
   }
 
   try {
     if (job.lastProgress && activeJobs.get(key) === job && !job.cancelled) {
-      await ctx.push(job.lastProgress);
+      await push(job.lastProgress as TEvent);
     }
     await job.done;
-    if (ctx.signal.aborted || job.cancelled) return;
+    if (signal.aborted || job.cancelled) return;
     if (job.error) throw job.error;
   } finally {
-    ctx.signal.removeEventListener("abort", onSubAbort);
+    signal.removeEventListener("abort", onSubAbort);
     job.subscribers.delete(pushToSubscriber);
   }
+}
+
+async function runGenerateSubscription(
+  input: GenerateInput,
+  ctx: SubscriptionHandlerContext<typeof aiGenerateCommitSub.event>,
+): Promise<void> {
+  return runDedupedAiSubscription<AiGenerateEvent>({
+    key: `commit-message\0${ctx.cwd}\0${input.requestId}`,
+    inputHash: hashGenerateInput(ctx.cwd, input),
+    signal: ctx.signal,
+    push: (event) => ctx.push(event),
+    cancelMessage: COMMIT_MESSAGES.cancelled,
+    busyMessage: COMMIT_MESSAGES.busy,
+    execute: (signal, emit) => executeGeneration(input, ctx, signal, emit),
+  });
+}
+
+async function runReviewSubscription(
+  input: ReviewInput,
+  ctx: SubscriptionHandlerContext<typeof aiReviewDiffSub.event>,
+): Promise<void> {
+  return runDedupedAiSubscription<AiReviewEvent>({
+    key: `diff-review\0${ctx.cwd}\0${input.requestId}`,
+    inputHash: hashReviewInput(ctx.cwd, input),
+    signal: ctx.signal,
+    push: (event) => ctx.push(event),
+    cancelMessage: REVIEW_MESSAGES.cancelled,
+    busyMessage: REVIEW_MESSAGES.busy,
+    execute: (signal, emit) => executeReview(input, ctx, signal, emit),
+  });
 }
