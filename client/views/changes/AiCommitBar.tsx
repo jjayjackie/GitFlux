@@ -10,7 +10,8 @@
 
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import type { PressableStateCallbackType } from "react-native";
 import { gitErrorFrom } from "../../../shared/errors.ts";
 import { aiCommitContextRpc, aiGenerateCommitSub } from "../../../shared/rpc/ai.ts";
 import type { AiGenerateEvent, AiGenerateProgressPhase, AiResolvedScope } from "../../../shared/rpc/ai.ts";
@@ -438,8 +439,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         />
       )}
 
-      {/* Compact action strip: Scope pill + Generate/Cancel + AI settings */}
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.xs }}>
+      {/* Low-profile AI utility strip docked beneath the primary commit button */}
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
         <View ref={scopeAnchor}>
           <Pressable
             {...scopeHint}
@@ -448,23 +449,21 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
             disabled={running}
             onPress={() => menu.open(scopeAnchor.current, scopeMenuItems)}
             testID="ag-ai-scope"
-            style={({ pressed }) => ({
+            style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
               flexDirection: "row",
               alignItems: "center",
-              gap: 4,
-              height: th.row,
-              paddingHorizontal: th.space.sm,
+              gap: 3,
+              height: th.compact ? 28 : 22,
+              paddingHorizontal: 6,
               borderRadius: th.radius.sm,
-              borderWidth: 1,
-              borderColor: th.c.border,
-              backgroundColor: th.c.surface1,
-              opacity: running ? 0.55 : pressed ? 0.75 : 1,
+              backgroundColor: !running && hovered ? th.hover : th.c.surface1,
+              opacity: running ? 0.55 : pressed ? 0.72 : 1,
             })}
           >
-            <T size={th.small + 1} tone="muted" lines={1}>
+            <T size={th.small} tone="muted" lines={1}>
               {scopePillText}
             </T>
-            <Glyph icon={codicon.chevronDown} size={th.icon - 4} color={th.c.foregroundMuted} />
+            <Glyph icon={codicon.chevronDown} size={th.icon - 5} color={th.c.foregroundMuted} />
           </Pressable>
         </View>
 
@@ -477,8 +476,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
               flexDirection: "row",
               alignItems: "center",
               gap: th.space.xs,
-              height: th.row,
-              paddingLeft: th.space.sm,
+              height: th.compact ? 28 : 22,
+              paddingLeft: 8,
               paddingRight: 2,
               borderRadius: th.radius.sm,
               borderWidth: 1,
@@ -489,7 +488,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
             }}
           >
             <ActivityIndicator size="small" color={th.c.accent} />
-            <T size={th.small + 1} color={th.c.accent} lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
+            <T size={th.small} color={th.c.accent} lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
               {liveModel ? t("commit.ai.phaseWithModel", { phase: tx(`commit.ai.phase.${phase}`), model: liveModel }) : tx(`commit.ai.phase.${phase}`)}
             </T>
             <IconButton
@@ -503,12 +502,14 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         ) : (
           <Button
             small
+            variant="ghost"
             icon="Sparkles"
             label={t("commit.ai.generate")}
             hint={generateHint}
             disabled={!canGenerate}
             reason={disabledReason}
             onPress={startGenerate}
+            style={{ height: th.compact ? 28 : 22, paddingHorizontal: 6 }}
             testID="ag-ai-generate"
           />
         )}
@@ -516,27 +517,29 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         <IconButton
           icon="Settings"
           label={t("commit.ai.settings")}
-          size={th.icon - 2}
+          size={th.icon - 3}
           disabled={running}
           onPress={() => dialogs.open(AiSettingsDialog, { cwd })}
           testID="ag-ai-settings"
         />
       </View>
 
-      {/* Non-destructive AI suggestion card */}
+      {/* Compact single-surface AI suggestion card (bounded height so changed files remain reachable) */}
       {suggestion !== null && (
         <View
           testID="ag-ai-suggestion"
           style={{
-            padding: th.space.sm,
-            gap: th.space.xs,
-            borderRadius: th.radius.md,
+            padding: 8,
+            gap: 6,
+            borderRadius: th.radius.sm,
             borderWidth: 1,
-            borderColor: th.c.accent,
+            borderColor: th.c.border,
+            borderLeftWidth: 2,
+            borderLeftColor: th.c.accent,
             backgroundColor: th.c.surface1,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.xs }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
             <Glyph icon="Sparkles" size={th.icon - 4} color={th.c.accent} />
             <Badge
               text={shortModelLabel(suggestion.provider, suggestion.model)}
@@ -565,25 +568,16 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
             />
           </View>
 
-          <View
-            style={{
-              padding: th.space.sm,
-              borderRadius: th.radius.sm,
-              backgroundColor: th.c.surface0,
-              borderWidth: 1,
-              borderColor: th.c.border,
-              gap: 4,
-            }}
-          >
-            <T weight="600" selectable testID="ag-ai-suggestion-subject">
+          <ScrollView style={{ maxHeight: 112 }} contentContainerStyle={{ gap: 3 }}>
+            <T size={th.small + 1} weight="600" selectable testID="ag-ai-suggestion-subject">
               {suggestion.subject}
             </T>
             {suggestion.body !== "" && (
-              <T size={th.small + 1} tone="muted" selectable testID="ag-ai-suggestion-body">
+              <T size={th.small} tone="muted" selectable testID="ag-ai-suggestion-body">
                 {suggestion.body}
               </T>
             )}
-          </View>
+          </ScrollView>
 
           {isStale && (
             <T size={th.small} tone="warning" testID="ag-ai-suggestion-stale">
@@ -591,9 +585,10 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
             </T>
           )}
 
-          <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs, justifyContent: "flex-end" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, justifyContent: "flex-end" }}>
             <Button
               small
+              variant="ghost"
               icon="RefreshCw"
               label={t("commit.ai.regenerate")}
               disabled={!canGenerate}

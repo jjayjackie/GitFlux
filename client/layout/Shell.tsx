@@ -104,7 +104,17 @@ export function Shell({
   const toolbarRow = (
     <View
       testID="ag-toolbar-row"
-      style={{ flexDirection: "row", alignItems: "flex-start", gap: th.space.xs, minHeight: th.row + 8, paddingVertical: 4, paddingLeft: mode === "narrow" ? 0 : th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: th.space.xs,
+        minHeight: th.row + 14,
+        paddingTop: 6,
+        paddingBottom: mode === "narrow" ? 2 : 6,
+        paddingHorizontal: th.space.md,
+        borderBottomWidth: mode === "narrow" ? 0 : 1,
+        borderColor: th.c.border,
+      }}
     >
       {mode !== "narrow" && (
         <View style={{ minHeight: th.row, justifyContent: "center" }}>
@@ -229,19 +239,18 @@ export function Shell({
       <View style={FILL}>
         <View style={FILL}>
           {toolbarRow}
-          <View style={{ padding: th.space.sm, borderBottomWidth: 1, borderColor: th.c.border }}>
-            <Segmented
-              label={t("shell.viewSwitcher")}
-              value={tab}
-              options={[
-                { value: "changes", label: t("shell.changes") },
-                { value: "graph", label: t("shell.graph") },
-                { value: "branches", label: t("shell.branches") },
-              ]}
-              onChange={(next) => setView({ narrowTab: next })}
-              testID="ag-narrow-tabs"
-            />
-          </View>
+          <Segmented
+            label={t("shell.viewSwitcher")}
+            variant="underline"
+            value={tab}
+            options={[
+              { value: "changes", label: t("shell.changes") },
+              { value: "graph", label: t("shell.graph") },
+              { value: "branches", label: t("shell.branches") },
+            ]}
+            onChange={(next) => setView({ narrowTab: next })}
+            testID="ag-narrow-tabs"
+          />
           <CardArea style={FILL}>
             <View testID={`ag-narrow-${tab}`} style={FILL}>
               {tab === "changes" ? changes : tab === "graph" ? graph : nav}

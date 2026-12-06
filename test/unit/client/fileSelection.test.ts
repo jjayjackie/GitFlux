@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FileChange } from "../../../shared/schemas.ts";
-import { fileSelectionTargets, selectFileRows } from "../../../client/views/files/selection.ts";
+import { fileSelectionTargets, intersectSelectedPaths, selectFileRows } from "../../../client/views/files/selection.ts";
 import { fileKey, fileNodes, folderKey } from "../../../client/views/files/tree.ts";
 
 const makeFiles = (...paths: string[]): FileChange[] => paths.map((path) => ({ path, status: "M" }));
@@ -52,4 +52,24 @@ test("fileSelectionTargets expands folders, deduplicates nested selections and d
     flat.files.map((file) => file.path),
     ["docs/guide.md"],
   );
+});
+
+test("intersectSelectedPaths preserves still-present files across concurrent refreshes and folder compaction", () => {
+  const before = makeFiles("src/a.ts", "src/sub/b.ts", "README.md");
+  const resolved = fileSelectionTargets(fileNodes(before, "tree"), new Set([folderKey("src"), fileKey("README.md")]));
+  const previousPaths = resolved.files.map((file) => file.path);
+
+  // Concurrent refresh removes src/a.ts (which would compact folder "src" into "src/sub" in tree mode).
+  const after = makeFiles("src/sub/b.ts", "README.md");
+  const fromFolder = intersectSelectedPaths(previousPaths, after, folderKey("src"));
+  assert.ok(fromFolder !== null);
+  assert.deepEqual([...fromFolder.keys], [fileKey("src/sub/b.ts"), fileKey("README.md")]);
+  assert.equal(fromFolder.anchor, fileKey("src/sub/b.ts"));
+
+  const keepAnchor = intersectSelectedPaths(previousPaths, after, fileKey("README.md"));
+  assert.ok(keepAnchor !== null);
+  assert.equal(keepAnchor.anchor, fileKey("README.md"));
+
+  assert.equal(intersectSelectedPaths(["missing.ts"], after, fileKey("missing.ts")), null);
+  assert.equal(intersectSelectedPaths([], after, fileKey("README.md")), null);
 });

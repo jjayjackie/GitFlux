@@ -1,26 +1,35 @@
-// The toolbar measures its width to decide whether to show labels and give its actions a second row.
+// Responsive measurements for the VS Code-style repository header toolbar:
+//   [repo] name   [branch*] [↻ 0↓ 3↑] [⋯]
+// Stays on a single clean row across desktop and sidebar widths; only ultra-narrow containers (< 240px) wrap onto
+// two compact rows so branch, sync and "⋯" remain reachable without clipping.
 
-/** The toolbar's sync actions, in the order they are drawn. */
-export const TOOLBAR_ACTIONS = ["fetch", "pull", "push", "sync"] as const;
-export type ToolbarAction = (typeof TOOLBAR_ACTIONS)[number];
-
-/** The widths (pixels) from which each arrangement fits, the repository and branch keeping room of their own. */
+/** Width thresholds (pixels) for progressive toolbar relaxation. */
 export const TOOLBAR_BREAKPOINTS = {
-  /** Every action with its label. */
-  labels: 640,
-  /** Repository and actions fit side by side. */
-  singleRow: 400,
+  /** Show the running operation's words beside the busy spinner. */
+  busyLabel: 520,
+  /** Give the branch switcher unconstrained horizontal room before ellipsis. */
+  branchWide: 480,
+  /** Medium sidebar: roomier branch pill than tight narrow sidebars. */
+  branchMedium: 340,
+  /** Minimum width where repository identity and right-side actions stay on one row. */
+  singleRow: 256,
 } as const;
 
 export interface ToolbarLayout {
-  /** Draw the actions' labels beside their icons. */
-  labels: boolean;
-  /** The actions drawn in the toolbar. */
-  inline: readonly ToolbarAction[];
+  /** Draw the running operation's text label beside the spinner. */
+  busyLabel: boolean;
+  /** Maximum width for the branch switcher button before ellipsis, or null when unconstrained. */
+  branchMaxWidth: number | null;
+  /** Fall back to two compact rows below `singleRow` (and before the first measurement). */
   stacked: boolean;
 }
 
-/** Default to a stack until the toolbar has been measured. */
+/** Monotonic responsive layout for the repository header toolbar. */
 export function toolbarLayout(width: number): ToolbarLayout {
-  return { labels: width >= TOOLBAR_BREAKPOINTS.labels, inline: TOOLBAR_ACTIONS, stacked: !(width >= TOOLBAR_BREAKPOINTS.singleRow) };
+  const safe = Number.isFinite(width) && width > 0 ? width : 0;
+  return {
+    busyLabel: safe >= TOOLBAR_BREAKPOINTS.busyLabel,
+    branchMaxWidth: safe >= TOOLBAR_BREAKPOINTS.branchWide ? null : safe >= TOOLBAR_BREAKPOINTS.branchMedium ? 148 : 96,
+    stacked: safe < TOOLBAR_BREAKPOINTS.singleRow,
+  };
 }

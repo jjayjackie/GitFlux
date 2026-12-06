@@ -1,5 +1,6 @@
 import type { FileChange } from "../../../shared/schemas.ts";
 import type { PressMode } from "../../ui/pressMode.ts";
+import { fileKey } from "./tree.ts";
 import type { FileNode } from "./tree.ts";
 
 export interface FileSelection {
@@ -45,4 +46,21 @@ export function fileSelectionTargets(nodes: readonly FileNode[], selected: Reado
   }
   visit(nodes, false);
   return { keys, files: [...files.values()] };
+}
+
+/**
+ * Intersects previously resolved file paths with the latest file list to build concrete file keys across
+ * "tree" ↔ "list" toggles without losing selected folder contents when a concurrent refresh compacts folders.
+ */
+export function intersectSelectedPaths(
+  previousPaths: readonly string[],
+  currentFiles: readonly Pick<FileChange, "path">[],
+  anchor: string,
+): FileSelection | null {
+  if (previousPaths.length === 0 || currentFiles.length === 0) return null;
+  const available = new Set(currentFiles.map((file) => file.path));
+  const kept = previousPaths.filter((path) => available.has(path));
+  if (kept.length === 0) return null;
+  const keys = new Set(kept.map((path) => fileKey(path)));
+  return { keys, anchor: keys.has(anchor) ? anchor : fileKey(kept[0]) };
 }

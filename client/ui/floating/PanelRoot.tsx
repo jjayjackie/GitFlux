@@ -10,10 +10,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { Pressable, ScrollView, View } from "react-native";
-import type { StyleProp, ViewStyle } from "react-native";
+import type { PressableStateCallbackType, StyleProp, ViewStyle } from "react-native";
 import { useT } from "../../i18n/messages.ts";
 import { formatChord } from "../../shortcuts.ts";
-import { bindBackdropContextMenu, focusElement, isMac, isWeb, onWindowKeyDown, suppressContextMenu } from "../../web.ts";
+import { bindBackdropContextMenu, focusElement, isMac, isWeb, onWindowKeyDown, scrollElementIntoView, suppressContextMenu } from "../../web.ts";
 import * as codicon from "../codicons.ts";
 import { Glyph } from "../Glyph.tsx";
 import { T } from "../Text.tsx";
@@ -42,13 +42,18 @@ interface Menu {
   id: number;
   place: Place;
   items: MenuItem[];
+  trigger: View | null;
+}
+
+interface MenuFrame {
+  title?: string;
+  items: MenuItem[];
+  parentIndex?: number;
 }
 
 const ROOM = 160; // the least height a card is put in
 const EDGE = 4; // what floating things keep clear of the panel's edges
-const MENU_WIDTH = 280; // the widest a menu is; narrower panels get a narrower one
-// The corners and shadow of Paseo's own hover cards (workspace-hover-card.tsx), so that a card stands off what it covers.
-const LIFTED = { shadowColor: "#000", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 8, elevation: 8 } as const;
+const MENU_WIDTH = 256; // the widest a menu is; narrower panels get a narrower one
 const FILL = { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } as const;
 
 /**
@@ -108,7 +113,8 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
       unhint: () => setHint(null),
       menu: (anchor, items) => {
         setHint(null);
-        locate(anchor, (place) => show({ id: ++menuSeq.current, place, items }));
+        const trigger = isPoint(anchor) ? null : anchor;
+        locate(anchor, (place) => show({ id: ++menuSeq.current, place, items, trigger }));
       },
       closeMenu: () => show((current) => (current && "items" in current ? null : current)),
       // A card does not take the place of an open menu, and only a pinned card stays when the pointer leaves it.
@@ -132,9 +138,11 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
     };
   }, []);
 
-  const closeMenu = () => {
+  const closeMenu = (restoreFocus = true) => {
+    const trigger = shown && "items" in shown ? shown.trigger : null;
     show(null);
-    focusElement(root.current); // the keyboard goes back to the panel, where its shortcuts are
+    if (!restoreFocus) return;
+    if (!focusElement(trigger)) focusElement(root.current); // return focus to trigger when still attached, else panel root
   };
   const box = { position: "absolute", borderWidth: 1, borderColor: th.c.border } as const;
   const fromRight = (at: Place) => ({ right: Math.max(EDGE, at.panel.width - at.x - at.width) });
@@ -156,7 +164,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
                 onCard.current = false;
                 floating.uncard();
               }}
-              style={[box, LIFTED, { left: 8, right: 8, borderRadius: th.radius.lg, backgroundColor: th.c.surface1 }, shown.at]}
+              style={[box, th.shadow, { left: 8, right: 8, borderRadius: th.radius.lg, backgroundColor: th.c.surface1 }, shown.at]}
             >
               <ScrollView style={{ maxHeight: Math.max(ROOM / 2, shown.room) }} contentContainerStyle={{ padding: 10 }}>
                 {shown.card}
@@ -167,7 +175,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
         {shown && "items" in shown && (
           <>
             {/* Anything outside the menu closes it; right-clicking another row smoothly switches the menu to it. */}
-            <FloatingBackdrop rootRef={root} onDismiss={closeMenu} />
+            <FloatingBackdrop rootRef={root} onDismiss={() => closeMenu(true)} />
             <MenuSurface key={shown.id} place={shown.place} items={shown.items} onClose={closeMenu} />
           </>
         )}
@@ -200,45 +208,67 @@ function FloatingBackdrop({ rootRef, onDismiss }: { rootRef: RefObject<View | nu
 
 /** A menu's height before it is drawn: rows, separators, the lines that say why an entry is disabled. */
 function estimate(items: MenuItem[], th: Theme, back: boolean) {
-  let height = 8 + (back ? th.row + 4 : 0);
+  let height = 10 + (back ? th.row + 11 : 0);
   for (const item of items) height += isSeparator(item) ? 9 : th.row + 4 + (item.disabled && item.reason ? th.small + 4 : 0);
   return height;
 }
 
 const enabled = (item: MenuItem): item is MenuAction => !isSeparator(item) && !item.disabled;
 
-function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[]; onClose: () => void }) {
+function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[]; onClose: (restoreFocus?: boolean) => void }) {
   const th = useTheme();
   const { t } = useT();
   const surfaceRef = useRef<View>(null);
+  const backRef = useRef<View>(null);
+  const rowRefs = useRef(new Map<number, View>());
+  const pendingFocus = useRef<"none" | "scroll" | "focus">("none");
   useEffect(() => suppressContextMenu(surfaceRef.current), []);
-  // Submenus open in place of their parent; Back (or ArrowLeft, or Escape) returns to it.
-  const [stack, setStack] = useState<MenuItem[][]>([items]);
+  // Submenus open in place of their parent with the parent label as header; Back (or ArrowLeft, or Escape) returns to it.
+  const [stack, setStack] = useState<MenuFrame[]>([{ items }]);
   const [active, setActive] = useState<number | null>(null);
-  const current = stack[stack.length - 1];
+  const frame = stack[stack.length - 1];
+  const current = frame.items;
   const nested = stack.length > 1;
   const mac = isMac();
-  const width = Math.max(120, Math.min(MENU_WIDTH, place.panel.width - 2 * EDGE));
+  const width = Math.max(140, Math.min(MENU_WIDTH, place.panel.width - 2 * EDGE));
   const needs = estimate(current, th, nested);
   const height = Math.min(needs, place.panel.height - 2 * EDGE);
   // A menu opened from a button lines up with its right edge; one opened at a point starts there. Either way it stays inside.
   const wanted = place.width === 0 ? place.x : place.x + place.width - width;
   const left = Math.min(Math.max(EDGE, wanted), place.panel.width - width - EDGE);
 
-  const choose = (item: MenuAction) => {
+  useEffect(() => {
+    const mode = pendingFocus.current;
+    if (mode === "none") return;
+    pendingFocus.current = "none";
+    const node = active !== null ? rowRefs.current.get(active) : nested ? backRef.current : null;
+    if (!node) return;
+    scrollElementIntoView(node);
+    if (mode === "focus") focusElement(node);
+  }, [active, nested, stack.length]);
+
+  const choose = (item: MenuAction, index: number, fromKeyboard = false) => {
     if (item.disabled) return;
     if (item.submenu) {
-      setStack([...stack, item.submenu]);
-      setActive(null);
+      rowRefs.current.clear();
+      const first = fromKeyboard ? item.submenu.findIndex(enabled) : -1;
+      pendingFocus.current = fromKeyboard ? "focus" : "none";
+      setStack([...stack, { title: item.label, items: item.submenu, parentIndex: index }]);
+      setActive(first === -1 ? null : first);
       return;
     }
-    onClose();
+    onClose(true);
     item.onPress?.();
   };
-  const back = () => {
-    if (!nested) return onClose();
+  const back = (fromKeyboard = false) => {
+    if (!nested) return onClose(true);
+    rowRefs.current.clear();
+    const parent = stack[stack.length - 2];
+    const restore = frame.parentIndex;
+    const nextActive = restore !== undefined && restore < parent.items.length && enabled(parent.items[restore]) ? restore : null;
+    pendingFocus.current = fromKeyboard ? "focus" : nextActive !== null ? "scroll" : "none";
     setStack(stack.slice(0, -1));
-    setActive(null);
+    setActive(nextActive);
   };
 
   // The keyboard, on the web: arrows move, Enter or Space chooses, ArrowRight opens a submenu, ArrowLeft and Escape go back.
@@ -253,6 +283,7 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
           if (indexes.length === 0) return;
           const at = active === null ? -1 : indexes.indexOf(active);
           const next = at === -1 ? (delta > 0 ? 0 : indexes.length - 1) : (at + delta + indexes.length) % indexes.length;
+          pendingFocus.current = "focus";
           setActive(indexes[next]);
         };
         const item = active === null ? undefined : current[active];
@@ -265,20 +296,21 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
             return true;
           case "Enter":
           case " ":
-            if (item && enabled(item)) choose(item);
+            if (active !== null && item && enabled(item)) choose(item, active, true);
+            else if (stack.length > 1 && !current.some(enabled)) back(true);
             return true;
           case "ArrowRight":
-            if (item && enabled(item) && item.submenu) choose(item);
+            if (active !== null && item && enabled(item) && item.submenu) choose(item, active, true);
             return true;
           case "ArrowLeft":
-            back();
+            back(true);
             return true;
           case "Escape":
-            if (stack.length > 1) back();
-            else onClose();
+            if (stack.length > 1) back(true);
+            else onClose(true);
             return true;
           case "Tab":
-            onClose();
+            onClose(false);
             return false;
           default:
             return false;
@@ -294,28 +326,59 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
       accessibilityRole="menu"
       testID="ag-menu"
       style={[
-        { position: "absolute", width, left, maxHeight: place.panel.height - 2 * EDGE, borderWidth: 1, borderColor: th.c.border, borderRadius: th.radius.md, backgroundColor: th.c.surface1, paddingVertical: 4 },
-        LIFTED,
+        { position: "absolute", width, left, maxHeight: place.panel.height - 2 * EDGE, borderWidth: 1, borderColor: th.c.border, borderRadius: th.radius.md, backgroundColor: th.c.surface1, paddingVertical: 5 },
+        th.shadow,
         vertical(place, height),
       ]}
     >
-      <ScrollView style={{ maxHeight: height - 8 }} keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ maxHeight: height - 10 }} keyboardShouldPersistTaps="handled">
         {nested && (
-          <Pressable
-            accessibilityRole="menuitem"
-            accessibilityLabel={t("common.submenuBack")}
-            onPress={back}
-            style={({ pressed }) => ({ height: th.row + 4, flexDirection: "row", alignItems: "center", gap: th.space.sm, paddingHorizontal: 10, backgroundColor: pressed ? th.c.surface2 : undefined })}
-          >
-            <Glyph icon="ChevronLeft" size={th.icon - 2} />
-            <T tone="muted">{t("common.back")}</T>
-          </Pressable>
+          <>
+            <Pressable
+              ref={backRef}
+              accessibilityRole="menuitem"
+              accessibilityLabel={t("common.submenuBack")}
+              testID="ag-menu-back"
+              onPress={() => back(false)}
+              style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
+                height: th.row + 4,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: th.space.sm,
+                marginHorizontal: 4,
+                paddingHorizontal: 8,
+                borderRadius: th.radius.sm,
+                backgroundColor: pressed ? th.c.surface2 : hovered ? th.hover : undefined,
+              })}
+            >
+              <Glyph icon="ChevronLeft" size={th.icon - 2} color={th.c.foregroundMuted} />
+              <T size={th.small + 1} weight="600" tone="muted" lines={1} style={{ flex: 1, minWidth: 0 }}>
+                {frame.title ?? t("common.back")}
+              </T>
+            </Pressable>
+            <View style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />
+          </>
         )}
         {current.map((item, index) =>
           isSeparator(item) ? (
             <View key={item.id} style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />
           ) : (
-            <MenuRow key={item.id} item={item} active={index === active} marks={marks} mac={mac} onHover={() => setActive(index)} onPress={() => choose(item)} />
+            <MenuRow
+              key={item.id}
+              item={item}
+              active={index === active}
+              marks={marks}
+              mac={mac}
+              setNode={(node) => {
+                if (node) rowRefs.current.set(index, node);
+                else rowRefs.current.delete(index);
+              }}
+              onHover={() => {
+                pendingFocus.current = "none";
+                setActive(index);
+              }}
+              onPress={() => choose(item, index, false)}
+            />
           ),
         )}
       </ScrollView>
@@ -323,11 +386,28 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
   );
 }
 
-function MenuRow({ item, active, marks, mac, onHover, onPress }: { item: MenuAction; active: boolean; marks: boolean; mac: boolean; onHover: () => void; onPress: () => void }) {
+function MenuRow({
+  item,
+  active,
+  marks,
+  mac,
+  setNode,
+  onHover,
+  onPress,
+}: {
+  item: MenuAction;
+  active: boolean;
+  marks: boolean;
+  mac: boolean;
+  setNode: (node: View | null) => void;
+  onHover: () => void;
+  onPress: () => void;
+}) {
   const th = useTheme();
   const color = item.danger ? th.c.statusDanger : th.c.foreground;
   return (
     <Pressable
+      ref={setNode}
       accessibilityRole="menuitem"
       accessibilityLabel={item.label}
       accessibilityHint={item.disabled && item.reason ? item.reason : undefined}
@@ -340,8 +420,10 @@ function MenuRow({ item, active, marks, mac, onHover, onPress }: { item: MenuAct
       style={({ pressed }) => ({
         minHeight: th.row + 4,
         justifyContent: "center",
-        paddingHorizontal: 10,
+        marginHorizontal: 4,
+        paddingHorizontal: 8,
         paddingVertical: 2,
+        borderRadius: th.radius.sm,
         opacity: item.disabled ? 0.5 : 1,
         backgroundColor: pressed && !item.disabled ? th.c.surface2 : active ? th.hover : undefined,
       })}
@@ -360,7 +442,7 @@ function MenuRow({ item, active, marks, mac, onHover, onPress }: { item: MenuAct
             {formatChord(item.shortcut, mac)}
           </T>
         )}
-        {item.submenu && <Glyph icon={codicon.chevronRight} size={th.icon - 2} />}
+        {item.submenu && <Glyph icon={codicon.chevronRight} size={th.icon - 2} color={th.c.foregroundMuted} />}
       </View>
       {item.disabled && item.reason ? (
         <T size={th.small} tone="muted" lines={2} style={{ paddingLeft: marks ? th.icon + th.space.sm : 0 }}>

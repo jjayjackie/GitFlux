@@ -313,7 +313,7 @@ function FileRow({
         <T lines={1} style={[{ flexShrink: 1, minWidth: 0 }, file.status === "D" ? { textDecorationLine: "line-through" } : null]}>
           {node.name}
         </T>
-        <T size={th.small} tone="muted" lines={1} style={{ flex: 1, flexShrink: 1000, minWidth: 0 }}>
+        <T size={th.small} tone="muted" lines={1} style={{ flex: 1, flexShrink: 1000, minWidth: 0, marginLeft: after ? 2 : 0 }}>
           {after}
         </T>
         {counts && (
