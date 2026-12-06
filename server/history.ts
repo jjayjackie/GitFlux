@@ -21,6 +21,7 @@ import {
   historyLogRpc,
   historyShowRpc,
   isFilterEmpty,
+  type CompareMode,
   type FileCommit,
   type FileHistory,
   type logFilterSchema,
@@ -38,7 +39,7 @@ import { baseOf } from "./repo.ts";
 export function register(server: Registrar, deps: ServerDeps): void {
   handle(server, deps, historyLogRpc, { kind: "read" }, (input, ctx) => log(ctx, input.scope, input.limit, input.skip, input.filter));
   handle(server, deps, historyShowRpc, { kind: "read" }, (input, ctx) => show(ctx, input.hash));
-  handle(server, deps, historyCompareRpc, { kind: "read" }, (input, ctx) => compare(ctx, input.from, input.to));
+  handle(server, deps, historyCompareRpc, { kind: "read" }, (input, ctx) => compare(ctx, input.from, input.to, input.mode));
   handle(server, deps, historyFileRpc, { kind: "read" }, (input, ctx) => fileHistory(ctx, input));
   handle(server, deps, historyBlameRpc, { kind: "read" }, (input, ctx) => blame(ctx, input.path, input.rev));
 }
@@ -363,14 +364,30 @@ async function show(ctx: HandlerContext, hash: string): Promise<CommitDetail> {
 
 // --- two revisions compared -------------------------------------------------------------------------
 
-async function compare(ctx: HandlerContext, fromRevision: string, toRevision: string) {
+async function resolveMergeBase(ctx: HandlerContext, from: string, to: string): Promise<string | undefined> {
+  const hash = (await ctx.read(["merge-base", "--end-of-options", from, to], [1])).trim();
+  return /^[0-9a-f]{40,64}$/i.test(hash) ? hash : undefined;
+}
+
+async function compare(ctx: HandlerContext, fromRevision: string, toRevision: string, mode: CompareMode = "direct") {
   const [from, to] = await Promise.all([assertRevision(ctx.cwd, fromRevision), assertRevision(ctx.cwd, toRevision)]);
+  const base = mode === "merge-base" ? await resolveMergeBase(ctx, from, to) : undefined;
+  const diffFrom = base ?? from;
   const [changed, counts] = await Promise.all([
-    changedFiles(ctx, ["diff", "--find-renames", "--end-of-options", from, to, "--"]),
+    changedFiles(ctx, ["diff", "--find-renames", "--end-of-options", diffFrom, to, "--"]),
     ctx.read(["rev-list", "--left-right", "--count", "--end-of-options", `${from}...${to}`, "--"]),
   ]);
   const [behind = "0", ahead = "0"] = counts.trim().split(/\s+/);
-  return { files: changed.files, truncated: changed.truncated, ahead: Number(ahead) || 0, behind: Number(behind) || 0, from, to };
+  return {
+    files: changed.files,
+    truncated: changed.truncated,
+    ahead: Number(ahead) || 0,
+    behind: Number(behind) || 0,
+    from,
+    to,
+    mode,
+    ...(base ? { base } : {}),
+  };
 }
 
 // --- one file's history ---------------------------------------------------------------------------------

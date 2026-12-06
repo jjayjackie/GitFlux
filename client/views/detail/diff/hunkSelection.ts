@@ -150,3 +150,25 @@ export function describeSelected(selection: LineSelection, hunks: readonly Hunk[
 export function describeHunk(hunk: Hunk): string[] {
   return hunk.lines.filter(isChange).map((line) => `${line.kind === "add" ? "+" : "-"}${line.text}`);
 }
+
+export type DiffLineKey = `add:${number}` | `delete:${number}`;
+
+/** Stable key matching a split/unified diff row's changed line to its entry in `git.changes.hunks`. */
+export function diffLineKey(kind: "add" | "delete", line: number): DiffLineKey {
+  return `${kind}:${line}`;
+}
+
+/** Indexes every added and deleted line in `hunks` by `(kind, lineNumber)` for direct staging inside split/unified diffs. */
+export function indexHunkLines(hunks: readonly Hunk[]): ReadonlyMap<DiffLineKey, { hunk: Hunk; index: number }> {
+  const index = new Map<DiffLineKey, { hunk: Hunk; index: number }>();
+  for (const hunk of hunks) {
+    hunk.lines.forEach((line, lineIndex) => {
+      if (line.kind === "add" && line.newLine !== undefined) {
+        index.set(diffLineKey("add", line.newLine), { hunk, index: lineIndex });
+      } else if (line.kind === "delete" && line.oldLine !== undefined) {
+        index.set(diffLineKey("delete", line.oldLine), { hunk, index: lineIndex });
+      }
+    });
+  }
+  return index;
+}

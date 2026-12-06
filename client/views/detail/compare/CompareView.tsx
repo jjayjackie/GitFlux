@@ -3,19 +3,23 @@
 // over the selected file's diff (`{ kind: "compare", from, to }`). Opened from the graph (two commits selected,
 // "Compare with HEAD", the rows of changes to pull or push) and from the navigation.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { View } from "react-native";
 import { COMMIT_FILES_MAX } from "../../../../shared/limits.ts";
 import { historyCompareRpc } from "../../../../shared/rpc/history.ts";
+import type { CompareMode } from "../../../../shared/rpc/history.ts";
 import type { FileChange } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
 import { buildFileSiblings } from "../../../state/diffTabStore.ts";
+import { useReviewedFiles } from "../../../state/reviewed.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
+import { Badge } from "../../../ui/Badge.tsx";
 import { EmptyState } from "../../../ui/EmptyState.tsx";
 import { ErrorNotice } from "../../../ui/ErrorNotice.tsx";
 import { IconButton } from "../../../ui/IconButton.tsx";
+import { Segmented } from "../../../ui/Segmented.tsx";
 import { Spinner } from "../../../ui/Spinner.tsx";
 import { SplitPane } from "../../../ui/SplitPane.tsx";
 import { T } from "../../../ui/Text.tsx";
@@ -26,30 +30,61 @@ import { useFileMenu } from "../commit/fileMenu.ts";
 import { useSplitSize } from "../commit/split.ts";
 import { FileDiffView } from "../diff/FileDiffView.tsx";
 
-export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: string }) {
+const EMPTY_FILES: readonly FileChange[] = [];
+
+export function CompareView({ cwd, from, to, mode = "direct" }: { cwd: string; from: string; to: string; mode?: CompareMode }) {
   const th = useTheme();
   const { t } = useT();
   const [, setDetail] = useDetail();
   const { diffPlacement, viewerTarget, openFileDiff } = useOpenViewer();
-  const comparison = useGitQuery(historyCompareRpc, { cwd, from, to });
+  const comparison = useGitQuery(historyCompareRpc, { cwd, from, to, mode });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [filesSize, setFilesSize] = useSplitSize("detail.compareFiles");
   const data = comparison.data;
-  const fileMenu = useFileMenu(cwd, data?.to ?? to);
+  const effectiveFrom = data?.base ?? data?.from ?? from;
+  const effectiveTo = data?.to ?? to;
+  const compareSource = useMemo(() => ({ kind: "compare" as const, from: effectiveFrom, to: effectiveTo }), [effectiveFrom, effectiveTo]);
+  const review = useReviewedFiles(cwd, compareSource, data?.files ?? EMPTY_FILES);
+  const fileMenu = useFileMenu(cwd, effectiveTo);
 
   const header = (
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.sm, paddingHorizontal: th.space.md, paddingVertical: th.space.xs, borderBottomWidth: 1, borderColor: th.c.border }}>
       <T mono size={th.small + 1} selectable testID="ag-compare-from">
         {shortHash(from)}
       </T>
-      <IconButton icon="ArrowLeftRight" label={t("detail.comparePane.swap")} onPress={() => setDetail({ kind: "compare", from: to, to: from }, { replace: true })} testID="ag-compare-swap" />
+      <IconButton icon="ArrowLeftRight" label={t("detail.comparePane.swap")} onPress={() => setDetail({ kind: "compare", from: to, to: from, mode }, { replace: true })} testID="ag-compare-swap" />
       <T mono size={th.small + 1} selectable testID="ag-compare-to">
         {shortHash(to)}
       </T>
+      <Segmented<CompareMode>
+        label={t("detail.comparePane.mode")}
+        value={mode}
+        options={[
+          { value: "merge-base", label: t("detail.comparePane.modeMergeBase"), hint: t("detail.comparePane.modeMergeBaseHint") },
+          { value: "direct", label: t("detail.comparePane.modeDirect"), hint: t("detail.comparePane.modeDirectHint") },
+        ]}
+        onChange={(next) => setDetail({ kind: "compare", from, to, mode: next }, { replace: true })}
+        testID="ag-compare-mode"
+      />
+      {data && mode === "merge-base" && data.base && (
+        <Badge text={t("detail.comparePane.baseAt", { hash: shortHash(data.base) })} tone="muted" testID="ag-compare-base" />
+      )}
       {data && (
         <T size={th.small} tone="muted" style={{ flex: 1, minWidth: 120 }} testID="ag-compare-counts">
           {t("detail.comparePane.counts", { ahead: t("detail.comparePane.ahead", { count: data.ahead, name: shortHash(to) }), behind: t("detail.comparePane.behind", { count: data.behind, name: shortHash(from) }) })}
         </T>
+      )}
+      {data && data.files.length > 0 && (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs }}>
+          <Badge
+            text={t("diff.reviewProgress", { reviewed: review.reviewedCount, total: data.files.length })}
+            tone={review.reviewedCount === data.files.length ? "success" : "muted"}
+            testID="ag-compare-reviewed"
+          />
+          {review.reviewedCount > 0 && (
+            <IconButton icon="X" label={t("diff.clearReviewed")} onPress={review.clear} testID="ag-compare-reviewed-clear" />
+          )}
+        </View>
       )}
     </View>
   );
@@ -75,8 +110,8 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
     viewerTarget?.kind === "file" &&
     viewerTarget.cwd === cwd &&
     viewerTarget.source.kind === "compare" &&
-    viewerTarget.source.from === data.from &&
-    viewerTarget.source.to === data.to
+    viewerTarget.source.from === effectiveFrom &&
+    viewerTarget.source.to === effectiveTo
       ? viewerTarget.file.path
       : null;
   const selected = workspaceMode
@@ -85,8 +120,7 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
   const openCompareFile = (file: FileChange) => {
     setSelectedPath(file.path);
     if (workspaceMode) {
-      const source = { kind: "compare", from: data.from, to: data.to } as const;
-      openFileDiff(cwd, source, file, buildFileSiblings(cwd, source, data.files, file.path));
+      openFileDiff(cwd, compareSource, file, buildFileSiblings(cwd, compareSource, data.files, file.path));
     }
   };
   const list = (
@@ -114,9 +148,10 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
         </T>
       )}
       <FileTree
-        treeId={`compare-${data.from}-${data.to}`}
+        treeId={`compare-${effectiveFrom}-${effectiveTo}`}
         files={data.files}
         selectedPath={selected?.path ?? null}
+        reviewedPaths={review.reviewedPaths}
         onOpen={openCompareFile}
         fileMenu={fileMenu}
         empty={<EmptyState compact title={t("detail.comparePane.noDifference")} />}
@@ -135,7 +170,7 @@ export function CompareView({ cwd, from, to }: { cwd: string; from: string; to: 
           first={list}
           second={
             selected ? (
-              <FileDiffView key={selected.path} embedded cwd={cwd} source={{ kind: "compare", from: data.from, to: data.to }} file={selected} />
+              <FileDiffView key={selected.path} embedded cwd={cwd} source={compareSource} file={selected} />
             ) : (
               <EmptyState compact title={t("detail.comparePane.selectFile")} />
             )

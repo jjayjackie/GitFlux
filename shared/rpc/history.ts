@@ -71,14 +71,24 @@ export const historyShowRpc = defineRpc({
   output: commitDetailSchema,
 });
 
+/** How two revisions are compared: direct tree diff (`A..B`) or PR-style from common ancestor (`merge-base(A, B)..B`). */
+export const compareModeSchema = z.enum(["direct", "merge-base"]);
+export type CompareMode = z.infer<typeof compareModeSchema>;
+
 /**
- * Two revisions compared. `files`: what differs between their trees (`git diff from to`), at most COMMIT_FILES_MAX
- * (`truncated` past it); open one with the diff source `{ kind: "compare", from, to }`. `ahead`: commits in `to` that
- * `from` lacks; `behind`: commits in `from` that `to` lacks. `from` and `to` come back resolved to commits.
+ * Two revisions compared. `files`: what differs between their trees (`git diff from to`, or `git diff merge-base to`
+ * when `mode === "merge-base"`), at most COMMIT_FILES_MAX (`truncated` past it); open one with the diff source
+ * `{ kind: "compare", from: base ?? from, to }`. `ahead`: commits in `to` that `from` lacks; `behind`: commits in
+ * `from` that `to` lacks. `from`, `to` and optional `base` come back resolved to commits.
  */
 export const historyCompareRpc = defineRpc({
   name: "git.history.compare",
-  input: z.object({ cwd: cwdSchema, from: revisionSchema, to: revisionSchema }),
+  input: z.object({
+    cwd: cwdSchema,
+    from: revisionSchema,
+    to: revisionSchema,
+    mode: compareModeSchema.default("direct"),
+  }),
   output: z.object({
     files: z.array(fileSchema),
     truncated: z.boolean(),
@@ -86,6 +96,8 @@ export const historyCompareRpc = defineRpc({
     behind: countSchema,
     from: hashSchema,
     to: hashSchema,
+    mode: compareModeSchema.optional(),
+    base: hashSchema.optional(),
   }),
 });
 export type Comparison = z.infer<typeof historyCompareRpc.output>;

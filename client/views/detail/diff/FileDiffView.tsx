@@ -6,10 +6,10 @@
 // Adapted from upstream's paseo-source-control: client/Diff.tsx (Diff, compared) onto git.diff.file, the kit, the host's view
 // preferences and the translations. Words follow VS Code's where it has them.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import { gitErrorFrom } from "../../../../shared/errors.ts";
-import { changesDiscardRpc, changesStageRpc, changesUnstageRpc } from "../../../../shared/rpc/changes.ts";
+import { changesApplyHunksRpc, changesDiscardRpc, changesHunksRpc, changesStageRpc, changesUnstageRpc } from "../../../../shared/rpc/changes.ts";
 import { diffFileRpc } from "../../../../shared/rpc/diff.ts";
 import type { FileDiff } from "../../../../shared/rpc/diff.ts";
 import { repoStatusRpc } from "../../../../shared/rpc/repo.ts";
@@ -18,6 +18,7 @@ import { useT } from "../../../i18n/messages.ts";
 import type { Translate } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
 import { usePrefs } from "../../../state/prefs.ts";
+import { useFileReviewed } from "../../../state/reviewed.ts";
 import { useGitMutation, useGitQuery } from "../../../state/rpc.ts";
 import { useCommand, useDetail } from "../../../state/selection.ts";
 import { useViewExtra } from "../../../state/view.ts";
@@ -37,13 +38,27 @@ import {
   separator,
   T,
   useDialogs,
+  useErrorToast,
   useOpenFile,
   useTheme,
   useToast,
 } from "../../../ui/index.ts";
 import type { MenuItem, SegmentedOption } from "../../../ui/index.ts";
 import { DiffBody } from "./DiffBody.tsx";
-import type { DiffNavigator, Found } from "./DiffBody.tsx";
+import type { DiffLinePicker, DiffNavigator, Found } from "./DiffBody.tsx";
+import {
+  countSelected,
+  describeSelected,
+  diffLineKey,
+  indexHunkLines,
+  isSelected,
+  NO_SELECTION,
+  prune,
+  selectRange,
+  toggleLine,
+  toRequest,
+} from "./hunkSelection.ts";
+import type { LinePoint, LineSelection } from "./hunkSelection.ts";
 import { HunkView } from "./HunkView.tsx";
 
 export interface FileDiffViewProps {
@@ -115,20 +130,117 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
 
   const fixed = !working; // commits never change; the working tree keeps changing
   const fileId = JSON.stringify([cwd, source, activeFile.path, activeFile.status, activeFile.from ?? null]);
+  const staged = source.kind === "staged";
   const query = useGitQuery(
     diffFileRpc,
     hunks || gone || waitingStatus || statusFailed ? null : { cwd, source, file: activeFile, highlight: prefs.syntaxHighlight, whitespace: prefs.diffWhitespace },
     { staleTime: fixed ? Infinity : 2_500, refetchInterval: false, keepPrevious: true },
   );
+  // Read git's exact hunks alongside split/unified working diffs so lines can be staged directly via the gutter.
+  const hunksQuery = useGitQuery(
+    changesHunksRpc,
+    working && !hunks && !gone && !waitingStatus && !statusFailed ? { cwd, file: activeFile, staged } : null,
+    { staleTime: 2_500, refetchInterval: false, keepPrevious: true },
+  );
   // Refresh working diffs in step with the shared repoStatus poll instead of running a separate blind timer.
   const lastStatusTick = useRef(status.dataUpdatedAt);
   const refetchDiff = query.refetch;
+  const refetchHunks = hunksQuery.refetch;
   useEffect(() => {
     if (!working || hunks || gone || status.dataUpdatedAt === 0) return;
     if (lastStatusTick.current === status.dataUpdatedAt) return;
     lastStatusTick.current = status.dataUpdatedAt;
     void refetchDiff();
-  }, [working, hunks, gone, status.dataUpdatedAt, refetchDiff]);
+    void refetchHunks();
+  }, [working, hunks, gone, status.dataUpdatedAt, refetchDiff, refetchHunks]);
+
+  const toast = useToast();
+  const toastError = useErrorToast();
+  const dialogs = useDialogs();
+  const hunkList = useMemo(() => (working && !hunksQuery.data?.binary ? (hunksQuery.data?.hunks ?? []) : []), [working, hunksQuery.data]);
+  const lineIndex = useMemo(() => indexHunkLines(hunkList), [hunkList]);
+  const [chosen, setChosen] = useState<LineSelection>(NO_SELECTION);
+  const anchor = useRef<LinePoint | null>(null);
+  useEffect(() => {
+    setChosen(NO_SELECTION);
+    anchor.current = null;
+  }, [fileId, hunks]);
+  const lineSelection = useMemo(() => prune(chosen, hunkList), [chosen, hunkList]);
+  const selectedLineCount = useMemo(() => countSelected(lineSelection), [lineSelection]);
+  const selectedRequest = useMemo(() => toRequest(lineSelection, hunkList), [lineSelection, hunkList]);
+
+  const handleStaleHunks = useCallback(() => {
+    setChosen(NO_SELECTION);
+    anchor.current = null;
+    void refetchHunks();
+    toast.show(t("diff.hunks.stale"), { variant: "warning" });
+  }, [refetchHunks, toast, t]);
+  const onHunkError = useCallback(
+    (error: unknown) => (gitErrorFrom(error).code === "STALE_STATE" ? handleStaleHunks() : toastError(error)),
+    [handleStaleHunks, toastError],
+  );
+  const stageLines = useGitMutation(changesApplyHunksRpc, { cwd, label: "staging", onError: onHunkError });
+  const unstageLines = useGitMutation(changesApplyHunksRpc, { cwd, label: "unstaging", onError: onHunkError });
+  const discardLines = useGitMutation(changesApplyHunksRpc, { cwd, label: "discarding" });
+  const lineBusy = staged ? unstageLines : stageLines;
+
+  const clearLineSelection = useCallback(() => {
+    setChosen(NO_SELECTION);
+    anchor.current = null;
+  }, []);
+  const applyLineSelection = (action: "stage" | "unstage" | "discard") => {
+    if (selectedRequest.length === 0) return;
+    const base = { path: activeFile.path, from: activeFile.from };
+    if (action === "stage") {
+      void stageLines.run({ ...base, hunks: selectedRequest, action: "stage" }).then((result) => result.status === "ok" && clearLineSelection());
+      return;
+    }
+    if (action === "unstage") {
+      void unstageLines.run({ ...base, hunks: selectedRequest, action: "unstage" }).then((result) => result.status === "ok" && clearLineSelection());
+      return;
+    }
+    const lost = describeSelected(lineSelection, hunkList);
+    void dialogs.confirm({
+      title: t("diff.hunks.discardTitle", { name: activeFile.path }),
+      body: t("diff.hunks.discardBody", { count: lost.length }),
+      lost,
+      confirmLabel: t("diff.hunks.discardConfirm"),
+      danger: true,
+      testID: "ag-diff-discard-lines-confirm",
+      onConfirm: async () => {
+        try {
+          await discardLines.runAsync({ ...base, hunks: selectedRequest, action: "discard", confirm: true });
+          clearLineSelection();
+        } catch (error) {
+          if (gitErrorFrom(error).code === "STALE_STATE") {
+            clearLineSelection();
+            void refetchHunks();
+          }
+          throw error;
+        }
+      },
+    });
+  };
+  const linePicker = useMemo<DiffLinePicker | undefined>(() => {
+    if (!working || lineIndex.size === 0) return undefined;
+    return {
+      canPick: (kind, line) => lineIndex.has(diffLineKey(kind, line)),
+      isSelected: (kind, line) => {
+        const hit = lineIndex.get(diffLineKey(kind, line));
+        return hit !== undefined && isSelected(lineSelection, hit.hunk.id, hit.index);
+      },
+      onToggle: (kind, line, shift) => {
+        const hit = lineIndex.get(diffLineKey(kind, line));
+        if (!hit) return;
+        const point: LinePoint = { id: hit.hunk.id, index: hit.index };
+        setChosen((current) =>
+          shift && anchor.current ? selectRange(prune(current, hunkList), hunkList, anchor.current, point) : toggleLine(prune(current, hunkList), hit.hunk, hit.index),
+        );
+        anchor.current = point;
+      },
+    };
+  }, [working, lineIndex, lineSelection, hunkList]);
+  const review = useFileReviewed(cwd, source, activeFile);
   // While new options load, the answer for the old ones stays: only if it was this file's.
   const shown = useRef<{ id: string; data: FileDiff } | null>(null);
   if (query.data && !query.isPlaceholderData) shown.current = { id: fileId, data: query.data };
@@ -204,6 +316,7 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
           fontSize={prefs.codeFontSize}
           navigator={navigator}
           onPosition={onPosition}
+          linePicker={linePicker}
           testID="ag-diff-body"
         />
       </>
@@ -269,9 +382,63 @@ export function FileDiffView({ cwd, source, file, embedded = false }: FileDiffVi
             <IconButton icon="ArrowDown" label={t("diff.nextChange")} onPress={() => navigator.current?.go(1)} disabled={position.current >= position.total} testID="ag-diff-next" />
           </View>
         )}
+        {!(gone || stale) && (
+          <Button
+            small
+            variant={review.reviewed ? "secondary" : "ghost"}
+            icon={codicon.check}
+            label={review.reviewed ? t("diff.reviewed") : t("diff.markReviewed")}
+            onPress={review.toggle}
+            testID="ag-diff-reviewed"
+          />
+        )}
         {actions.inline}
         <MoreButton items={actions.menu} testID="ag-diff-more" />
       </View>
+      {working && !hunks && selectedLineCount > 0 && !(gone || stale) && (
+        <View
+          testID="ag-diff-selection-bar"
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: th.space.sm,
+            paddingHorizontal: th.space.md,
+            paddingVertical: th.space.xs,
+            backgroundColor: th.c.surface2,
+            borderBottomWidth: 1,
+            borderColor: th.c.border,
+          }}
+        >
+          <T size={th.small + 1} weight="600" style={{ flex: 1, minWidth: 100 }} testID="ag-diff-selection-count">
+            {t("diff.hunks.selected", { count: selectedLineCount })}
+          </T>
+          <Button
+            small
+            variant="primary"
+            icon={staged ? codicon.remove : codicon.add}
+            label={staged ? t("diff.hunks.unstageLines") : t("diff.hunks.stageLines")}
+            disabled={lineBusy.disabled}
+            reason={lineBusy.reason}
+            busy={lineBusy.pending}
+            onPress={() => applyLineSelection(staged ? "unstage" : "stage")}
+            testID={staged ? "ag-diff-unstage-selected" : "ag-diff-stage-selected"}
+          />
+          {!staged && (
+            <Button
+              small
+              variant="danger"
+              icon={codicon.discard}
+              label={t("diff.hunks.discardLines")}
+              disabled={discardLines.disabled}
+              reason={discardLines.reason}
+              onPress={() => applyLineSelection("discard")}
+              testID="ag-diff-discard-selected"
+            />
+          )}
+          <Button small variant="ghost" label={t("diff.hunks.clear")} onPress={clearLineSelection} testID="ag-diff-clear-selected" />
+        </View>
+      )}
       {body}
     </View>
   );

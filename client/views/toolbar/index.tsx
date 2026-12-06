@@ -26,7 +26,7 @@ import { useAiSettings } from "../../state/aiPrefs.ts";
 import type { BusyLabel } from "../../state/busy.ts";
 import { usePrefs } from "../../state/prefs.ts";
 import { useGitMutation } from "../../state/rpc.ts";
-import { useDispatch } from "../../state/selection.ts";
+import { useDetail, useDispatch } from "../../state/selection.ts";
 import * as codicon from "../../ui/codicons.ts";
 import { useDialogs } from "../../ui/Dialog.tsx";
 import { MoreButton, separator, useMenu } from "../../ui/floating/Menu.tsx";
@@ -64,6 +64,7 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
   const { prefs, setPref } = usePrefs();
   const dialogs = useDialogs();
   const dispatch = useDispatch();
+  const [, setDetail] = useDetail();
   const menu = useMenu();
   const closeMenuRef = useRef(menu.close);
   closeMenuRef.current = menu.close;
@@ -81,6 +82,7 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
   const behind = status?.behind ?? repository.behind;
   const detached = status ? status.detached : repository.branch === null && repository.head !== null;
   const upstream = status ? status.upstream : repository.upstream;
+  const baseTarget = status?.base ?? upstream ?? null;
 
   const branchState: BranchStateInput = status
     ? {
@@ -356,6 +358,17 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
           shortcut: chordFor("switch-branch"),
           onPress: () => void dispatch({ type: "switch-branch" }),
           testID: "ag-toolbar-switch-branch",
+        },
+        {
+          id: "compare-base",
+          label: baseTarget ? t("toolbar.menu.compareWithBaseNamed", { base: baseTarget }) : t("toolbar.menu.compareWithBase"),
+          icon: "FileDiff",
+          disabled: !baseTarget || head === null,
+          reason: !baseTarget || head === null ? t("toolbar.menu.noBaseBranch") : null,
+          onPress: () => {
+            if (baseTarget) setDetail({ kind: "compare", from: baseTarget, to: "HEAD", mode: "merge-base" });
+          },
+          testID: "ag-toolbar-compare-base",
         },
         separator("branch-nav"),
         { id: "show-branches", label: t("toolbar.menu.showInNav"), icon: "PanelLeft", onPress: showNav },

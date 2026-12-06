@@ -5,6 +5,8 @@ import {
   countSelected,
   describeHunk,
   describeSelected,
+  diffLineKey,
+  indexHunkLines,
   isSelected,
   isWholeHunk,
   NO_SELECTION,
@@ -103,4 +105,27 @@ test("what a discard would lose reads as a unified diff's lines", () => {
   const selection = toggleLine(toggleLine(NO_SELECTION, a, 2), a, 1);
   assert.deepEqual(describeSelected(selection, hunks), ["-two", "+TWO"]);
   assert.deepEqual(describeHunk(b), ["-ten", "+TEN"]);
+});
+
+test("indexHunkLines maps added and deleted line numbers back to their hunk entry", () => {
+  const numbered: Hunk = {
+    id: "h1",
+    header: "@@ -4,3 +4,3 @@",
+    oldStart: 4,
+    oldLines: 3,
+    newStart: 4,
+    newLines: 3,
+    lines: [
+      { kind: "context", text: "ctx", oldLine: 4, newLine: 4 },
+      { kind: "delete", text: "old", oldLine: 5 },
+      { kind: "add", text: "new", newLine: 5 },
+      { kind: "add", text: "extra", newLine: 6 },
+    ],
+  };
+  const indexed = indexHunkLines([numbered]);
+  assert.equal(indexed.size, 3);
+  assert.deepEqual(indexed.get(diffLineKey("delete", 5)), { hunk: numbered, index: 1 });
+  assert.deepEqual(indexed.get(diffLineKey("add", 5)), { hunk: numbered, index: 2 });
+  assert.deepEqual(indexed.get(diffLineKey("add", 6)), { hunk: numbered, index: 3 });
+  assert.equal(indexed.get(diffLineKey("add", 4)), undefined);
 });

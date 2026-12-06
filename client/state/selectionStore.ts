@@ -16,7 +16,7 @@ export type DetailTarget =
   | { kind: "commit"; hash: string }
   | { kind: "fileHistory"; path: string }
   | { kind: "blame"; path: string; rev?: string }
-  | { kind: "compare"; from: string; to: string }
+  | { kind: "compare"; from: string; to: string; mode?: "direct" | "merge-base" }
   | { kind: "stash"; hash: string }
   | { kind: "conflict"; path: string };
 

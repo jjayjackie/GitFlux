@@ -82,7 +82,7 @@ function Pane({ cwd, detail }: { cwd: string; detail: Exclude<DetailTarget, { ki
     case "blame":
       return <BlameView cwd={cwd} path={detail.path} rev={detail.rev} />;
     case "compare":
-      return <CompareView cwd={cwd} from={detail.from} to={detail.to} />;
+      return <CompareView cwd={cwd} from={detail.from} to={detail.to} mode={detail.mode} />;
     case "stash":
       return <StashDetailView cwd={cwd} hash={detail.hash} />;
   }
