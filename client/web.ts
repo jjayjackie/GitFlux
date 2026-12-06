@@ -56,6 +56,11 @@ interface WebElement {
 }
 interface WebDocument {
   activeElement?: unknown;
+  body?: WebElement;
+  documentElement?: WebElement;
+  addEventListener?: WebElement["addEventListener"];
+  removeEventListener?: WebElement["removeEventListener"];
+  hasFocus?(): boolean;
   elementsFromPoint?(x: number, y: number): WebElement[];
 }
 interface WebStorage {
@@ -70,6 +75,8 @@ interface WebGlobals {
   getSelection?(): { removeAllRanges?(): void } | null;
   addEventListener?: WebElement["addEventListener"];
   removeEventListener?: WebElement["removeEventListener"];
+  requestAnimationFrame?(callback: () => void): number;
+  cancelAnimationFrame?(frame: number): void;
 }
 
 export const isWeb = Platform.OS === "web";
@@ -80,6 +87,10 @@ function asElement(node: unknown): WebElement | null {
   if (!isWeb || node === null || typeof node !== "object") return null;
   const element = node as Partial<WebElement>;
   return typeof element.addEventListener === "function" && typeof element.removeEventListener === "function" ? (element as WebElement) : null;
+}
+
+function isInside(root: WebElement, node: unknown): boolean {
+  return node !== null && node !== undefined && (root === node || root.contains?.(node) === true);
 }
 
 /** Whether the keyboard has ⌘ rather than Ctrl: a Mac in a browser, or an Apple device. */
@@ -277,6 +288,75 @@ export function focusElement(element: unknown): boolean {
   target.focus();
   const doc = web().document;
   return doc && "activeElement" in doc ? doc.activeElement === target : true;
+}
+
+export function containsActiveElement(element: unknown): boolean {
+  const target = asElement(element);
+  if (!target || target.isConnected === false) return false;
+  const active = asElement(web().document?.activeElement);
+  return isInside(target, active);
+}
+
+/** Tracks where focus moves, even if removing the focused node later leaves no active element. */
+export function watchFocusWithin(element: unknown, onChange: (within: boolean) => void): () => void {
+  const target = asElement(element);
+  const doc = web().document;
+  if (!target || !doc?.addEventListener || !doc.removeEventListener) return () => {};
+
+  let stopped = false;
+  const onFocusIn = () => onChange(containsActiveElement(target));
+  const onPointerPress = (event: { target: unknown }) => {
+    if (!isInside(target, event.target)) onChange(false);
+    else if (containsActiveElement(target)) onChange(true);
+  };
+  const onFocusOut = (event: { target: unknown; relatedTarget?: unknown }) => {
+    if (event.relatedTarget !== null && event.relatedTarget !== undefined) return;
+    const source = asElement(event.target);
+    if (!source || !isInside(target, source)) return;
+
+    // Let the layout finish removing the source before treating the event as an explicit blur.
+    queueMicrotask(() => {
+      if (!stopped && source.isConnected !== false && !containsActiveElement(target)) onChange(false);
+    });
+  };
+  doc.addEventListener("focusin", onFocusIn, true);
+  doc.addEventListener("pointerdown", onPointerPress, true);
+  doc.addEventListener("mousedown", onPointerPress, true);
+  doc.addEventListener("focusout", onFocusOut, true);
+  return () => {
+    stopped = true;
+    doc.removeEventListener?.("focusin", onFocusIn, true);
+    doc.removeEventListener?.("pointerdown", onPointerPress, true);
+    doc.removeEventListener?.("mousedown", onPointerPress, true);
+    doc.removeEventListener?.("focusout", onFocusOut, true);
+  };
+}
+
+export function isFocusLost(): boolean {
+  if (!isWeb) return false;
+  const doc = web().document;
+  if (doc?.hasFocus?.() === false) return false;
+  const active = doc?.activeElement;
+  return active === null || active === undefined || active === doc?.body || active === doc?.documentElement;
+}
+
+/** Runs after the browser's layout frame and returns a function that cancels the callback. */
+export function afterLayout(fn: () => void): () => void {
+  if (!isWeb) return () => {};
+  const globals = web();
+  if (!globals.requestAnimationFrame || !globals.cancelAnimationFrame) {
+    const timer = setTimeout(fn, 0);
+    return () => clearTimeout(timer);
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const frame = globals.requestAnimationFrame(() => {
+    timer = setTimeout(fn, 0);
+  });
+  return () => {
+    globals.cancelAnimationFrame?.(frame);
+    clearTimeout(timer);
+  };
 }
 
 /** Scrolls `element` into the nearest edge of its scroll container (for keyboard menu navigation). A no-op on native. */
