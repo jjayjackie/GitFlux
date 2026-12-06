@@ -256,7 +256,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
     (action: AiRefineAction) => {
       const current = activeSuggestionRef.current;
       if (!current || running || !host.online || !ready || busy) return;
-      const refineAmend = current.resolvedScope === "amend";
+      const resolved = current.resolvedScope;
+      const refineAmend = resolved === "amend";
       if (refineAmend && status.head === null) return;
       const overrides = buildRefineOverrides(action, {
         currentMessage: current.message,
@@ -272,8 +273,8 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
         cwd,
         requestId: newRequestId(),
         workspaceId,
-        scope: refineAmend ? "auto" : current.resolvedScope,
-        ...(!refineAmend ? { expectedResolvedScope: current.resolvedScope } : {}),
+        scope: resolved === "amend" ? "auto" : resolved,
+        ...(resolved === "amend" ? {} : { expectedResolvedScope: resolved }),
         amend: refineAmend,
         providerId: ai.providerId || undefined,
         modelId: ai.modelId || undefined,
@@ -450,7 +451,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
       onPress: () => setScopeOverride("unstaged"),
       testID: "ag-ai-scope-unstaged",
     },
-    separator("amend"),
+    separator("amend-sep"),
     {
       id: "amend",
       label: t("commit.ai.scopeMenu.amend"),
@@ -729,7 +730,7 @@ export function AiCommitBar({ cwd, status, draft, onApplyMessage, busy = false }
                     borderRadius: th.radius.sm,
                     borderWidth: 1,
                     borderColor: th.c.border,
-                    backgroundColor: !chipDisabled && hovered ? th.hover : th.c.background,
+                    backgroundColor: !chipDisabled && hovered ? th.hover : th.c.surface0,
                     opacity: chipDisabled ? 0.5 : pressed ? 0.72 : 1,
                   })}
                 >

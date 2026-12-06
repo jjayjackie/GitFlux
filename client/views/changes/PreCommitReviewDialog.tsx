@@ -340,7 +340,7 @@ export function PreCommitReviewDialog({
                     borderRightColor: th.c.border,
                     borderBottomColor: th.c.border,
                     borderLeftColor: accentColor,
-                    backgroundColor: th.c.background,
+                    backgroundColor: th.c.surface0,
                   }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.xs }}>
@@ -498,7 +498,7 @@ export function PreCommitReviewDialog({
                         borderRightColor: th.c.border,
                         borderBottomColor: th.c.border,
                         borderLeftColor: borderAccent,
-                        backgroundColor: th.c.background,
+                        backgroundColor: th.c.surface0,
                       }}
                     >
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: th.space.xs }}>

@@ -1736,7 +1736,7 @@ async function runGenerateSubscription(
   input: GenerateInput,
   ctx: SubscriptionHandlerContext<typeof aiGenerateCommitSub.event>,
 ): Promise<void> {
-  return runDedupedAiSubscription({
+  return runDedupedAiSubscription<AiGenerateEvent>({
     key: `commit-message\0${ctx.cwd}\0${input.requestId}`,
     inputHash: hashGenerateInput(ctx.cwd, input),
     signal: ctx.signal,
@@ -1751,7 +1751,7 @@ async function runReviewSubscription(
   input: ReviewInput,
   ctx: SubscriptionHandlerContext<typeof aiReviewDiffSub.event>,
 ): Promise<void> {
-  return runDedupedAiSubscription({
+  return runDedupedAiSubscription<AiReviewEvent>({
     key: `diff-review\0${ctx.cwd}\0${input.requestId}`,
     inputHash: hashReviewInput(ctx.cwd, input),
     signal: ctx.signal,
