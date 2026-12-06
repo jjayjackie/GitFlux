@@ -107,7 +107,7 @@ test("diff: direct line staging via gutter, reviewed checkmark sync, and Compare
   await expect(sidebar.getByTestId("ag-toolbar-sync-counts")).toBeVisible();
   await sidebar.getByTestId("ag-toolbar-more").click();
   const menu = sidebar.getByTestId("ag-menu");
-  await menu.getByTestId("ag-toolbar-menu-branch").hover();
+  await menu.getByTestId("ag-toolbar-menu-branch").click();
   await expect(menu.getByTestId("ag-toolbar-compare-base")).toBeVisible();
   await menu.getByTestId("ag-toolbar-compare-base").click();
   await expect(sidebar.getByTestId("ag-compare")).toBeVisible();
@@ -192,17 +192,33 @@ test("changes: Ctrl/Shift multi-select survives view-mode toggle and narrow VS C
   for (const id of ["ag-toolbar-menu-commit", "ag-toolbar-menu-changes", "ag-toolbar-menu-sync", "ag-toolbar-menu-branch", "ag-toolbar-menu-remote", "ag-toolbar-menu-stash", "ag-toolbar-menu-tags", "ag-toolbar-menu-worktrees"]) {
     await expect(menu.getByTestId(id)).toBeVisible();
   }
-  // Narrow sidebar expands submenus inline on hover after the intent delay, without collapsing on non-submenu hover.
-  await menu.getByTestId("ag-toolbar-menu-sync").hover();
-  await expect(menu.getByTestId("ag-toolbar-fetch-all")).toBeVisible();
-  await expect(menu.getByTestId("ag-toolbar-force-push")).toBeVisible();
-  await expect(sidebar.getByTestId("ag-menu-submenu")).toHaveCount(0);
-  await menu.getByTestId("ag-toolbar-pull").hover();
+  // Narrow inline accordions require click/keyboard (never auto-expand/collapse on hover, avoiding layout-shift leapfrog).
+  await menu.getByTestId("ag-toolbar-menu-remote").hover();
   await page.waitForTimeout(260);
-  await expect(menu.getByTestId("ag-toolbar-fetch-all")).toBeVisible();
-  // Clicking an open inline submenu toggles it closed.
-  await menu.getByTestId("ag-toolbar-menu-sync").click();
-  await expect(menu.getByTestId("ag-toolbar-fetch-all")).toHaveCount(0);
+  await expect(menu.getByTestId("ag-toolbar-add-remote")).toHaveCount(0);
+  await expect(sidebar.getByTestId("ag-menu-submenu")).toHaveCount(0);
+  await menu.getByTestId("ag-toolbar-menu-remote").click();
+  await expect(menu.getByTestId("ag-toolbar-add-remote")).toBeVisible();
+  const stashBefore = await menu.getByTestId("ag-toolbar-menu-stash").boundingBox();
+  expect(stashBefore).not.toBeNull();
+  // Hovering Stash below an open Remote must keep Remote open and never jump-expand Stash or Tags.
+  await menu.getByTestId("ag-toolbar-menu-stash").hover();
+  await page.waitForTimeout(260);
+  await expect(menu.getByTestId("ag-toolbar-add-remote")).toBeVisible();
+  await expect(menu.getByTestId("ag-toolbar-stash")).toHaveCount(0);
+  await expect(menu.getByTestId("ag-toolbar-create-tag")).toHaveCount(0);
+  const stashAfter = await menu.getByTestId("ag-toolbar-menu-stash").boundingBox();
+  expect(stashAfter).not.toBeNull();
+  expect(Math.abs(stashAfter!.y - stashBefore!.y)).toBeLessThanOrEqual(1);
+  // Clicking Stash switches directly to Stash without cascading onto Tags; clicking again closes it.
+  await menu.getByTestId("ag-toolbar-menu-stash").click();
+  await expect(menu.getByTestId("ag-toolbar-stash")).toBeVisible();
+  await expect(menu.getByTestId("ag-toolbar-add-remote")).toHaveCount(0);
+  await page.waitForTimeout(260);
+  await expect(menu.getByTestId("ag-toolbar-stash")).toBeVisible();
+  await expect(menu.getByTestId("ag-toolbar-create-tag")).toHaveCount(0);
+  await menu.getByTestId("ag-toolbar-menu-stash").click();
+  await expect(menu.getByTestId("ag-toolbar-stash")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   // Clicking non-focusable space outside the panel releases focus ownership so resize does not reclaim focus.

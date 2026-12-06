@@ -442,9 +442,12 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
     cancelOpen();
     closeFlyoutSoon();
   };
-  const hoverRow = (item: MenuAction, path: MenuPath, key: string) => {
+  const hoverRow = (item: MenuAction, path: MenuPath, key: string, inline: boolean) => {
     setHovered(key);
     cancelOpen();
+    // Auto-expand on hover only for side flyouts: inline vertical accordions shift sibling rows under a stationary
+    // pointer when collapsing, causing cascading hover leapfrog (e.g. Remote -> Stash -> Tags).
+    if (inline) return;
     if (enabled(item) && item.submenu) {
       cancelClose();
       if (expanded(path, open)) return;
@@ -486,7 +489,7 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
             } : undefined}
             onFocus={() => setFocused(path)}
             onBlur={() => setFocused((current) => current?.join("/") === key ? null : current)}
-            onHoverIn={() => hoverRow(item, path, key)}
+            onHoverIn={() => hoverRow(item, path, key, inline)}
             onHoverOut={() => {
               cancelOpen(key);
               setHovered((current) => current === key ? null : current);
