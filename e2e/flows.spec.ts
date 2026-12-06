@@ -742,16 +742,28 @@ test("narrow: unified collapsible search, single-repo hiding, parity submenus, a
   // 5. Open menu updates reactively when a running fetch finishes, and deduplicates the shared busy reason.
   let markFetchStarted!: () => void;
   let releaseFetch!: () => void;
+  let markSecondFetch!: () => void;
+  let fetchCount = 0;
+  let unrouting = false;
   const fetchStarted = new Promise<void>((resolve) => {
     markFetchStarted = resolve;
   });
   const fetchGate = new Promise<void>((resolve) => {
     releaseFetch = resolve;
   });
+  const secondFetch = new Promise<void>((resolve) => {
+    markSecondFetch = resolve;
+  });
   const fetchUrl = "**/rpc/e2e-ui-parity/git.remote.fetch";
   await page.route(fetchUrl, async (route) => {
-    markFetchStarted();
-    await fetchGate;
+    fetchCount += 1;
+    if (fetchCount === 1) {
+      markFetchStarted();
+      await fetchGate;
+    } else {
+      markSecondFetch();
+    }
+    if (unrouting) return;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, value: {} }) });
   });
   try {
@@ -765,19 +777,27 @@ test("narrow: unified collapsible search, single-repo hiding, parity submenus, a
     await expect(menu.getByTestId("ag-menu-notice")).toHaveCount(1);
     await expect(menu.getByText(/wait for the running operation/i)).toHaveCount(1);
     for (const id of ["ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-fetch"]) {
-      await expect(menu.getByTestId(id)).toHaveAttribute("aria-disabled", "true");
+      await expect(menu.getByTestId(id)).toHaveCSS("opacity", "0.5");
     }
+    // Pressing a disabled item keeps the menu open and does not trigger a second fetch.
+    await menu.getByTestId("ag-toolbar-fetch").click();
+    await expect(menu).toBeVisible();
+    expect(fetchCount).toBe(1);
     await page.screenshot({ path: join(SCREENSHOTS, "flow-toolbar-busy-menu.png") });
 
     releaseFetch();
     await expect(menu).toBeVisible();
     await expect(menu.getByTestId("ag-menu-notice")).toHaveCount(0);
     for (const id of ["ag-toolbar-pull", "ag-toolbar-push", "ag-toolbar-fetch"]) {
-      await expect(menu.getByTestId(id)).toHaveAttribute("aria-disabled", "false");
+      await expect(menu.getByTestId(id)).toHaveCSS("opacity", "1");
     }
-    await page.keyboard.press("Escape");
+    // Clicking Fetch on the exact same still-open menu now succeeds and triggers a new fetch.
+    await menu.getByTestId("ag-toolbar-fetch").click();
+    await secondFetch;
     await expect(menu).toHaveCount(0);
+    expect(fetchCount).toBe(2);
   } finally {
+    unrouting = true;
     releaseFetch();
     await page.unroute(fetchUrl);
   }

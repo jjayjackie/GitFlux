@@ -177,13 +177,16 @@ export function ClearStashesDialog({ open, onClose, cwd, stashes, truncated = fa
             keyOf={(stash) => `${stash.ref}:${stash.hash}`}
             empty={t("stash.empty")}
             testID="ag-clear-stashes-list"
-            renderRow={(stash) => (
-              <View style={{ height: th.row, justifyContent: "center", paddingHorizontal: th.space.sm }}>
-                <T size={th.small + 1} mono selectable lines={1}>
-                  {`${stash.ref}: ${stash.message}`}
-                </T>
-              </View>
-            )}
+            renderRow={(stash) => {
+              const line = `${stash.ref}: ${stash.message}`;
+              return (
+                <View style={{ height: th.row, justifyContent: "center", paddingHorizontal: th.space.sm }}>
+                  <T size={th.small + 1} mono selectable lines={1}>
+                    {line}
+                  </T>
+                </View>
+              );
+            }}
           />
         </View>
       </View>
