@@ -4,8 +4,9 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AI_PROMPT_MAX, MESSAGE_MAX, NAME_MAX } from "../limits.ts";
-import { countSchema, cwdSchema, invalid } from "../schemas.ts";
+import { countSchema, cwdSchema, hashSchema, invalid, revisionSchema } from "../schemas.ts";
 import { aiCommitLanguageSchema, aiCommitScopeSchema, aiCommitStyleSchema } from "../settings.ts";
+import { compareModeSchema } from "./history.ts";
 
 export const aiResolvedScopeSchema = z.enum(["staged", "all", "unstaged", "amend"]);
 export type AiResolvedScope = z.infer<typeof aiResolvedScopeSchema>;
@@ -270,4 +271,119 @@ export const aiReviewDiffSub = defineSubscription({
     includeUntrackedContent: z.boolean().optional(),
   }),
   event: aiReviewEventSchema,
+});
+
+// --- AI commit / range explain & PR / changelog drafts --------------------------------------------
+
+export const aiExplainTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("commit"),
+    hash: hashSchema,
+  }),
+  z.object({
+    kind: z.literal("compare"),
+    from: revisionSchema,
+    to: revisionSchema,
+    mode: compareModeSchema.default("direct"),
+  }),
+]);
+export type AiExplainTarget = z.infer<typeof aiExplainTargetSchema>;
+
+export const aiExplainRefSchema = z.object({
+  label: z.string(),
+  path: z.string(),
+  hash: z.string(),
+});
+export type AiExplainRef = z.infer<typeof aiExplainRefSchema>;
+
+export const aiExplainEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("progress"),
+    phase: aiGenerateProgressPhaseSchema,
+    fileCount: countSchema.optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("result"),
+    title: z.string(),
+    summary: z.string(),
+    highlights: z.array(z.string()),
+    risks: z.array(z.string()),
+    references: z.array(aiExplainRefSchema),
+    provider: z.string(),
+    model: z.string(),
+    filesIncluded: countSchema,
+    totalFiles: countSchema,
+    commitCount: countSchema,
+    truncated: z.boolean(),
+    sensitiveSkipped: countSchema,
+    base: hashSchema.optional(),
+  }),
+]);
+export type AiExplainEvent = z.infer<typeof aiExplainEventSchema>;
+
+/** Streams structured explanation for a single commit or a revision range from an isolated tool-free Paseo agent. */
+export const aiExplainSub = defineSubscription({
+  name: "git.ai.explain",
+  input: z.object({
+    cwd: cwdSchema,
+    requestId: z.string().trim().min(1, invalid("requestId cannot be empty")).max(128, invalid("requestId is too long")),
+    workspaceId: z.string().trim().min(1).max(NAME_MAX).optional(),
+    target: aiExplainTargetSchema,
+    providerId: z.string().trim().max(NAME_MAX).optional(),
+    modelId: z.string().trim().max(NAME_MAX).optional(),
+    thinkingOptionId: z.string().trim().max(NAME_MAX).optional(),
+    language: aiCommitLanguageSchema.optional(),
+    uiLocale: z.string().trim().max(32).optional(),
+  }),
+  event: aiExplainEventSchema,
+});
+
+export const aiDraftKindSchema = z.enum(["pr", "changelog"]);
+export type AiDraftKind = z.infer<typeof aiDraftKindSchema>;
+
+export const aiDraftNotesEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("progress"),
+    phase: aiGenerateProgressPhaseSchema,
+    fileCount: countSchema.optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("result"),
+    kind: aiDraftKindSchema,
+    title: z.string(),
+    markdown: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    filesIncluded: countSchema,
+    totalFiles: countSchema,
+    commitCount: countSchema,
+    truncated: z.boolean(),
+    sensitiveSkipped: countSchema,
+    base: hashSchema.optional(),
+  }),
+]);
+export type AiDraftNotesEvent = z.infer<typeof aiDraftNotesEventSchema>;
+
+/** Streams a PR description or Changelog Markdown draft for a revision range from an isolated tool-free Paseo agent. */
+export const aiDraftNotesSub = defineSubscription({
+  name: "git.ai.draft-notes",
+  input: z.object({
+    cwd: cwdSchema,
+    requestId: z.string().trim().min(1, invalid("requestId cannot be empty")).max(128, invalid("requestId is too long")),
+    workspaceId: z.string().trim().min(1).max(NAME_MAX).optional(),
+    kind: aiDraftKindSchema,
+    from: revisionSchema,
+    to: revisionSchema,
+    mode: compareModeSchema.default("merge-base"),
+    providerId: z.string().trim().max(NAME_MAX).optional(),
+    modelId: z.string().trim().max(NAME_MAX).optional(),
+    thinkingOptionId: z.string().trim().max(NAME_MAX).optional(),
+    language: aiCommitLanguageSchema.optional(),
+    uiLocale: z.string().trim().max(32).optional(),
+  }),
+  event: aiDraftNotesEventSchema,
 });
