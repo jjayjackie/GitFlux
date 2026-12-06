@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   chosenText,
+  clampConflictIndex,
+  CONFLICT_SPLIT_MIN,
   conflictCount,
+  conflictProgress,
   hasConflictMarkers,
   joinParts,
   parseConflicts,
   resolveAll,
   resolveBlock,
   splitKeepingBreaks,
+  stepConflictIndex,
 } from "../../../client/views/detail/conflict/markers.ts";
 import type { ConflictPart } from "../../../client/views/detail/conflict/markers.ts";
 
@@ -111,4 +115,29 @@ test("lines keep their breaks", () => {
   assert.deepEqual(splitKeepingBreaks("a\r\nb\nc"), ["a\r\n", "b\n", "c"]);
   assert.deepEqual(splitKeepingBreaks(""), []);
   assert.deepEqual(splitKeepingBreaks("\n"), ["\n"]);
+});
+
+test("clampConflictIndex and stepConflictIndex handle empty, out-of-range and wrapping indices", () => {
+  assert.ok(CONFLICT_SPLIT_MIN >= 600);
+  assert.equal(clampConflictIndex(0, 0), -1);
+  assert.equal(clampConflictIndex(-2, 3), 0);
+  assert.equal(clampConflictIndex(5, 3), 2);
+  assert.equal(clampConflictIndex(1.9, 3), 1);
+
+  assert.equal(stepConflictIndex(0, 0, 1), -1);
+  assert.equal(stepConflictIndex(-1, 3, 1), 0);
+  assert.equal(stepConflictIndex(-1, 3, -1), 2);
+  assert.equal(stepConflictIndex(0, 3, -1), 2);
+  assert.equal(stepConflictIndex(2, 3, 1), 0);
+  assert.equal(stepConflictIndex(1, 3, 1), 2);
+});
+
+test("conflictProgress tracks resolved counts and detects unparsed raw markers", () => {
+  const two = `${merge}${merge}`;
+  assert.deepEqual(conflictProgress(two, 2), { remaining: 2, resolved: 0, total: 2, unparsedMarkers: false });
+  const oneLeft = resolveBlock(two, 0, "ours");
+  assert.deepEqual(conflictProgress(oneLeft, 2), { remaining: 1, resolved: 1, total: 2, unparsedMarkers: false });
+  const done = resolveAll(two, "theirs");
+  assert.deepEqual(conflictProgress(done, 2), { remaining: 0, resolved: 2, total: 2, unparsedMarkers: false });
+  assert.deepEqual(conflictProgress("stray\n=======\nline\n", 1), { remaining: 0, resolved: 1, total: 1, unparsedMarkers: true });
 });
