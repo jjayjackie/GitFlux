@@ -41,6 +41,8 @@ export interface NavInput {
   expanded: ReadonlySet<string>;
   repositories: readonly Repository[];
   repositoriesTruncated: boolean;
+  /** Omit the repositories section when at most one repository is listed and discovery was not truncated. */
+  hideSingleRepository?: boolean;
   branches: Loaded<BranchEntry>;
   remotes: Loaded<RemoteGroup>;
   tags: Loaded<TagEntry>;
@@ -291,13 +293,16 @@ export function buildNavRows(input: NavInput): NavRow[] {
   const { expanded } = input;
   const out: NavRow[] = [];
 
-  emitSection(out, "repositories", input, { loaded: true, loading: false, error: null, truncated: input.repositoriesTruncated }, () => {
-    const tree = repositoryTree(input.repositories);
-    const kept = filtering ? tree.map((node) => filterRepositories(node, needle)).filter((node): node is RepositoryNode => node !== null) : tree;
-    const rows: NavRow[] = [];
-    const count = emitRepositories(rows, kept, 0, expanded, filtering);
-    return { count, rows };
-  });
+  const omitRepositories = input.hideSingleRepository === true && input.repositories.length <= 1 && !input.repositoriesTruncated;
+  if (!omitRepositories) {
+    emitSection(out, "repositories", input, { loaded: true, loading: false, error: null, truncated: input.repositoriesTruncated }, () => {
+      const tree = repositoryTree(input.repositories);
+      const kept = filtering ? tree.map((node) => filterRepositories(node, needle)).filter((node): node is RepositoryNode => node !== null) : tree;
+      const rows: NavRow[] = [];
+      const count = emitRepositories(rows, kept, 0, expanded, filtering);
+      return { count, rows };
+    });
+  }
 
   emitSection(out, "branches", input, stateOf(input.branches), () => {
     const items = (input.branches.items ?? []).filter((branch) => matches(needle, branch.name));

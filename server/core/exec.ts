@@ -21,6 +21,8 @@
 //   streamGit(cwd, args, { delimiter, onRecord, ... }) → { stopped }
 //       Reads git's stdout record by record ("\0" or "\n" delimited); onRecord returning false stops git early (its
 //       tree is killed; not an error). Same deadlines, limits and classification as runGit.
+//   deleteRefWithCheck(cwd, ref, oldOid, verify, options?)
+//       Deletes `ref` atomically via `git update-ref --stdin -z --no-deref`, awaiting `verify()` while prepared.
 //   bindGit(cwd, kind, deadlines?) → GitRunner      runGit bound to a folder and a default kind.
 //   reader(cwd, timeoutMs?) → ReadFn                 `(args, accept?) => stdout` for read-only commands.
 //   bindTools(cwd, kind, deadlines?) → GitTools      { cwd, git, read, buffer, stream } bound to a folder: what a
@@ -326,6 +328,242 @@ export async function streamGit(cwd: string, args: readonly string[], options: S
     options.onRecord(last);
   }
   return { stopped: false };
+}
+
+export interface DeleteRefWithCheckOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+/**
+ * Deletes `ref` atomically while holding Git's ref lock (`git update-ref --stdin -z --no-deref`).
+ * Prepares `delete <ref> <oldOid>`, awaits `verify()` while the ref lock is held (blocking external writers while
+ * allowing read-only inspection such as `git stash list`), then commits on success or aborts before rethrowing.
+ */
+export async function deleteRefWithCheck(
+  cwd: string,
+  ref: string,
+  oldOid: string,
+  verify: () => Promise<void>,
+  options: DeleteRefWithCheckOptions = {},
+): Promise<void> {
+  if (ref === "" || oldOid === "" || ref.includes("\0") || oldOid.includes("\0") || /[\r\n]/.test(ref) || /[\r\n]/.test(oldOid)) {
+    throw new GitError("INVALID_ARGUMENT", "Invalid ref or old OID for atomic ref delete");
+  }
+  const args = ["update-ref", "--stdin", "-z", "--no-deref"] as const;
+  const label = "git update-ref";
+  const timeoutMs = options.timeoutMs ?? DEFAULT_DEADLINES.write;
+  const env = await environmentFor(cwd, "write", options.env);
+  const spec: LaunchSpec = { command: "git", args, cwd, env, timeoutMs, maxBytes: MAX_BUFFER, signal: options.signal, label };
+
+  let child: ChildProcess;
+  try {
+    child = spawn("git", [...args], {
+      cwd,
+      env,
+      windowsHide: true,
+      shell: false,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    throw launchFailure(spec, error);
+  }
+  const stdin = child.stdin;
+  if (!stdin) {
+    killTree(child);
+    throw new GitError("UNKNOWN", `${label}: stdin pipe unavailable`);
+  }
+  stdin.on("error", () => {}); // git may exit before reading the next command; its exit status and stderr say why
+
+  const outDecoder = new StringDecoder("utf8");
+  const errDecoder = new StringDecoder("utf8");
+  const state: {
+    stdoutAll: string;
+    stdoutBytes: number;
+    pending: string;
+    stderr: string;
+    waiter: { resolve: (line: string) => void; reject: (error: GitError) => void } | null;
+    closed: boolean;
+    exitCode: number | null;
+    fatalError: GitError | null;
+    timer: ReturnType<typeof setTimeout> | undefined;
+  } = {
+    stdoutAll: "",
+    stdoutBytes: 0,
+    pending: "",
+    stderr: "",
+    waiter: null,
+    closed: false,
+    exitCode: null,
+    fatalError: null,
+    timer: undefined,
+  };
+  const lines: string[] = [];
+
+  let settleExit: (code: number | null) => void = () => {};
+  let rejectExit: (error: GitError) => void = () => {};
+  const exitPromise = new Promise<number | null>((resolve, reject) => {
+    settleExit = resolve;
+    rejectExit = reject;
+  });
+  exitPromise.catch(() => {}); // avoid unhandled rejection when failure surfaces via readLine() first
+
+  const cleanup = () => {
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    options.signal?.removeEventListener("abort", onAbort);
+  };
+
+  const closedError = (): GitError => classify(state.stderr, state.stdoutAll, state.exitCode ?? -1, { args });
+
+  const pushLine = (raw: string) => {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (state.waiter !== null) {
+      const current = state.waiter;
+      state.waiter = null;
+      current.resolve(line);
+    } else {
+      lines.push(line);
+    }
+  };
+
+  const fail = (error: GitError, kill: boolean) => {
+    if (state.fatalError !== null || state.closed) return;
+    state.fatalError = error;
+    cleanup();
+    if (kill) killTree(child);
+    if (state.waiter !== null) {
+      const current = state.waiter;
+      state.waiter = null;
+      current.reject(error);
+    }
+    rejectExit(error);
+  };
+
+  const onAbort = () => fail(new GitError("UNKNOWN", `${label} was cancelled`), true);
+  state.timer = setTimeout(
+    () => fail(new GitError("TIMEOUT", `${label} ran past ${Math.round(timeoutMs / 100) / 10} s and was stopped`), true),
+    timeoutMs,
+  );
+  if (options.signal) {
+    if (options.signal.aborted) {
+      const cancelled = new GitError("UNKNOWN", `${label} was cancelled`);
+      fail(cancelled, true);
+      throw cancelled;
+    }
+    options.signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (state.fatalError !== null || state.closed) return;
+    state.stdoutBytes += chunk.length;
+    if (state.stdoutBytes > MAX_BUFFER) {
+      fail(new GitError("OUTPUT_TOO_LARGE", `${label} printed more than ${MAX_BUFFER} bytes; it was stopped`), true);
+      return;
+    }
+    const text = outDecoder.write(chunk);
+    if (state.stdoutAll.length < STDERR_MAX) state.stdoutAll += text;
+    state.pending += text;
+    let start = 0;
+    for (let end = state.pending.indexOf("\n", start); end !== -1; end = state.pending.indexOf("\n", start)) {
+      pushLine(state.pending.slice(start, end));
+      start = end + 1;
+    }
+    state.pending = state.pending.slice(start);
+  });
+
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (state.stderr.length < STDERR_MAX) state.stderr += errDecoder.write(chunk);
+  });
+
+  child.on("error", (error) => fail(launchFailure(spec, error), false));
+
+  child.on("close", (code) => {
+    if (state.closed) return;
+    state.closed = true;
+    state.exitCode = code;
+    cleanup();
+    const rest = outDecoder.end();
+    if (state.stdoutAll.length < STDERR_MAX) state.stdoutAll += rest;
+    const tail = state.pending + rest;
+    state.pending = "";
+    if (tail !== "") pushLine(tail);
+    state.stderr += errDecoder.end();
+    if (state.waiter !== null) {
+      const current = state.waiter;
+      state.waiter = null;
+      current.reject(state.fatalError ?? closedError());
+    }
+    if (state.fatalError === null) settleExit(code);
+  });
+
+  const readLine = (): Promise<string> => {
+    if (lines.length > 0) return Promise.resolve(lines.shift()!);
+    if (state.fatalError !== null) return Promise.reject(state.fatalError);
+    if (state.closed) return Promise.reject(closedError());
+    return new Promise<string>((resolve, reject) => {
+      state.waiter = { resolve, reject };
+    });
+  };
+
+  const expectOk = async (expectedLine: string): Promise<void> => {
+    const line = await readLine();
+    if (line !== expectedLine) {
+      const error =
+        state.stderr.trim() !== ""
+          ? classify(state.stderr, state.stdoutAll, state.exitCode ?? -1, { args })
+          : new GitError("UNKNOWN", redact(`${label}: expected '${expectedLine}', got '${line}'`));
+      fail(error, true);
+      throw error;
+    }
+  };
+
+  const abortAndWait = async (): Promise<void> => {
+    if (!state.closed && state.fatalError === null) {
+      try {
+        stdin.end("abort\0");
+      } catch {
+        killTree(child);
+      }
+    }
+    try {
+      await exitPromise;
+    } catch {
+      // timeout or cancellation already killed the child process tree
+    }
+  };
+
+  stdin.write(`start\0delete ${ref}\0${oldOid}\0prepare\0`);
+  try {
+    await expectOk("start: ok");
+    await expectOk("prepare: ok");
+  } catch (error) {
+    await abortAndWait();
+    throw error;
+  }
+
+  try {
+    await verify();
+  } catch (error) {
+    await abortAndWait();
+    throw error;
+  }
+
+  if (state.fatalError !== null) throw state.fatalError;
+  if (state.closed) throw closedError();
+  stdin.end("commit\0");
+  try {
+    await expectOk("commit: ok");
+    const code = await exitPromise;
+    if (code !== 0) throw closedError();
+  } catch (error) {
+    await abortAndWait();
+    throw error;
+  }
 }
 
 /** runGit bound to `cwd`, with `kind` as the default and the deadlines given (tests shorten them). */

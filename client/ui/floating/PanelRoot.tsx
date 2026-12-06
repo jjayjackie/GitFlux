@@ -91,6 +91,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
   const focusOwned = useRef(false);
   const ownsFocus = useCallback(() => focusOwned.current, []);
   const menuSeq = useRef(0);
+  const pendingMenu = useRef<{ id: number; items: MenuItem[] } | null>(null);
   const cancelRestore = useRef<(() => void) | null>(null);
   const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
   // React tells of the pointer coming onto the card before the row hears it leave, so the card remembers it.
@@ -119,6 +120,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
 
   const dismissMenu = useCallback((restore: boolean, deferFallback: boolean) => {
     menuSeq.current += 1;
+    pendingMenu.current = null;
     const menu = shownRef.current;
     if (!menu || !("items" in menu)) return;
     const { trigger } = menu;
@@ -157,12 +159,45 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
         cancelFocusRestore();
         focusOwned.current = containsActiveElement(root.current);
         setHint(null);
+        if (!root.current) {
+          pendingMenu.current = null;
+          return 0;
+        }
         const id = ++menuSeq.current;
         const trigger = isPoint(anchor) ? null : anchor;
+        pendingMenu.current = { id, items };
         locate(anchor, (place) => {
           if (menuSeq.current !== id) return;
-          show({ id, place, items, trigger });
+          const latestItems = pendingMenu.current?.id === id ? pendingMenu.current.items : items;
+          pendingMenu.current = null;
+          show({ id, place, items: latestItems, trigger });
         });
+        return id;
+      },
+      updateMenu: (id, items) => {
+        if (id <= 0 || menuSeq.current !== id) return;
+        if (pendingMenu.current?.id === id) {
+          if (items.length === 0) {
+            pendingMenu.current = null;
+            menuSeq.current += 1;
+            return;
+          }
+          pendingMenu.current = { id, items };
+          return;
+        }
+        const current = shownRef.current;
+        if (!current || !("items" in current) || current.id !== id) return;
+        if (items.length === 0) {
+          closeMenuForLayout();
+          return;
+        }
+        show({ ...current, items });
+      },
+      isMenuOpen: (id) => {
+        if (id <= 0 || menuSeq.current !== id) return false;
+        if (pendingMenu.current?.id === id) return true;
+        const current = shownRef.current;
+        return current !== null && "items" in current && current.id === id;
       },
       closeMenu: closeMenuForLayout,
       // A card does not take the place of an open menu, and only a pinned card stays when the pointer leaves it.
@@ -261,28 +296,95 @@ function FloatingBackdrop({ rootRef, onDismiss }: { rootRef: RefObject<View | nu
   return <Pressable ref={backdropRef} accessible={false} onPress={isWeb ? undefined : () => latestDismiss.current()} style={FILL} />;
 }
 
-/** A menu's height before it is drawn: rows, separators, the lines that say why an entry is disabled. */
+/** Non-empty disabled reasons shared by at least two rows in one menu level, in first-seen order. */
+function sharedDisabledReasons(items: readonly MenuItem[]): string[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (isSeparator(item) || !item.disabled) continue;
+    const reason = item.reason?.trim();
+    if (!reason) continue;
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  const shared: string[] = [];
+  for (const [reason, count] of counts) {
+    if (count >= 2) shared.push(reason);
+  }
+  return shared;
+}
+
+/** A menu's height before it is drawn: shared notice banner, rows, separators, and unique disabled reasons. */
 function estimate(items: MenuItem[], th: Theme) {
-  let height = 2 * MENU_INSET;
-  for (const item of items) height += isSeparator(item) ? 9 : th.row + 4 + (item.disabled && item.reason ? th.small + 4 : 0);
+  const shared = sharedDisabledReasons(items);
+  const sharedSet = shared.length > 0 ? new Set(shared) : null;
+  let height = 2 * MENU_INSET + (shared.length > 0 ? shared.length * (th.small + 4) + 12 : 0);
+  for (const item of items) {
+    if (isSeparator(item)) {
+      height += 9;
+    } else {
+      const reason = item.disabled ? item.reason?.trim() : undefined;
+      const inlineReason = Boolean(reason && !(sharedSet?.has(reason) ?? false));
+      height += th.row + 4 + (inlineReason ? th.small + 4 : 0);
+    }
+  }
   return height;
 }
 
 const enabled = (item: MenuItem): item is MenuAction => !isSeparator(item) && !item.disabled;
 
-type MenuPath = readonly number[];
+type MenuPath = readonly string[];
+
+const PATH_SEP = "\u0000";
+const pathKey = (path: MenuPath): string => path.join(PATH_SEP);
+
+function findAction(items: readonly MenuItem[], id: string): MenuAction | undefined {
+  for (const item of items) {
+    if (!isSeparator(item) && item.id === id) return item;
+  }
+  return undefined;
+}
 
 function expanded(path: MenuPath, open: MenuPath): boolean {
-  return path.every((index, depth) => open[depth] === index);
+  return path.every((id, depth) => open[depth] === id);
 }
 
 function itemsAt(items: MenuItem[], path: MenuPath): MenuItem[] {
-  for (const index of path) {
-    const row = items[index];
+  for (const id of path) {
+    const row = findAction(items, id);
     if (!row || !enabled(row) || !row.submenu) return [];
     items = row.submenu;
   }
   return items;
+}
+
+/** Trims an open submenu path at the first missing, disabled, or non-submenu entry. */
+function clampOpenPath(items: MenuItem[], path: MenuPath): MenuPath {
+  let current = items;
+  let valid = 0;
+  for (const id of path) {
+    const row = findAction(current, id);
+    if (!row || !enabled(row) || !row.submenu) break;
+    current = row.submenu;
+    valid += 1;
+  }
+  return valid === path.length ? path : path.slice(0, valid);
+}
+
+/** Keeps focus on the same entry by id when still visible and enabled, else walks up to the nearest enabled ancestor. */
+function clampFocusedPath(items: MenuItem[], open: MenuPath, path: MenuPath | null): MenuPath | null {
+  if (path === null || path.length === 0) return null;
+  const parent = path.slice(0, -1);
+  if (expanded(parent, open)) {
+    const row = findAction(itemsAt(items, parent), path[path.length - 1]);
+    if (row && enabled(row)) return path;
+  }
+  for (let len = Math.min(parent.length, open.length + 1); len >= 1; len -= 1) {
+    const ancestor = path.slice(0, len);
+    const ancestorParent = ancestor.slice(0, -1);
+    if (!expanded(ancestorParent, open)) continue;
+    const row = findAction(itemsAt(items, ancestorParent), ancestor[len - 1]);
+    if (row && enabled(row)) return ancestor;
+  }
+  return null;
 }
 
 function MenuSurface({ place, items, ownsFocus, onClose }: {
@@ -301,22 +403,26 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
   const [open, setOpen] = useState<MenuPath>([]);
   const [focused, setFocused] = useState<MenuPath | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
-  const [rowOffsets, setRowOffsets] = useState<Record<number, number>>({});
+  const [rowOffsets, setRowOffsets] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [scrollTop, setScrollTop] = useState(0);
   const mac = isMac();
   const width = Math.max(0, Math.min(MENU_WIDTH, place.panel.width - 2 * EDGE));
-  const height = Math.min(estimate(items, th), place.panel.height - 2 * EDGE);
   // A menu opened from a button lines up with its right edge; one opened at a point starts there. Either way it stays inside.
   const wanted = place.width === 0 ? place.x : place.x + place.width - width;
   const left = Math.max(EDGE, Math.min(wanted, place.panel.width - width - EDGE));
-  const position = vertical(place, height);
-  // Keep the top fixed as inline rows expand so the parent row stays under the pointer.
-  const top = "top" in position ? position.top : place.panel.height - position.bottom - height;
-  const rootIndex = open.at(0);
-  const flyoutItems = rootIndex === undefined ? [] : itemsAt(items, [rootIndex]);
-  const rowTop = rootIndex === undefined ? top : top + MENU_INSET + (rowOffsets[rootIndex] ?? 0) - scrollTop;
+  // Pin the initial top so inline expansions and live item updates never shift the menu under the pointer.
+  const [top] = useState(() => {
+    const initialHeight = Math.min(estimate(items, th), place.panel.height - 2 * EDGE);
+    const position = vertical(place, initialHeight);
+    return "top" in position ? position.top : place.panel.height - position.bottom - initialHeight;
+  });
+  const effectiveOpen = clampOpenPath(items, open);
+  const effectiveFocused = clampFocusedPath(items, effectiveOpen, focused);
+  const rootId = effectiveOpen.at(0);
+  const flyoutItems = rootId === undefined ? [] : itemsAt(items, [rootId]);
+  const rowTop = rootId === undefined ? top : top + MENU_INSET + (rowOffsets.get(rootId) ?? 0) - scrollTop;
   const layout = submenuLayout(place.panel, { left, width }, rowTop, estimate(flyoutItems, th));
-  const flyoutOpen = layout.mode === "flyout" && rootIndex !== undefined;
+  const flyoutOpen = layout.mode === "flyout" && rootId !== undefined;
 
   const cancelOpen = (key?: string) => {
     const pending = opening.current;
@@ -333,7 +439,7 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
   useEffect(() => suppressContextMenu(flyoutRef.current), [flyoutOpen]);
 
   const focusRow = useCallback((path: MenuPath) => {
-    const node = rowRefs.current.get(path.join("/"));
+    const node = rowRefs.current.get(pathKey(path));
     if (!node) {
       pendingFocus.current = path;
       return;
@@ -344,19 +450,28 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
     setFocused(path);
   }, []);
   useLayoutEffect(() => {
-    if (pendingFocus.current !== null) focusRow(pendingFocus.current);
-  }, [open, focusRow]);
+    if (effectiveOpen !== open) setOpen(effectiveOpen);
+    if (effectiveFocused !== focused) {
+      setFocused(effectiveFocused);
+      if (effectiveFocused !== null && ownsFocus()) focusRow(effectiveFocused);
+    }
+    if (pendingFocus.current !== null) {
+      const nextPending = clampFocusedPath(items, effectiveOpen, pendingFocus.current);
+      if (nextPending === null) pendingFocus.current = null;
+      else focusRow(nextPending);
+    }
+  }, [items, open, effectiveOpen, focused, effectiveFocused, ownsFocus, focusRow]);
 
   const changeOpen = (next: MenuPath, focus?: MenuPath) => {
     // When hover hides the focused child, return to its visible parent. Hover alone never takes keyboard focus.
-    let restore = focused;
+    let restore = effectiveFocused;
     while (restore !== null && !expanded(restore.slice(0, -1), next)) {
       restore = restore.slice(0, -1);
     }
     setOpen(next);
     if (focus !== undefined) {
       focusRow(focus);
-    } else if (restore !== null && restore !== focused) {
+    } else if (restore !== null && restore !== effectiveFocused) {
       if (ownsFocus()) {
         focusRow(restore);
       } else {
@@ -375,11 +490,11 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
     if (item.disabled) return;
     cancelHover();
     if (item.submenu) {
-      if (!fromKeyboard && expanded(path, open)) {
+      if (!fromKeyboard && expanded(path, effectiveOpen)) {
         changeOpen(path.slice(0, -1));
       } else {
-        const first = fromKeyboard ? item.submenu.findIndex(enabled) : -1;
-        changeOpen(expanded(path, open) ? open : path, first === -1 ? undefined : [...path, first]);
+        const first = fromKeyboard ? item.submenu.find(enabled) : undefined;
+        changeOpen(expanded(path, effectiveOpen) ? effectiveOpen : path, first === undefined ? undefined : [...path, first.id]);
       }
       return;
     }
@@ -388,32 +503,32 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
   };
   // The keyboard, on the web: arrows move DOM focus, Enter/Space/ArrowRight act strictly on the focused row.
   const handleKey = (event: WebKeyEvent) => {
-    const parent = focused?.slice(0, -1) ?? [];
+    const parent = effectiveFocused?.slice(0, -1) ?? [];
     const current = itemsAt(items, parent);
-    const index = focused?.at(-1);
-    const item = index === undefined ? undefined : current[index];
+    const currentId = effectiveFocused?.at(-1);
+    const item = currentId === undefined ? undefined : findAction(current, currentId);
     switch (event.key) {
       case "ArrowDown":
       case "ArrowUp": {
-        const indexes = current.flatMap((row, index) => enabled(row) ? [index] : []);
-        if (indexes.length > 0) {
+        const ids = current.filter(enabled).map((row) => row.id);
+        if (ids.length > 0) {
           const forward = event.key === "ArrowDown";
-          const at = index === undefined ? -1 : indexes.indexOf(index);
-          const next = at === -1 ? (forward ? 0 : indexes.length - 1) : (at + (forward ? 1 : -1) + indexes.length) % indexes.length;
-          const nextIndex = indexes[next];
-          if (flyoutOpen && parent.length === 0 && nextIndex !== open[0]) setOpen([]);
-          focusRow([...parent, nextIndex]);
+          const at = currentId === undefined ? -1 : ids.indexOf(currentId);
+          const next = at === -1 ? (forward ? 0 : ids.length - 1) : (at + (forward ? 1 : -1) + ids.length) % ids.length;
+          const nextId = ids[next];
+          if (flyoutOpen && parent.length === 0 && nextId !== effectiveOpen[0]) setOpen([]);
+          focusRow([...parent, nextId]);
         }
         break;
       }
       case "Enter":
       case " ":
       case "ArrowRight":
-        if (focused !== null && item && enabled(item) && (event.key !== "ArrowRight" || item.submenu)) choose(item, focused, true);
+        if (effectiveFocused !== null && item && enabled(item) && (event.key !== "ArrowRight" || item.submenu)) choose(item, effectiveFocused, true);
         break;
       case "ArrowLeft":
       case "Escape": {
-        const back = event.key === "ArrowLeft" && parent.length > 0 ? parent : open;
+        const back = event.key === "ArrowLeft" && parent.length > 0 ? parent : effectiveOpen;
         if (back.length === 0) onClose(true);
         else changeOpen(back.slice(0, -1), back);
         break;
@@ -450,7 +565,7 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
     if (inline) return;
     if (enabled(item) && item.submenu) {
       cancelClose();
-      if (expanded(path, open)) return;
+      if (expanded(path, effectiveOpen)) return;
       const timer = setTimeout(() => {
         opening.current = null;
         latest.current.changeOpen(path);
@@ -461,50 +576,89 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
     }
   };
 
-  const focusedKey = focused?.join("/");
+  const focusedKey = effectiveFocused ? pathKey(effectiveFocused) : undefined;
   const renderRows = (rows: MenuItem[], parent: MenuPath): ReactNode => {
     const marks = rows.some((item) => !isSeparator(item) && (item.icon !== undefined || item.checked !== undefined));
-    return rows.map((item, index) => {
-      if (isSeparator(item)) return <View key={item.id} style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />;
-      const path = [...parent, index];
-      const key = path.join("/");
-      const isOpen = expanded(path, open);
-      const inline = parent.length > 0 || layout.mode === "inline";
-      return (
-        <Fragment key={item.id}>
-          <MenuRow
-            item={item}
-            active={key === focusedKey || key === hovered || isOpen}
-            expanded={item.submenu ? isOpen : undefined}
-            inline={inline}
-            marks={marks}
-            mac={mac}
-            setNode={(node) => {
-              if (node) rowRefs.current.set(key, node);
-              else rowRefs.current.delete(key);
+    const shared = sharedDisabledReasons(rows);
+    const sharedSet = shared.length > 0 ? new Set(shared) : null;
+    return (
+      <>
+        {shared.length > 0 && (
+          <View
+            accessibilityRole="text"
+            testID={parent.length === 0 ? "ag-menu-notice" : `ag-menu-notice-${parent.join("-")}`}
+            style={{
+              flexDirection: "row",
+              alignItems: "flex-start",
+              gap: 6,
+              marginHorizontal: 4,
+              marginBottom: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 5,
+              borderRadius: th.radius.sm,
+              backgroundColor: th.c.surface2,
+              borderWidth: 1,
+              borderColor: th.c.border,
             }}
-            onLayout={!inline && item.submenu ? (event) => {
-              const y = event.nativeEvent.layout.y;
-              setRowOffsets((offsets) => offsets[index] === y ? offsets : { ...offsets, [index]: y });
-            } : undefined}
-            onFocus={() => setFocused(path)}
-            onBlur={() => setFocused((current) => current?.join("/") === key ? null : current)}
-            onHoverIn={() => hoverRow(item, path, key, inline)}
-            onHoverOut={() => {
-              cancelOpen(key);
-              setHovered((current) => current === key ? null : current);
-            }}
-            onPressIn={cancelHover}
-            onPress={() => choose(item, path)}
-          />
-          {inline && isOpen && item.submenu && (
-            <View style={{ marginLeft: th.space.lg, borderLeftWidth: 1, borderColor: th.c.border }}>
-              {renderRows(item.submenu, path)}
+          >
+            <View style={{ paddingTop: 1, flexShrink: 0 }}>
+              <Glyph icon="Info" size={th.small + 2} color={th.c.foregroundMuted} />
             </View>
-          )}
-        </Fragment>
-      );
-    });
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              {shared.map((reason) => (
+                <T key={reason} size={th.small} tone="muted" lines={2}>
+                  {reason}
+                </T>
+              ))}
+            </View>
+          </View>
+        )}
+        {rows.map((item) => {
+          if (isSeparator(item)) return <View key={item.id} style={{ height: 1, marginVertical: 4, backgroundColor: th.c.border }} />;
+          const path = [...parent, item.id];
+          const key = pathKey(path);
+          const isOpen = expanded(path, effectiveOpen);
+          const inline = parent.length > 0 || layout.mode === "inline";
+          const trimmedReason = item.disabled ? item.reason?.trim() : undefined;
+          const hideReason = Boolean(trimmedReason && sharedSet?.has(trimmedReason));
+          return (
+            <Fragment key={item.id}>
+              <MenuRow
+                item={item}
+                active={key === focusedKey || key === hovered || isOpen}
+                expanded={item.submenu ? isOpen : undefined}
+                inline={inline}
+                marks={marks}
+                hideReason={hideReason}
+                mac={mac}
+                setNode={(node) => {
+                  if (node) rowRefs.current.set(key, node);
+                  else rowRefs.current.delete(key);
+                }}
+                onLayout={!inline && item.submenu ? (event) => {
+                  const y = event.nativeEvent.layout.y;
+                  setRowOffsets((offsets) => (offsets.get(item.id) === y ? offsets : new Map(offsets).set(item.id, y)));
+                } : undefined}
+                onFocus={() => setFocused(path)}
+                onBlur={() => setFocused((current) => (current !== null && pathKey(current) === key ? null : current))}
+                onHoverIn={() => hoverRow(item, path, key, inline)}
+                onHoverOut={() => {
+                  cancelOpen(key);
+                  setHovered((current) => current === key ? null : current);
+                }}
+                onPressIn={cancelHover}
+                onPress={() => choose(item, path)}
+              />
+              {inline && isOpen && item.submenu && (
+                <View style={{ marginLeft: th.space.lg, borderLeftWidth: 1, borderColor: th.c.border }}>
+                  {renderRows(item.submenu, path)}
+                </View>
+              )}
+            </Fragment>
+          );
+        })}
+      </>
+    );
   };
 
   const surface = { position: "absolute", borderWidth: 1, borderColor: th.c.border, borderRadius: th.radius.md, backgroundColor: th.c.surface1, paddingVertical: MENU_INSET - 1 } as const;
@@ -528,7 +682,7 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
           {renderRows(items, [])}
         </ScrollView>
       </View>
-      {layout.mode === "flyout" && rootIndex !== undefined && (
+      {layout.mode === "flyout" && rootId !== undefined && (
         <View
           ref={flyoutRef}
           accessibilityRole="menu"
@@ -538,7 +692,7 @@ function MenuSurface({ place, items, ownsFocus, onClose }: {
           style={[surface, th.shadow, { left: layout.left, width: layout.width, top: layout.top }]}
         >
           <ScrollView style={{ maxHeight: scrollHeight(layout.top) }} keyboardShouldPersistTaps="handled">
-            {renderRows(flyoutItems, [rootIndex])}
+            {renderRows(flyoutItems, [rootId])}
           </ScrollView>
         </View>
       )}
@@ -552,6 +706,7 @@ function MenuRow({
   expanded,
   inline,
   marks,
+  hideReason,
   mac,
   setNode,
   onLayout,
@@ -567,6 +722,7 @@ function MenuRow({
   expanded?: boolean;
   inline: boolean;
   marks: boolean;
+  hideReason: boolean;
   mac: boolean;
   setNode: (node: View | null) => void;
   onLayout?: (event: LayoutChangeEvent) => void;
@@ -600,16 +756,17 @@ function MenuRow({
         minHeight: th.row + 4,
         justifyContent: "center",
         marginHorizontal: 4,
-        paddingHorizontal: 8,
+        paddingLeft: 8,
+        paddingRight: 12,
         paddingVertical: 2,
         borderRadius: th.radius.sm,
         opacity: item.disabled ? 0.5 : 1,
         backgroundColor: pressed && !item.disabled ? th.c.surface2 : active ? th.hover : undefined,
       })}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.sm, minWidth: 0 }}>
         {marks && (
-          <View style={{ width: th.icon, alignItems: "center" }}>
+          <View style={{ width: th.icon, alignItems: "center", flexShrink: 0 }}>
             {item.checked ? <Glyph icon={codicon.check} color={color} /> : item.icon !== undefined ? <Glyph icon={item.icon} color={item.danger ? color : undefined} /> : null}
           </View>
         )}
@@ -617,13 +774,17 @@ function MenuRow({
           {item.label}
         </T>
         {item.shortcut !== undefined && (
-          <T size={th.small} tone="muted">
+          <T size={th.small} tone="muted" lines={1} style={{ flexShrink: 0, paddingRight: 2 }}>
             {formatChord(item.shortcut, mac)}
           </T>
         )}
-        {item.submenu && <Glyph icon={inline && expanded ? codicon.chevronDown : codicon.chevronRight} size={th.icon - 2} color={th.c.foregroundMuted} />}
+        {item.submenu && (
+          <View style={{ flexShrink: 0 }}>
+            <Glyph icon={inline && expanded ? codicon.chevronDown : codicon.chevronRight} size={th.icon - 2} color={th.c.foregroundMuted} />
+          </View>
+        )}
       </View>
-      {item.disabled && item.reason ? (
+      {!hideReason && item.disabled && item.reason ? (
         <T size={th.small} tone="muted" lines={2} style={{ paddingLeft: marks ? th.icon + th.space.sm : 0 }}>
           {item.reason}
         </T>

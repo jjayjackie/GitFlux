@@ -19,18 +19,21 @@ import { errorCode } from "./shared.tsx";
 export interface RebaseDialogProps {
   cwd: string;
   onto: string;
+  /** Optional short label for display; defaults to `onto`. */
+  label?: string;
   /** The current branch; null when HEAD is detached. */
   current: string | null;
 }
 
-export function RebaseDialog({ open, onClose, cwd, onto, current }: DialogProps & RebaseDialogProps) {
+export function RebaseDialog({ open, onClose, cwd, onto, label, current }: DialogProps & RebaseDialogProps) {
   const { t } = useT();
   const toast = useToast();
   const [autostash, setAutostash] = useState(false);
   const [published, setPublished] = useState(false); // the daemon said the commits are already pushed
   const [acknowledged, setAcknowledged] = useState(false);
   const rebase = useGitMutation(branchRebaseRpc, { cwd, label: "rebasing" });
-  const words = { onto, current: current ?? "HEAD" };
+  const display = label ?? onto;
+  const words = { onto: display, current: current ?? "HEAD" };
   const submit = async () => {
     try {
       const output = await rebase.runAsync({ onto, autostash, confirm: true, confirmPublished: published && acknowledged ? true : undefined });
@@ -48,7 +51,7 @@ export function RebaseDialog({ open, onClose, cwd, onto, current }: DialogProps 
     <FormDialog
       open={open}
       onClose={onClose}
-      title={t("branch.rebaseDialog.title", { onto })}
+      title={t("branch.rebaseDialog.title", { onto: display })}
       icon={codicon.gitBranch}
       submitLabel={t("branch.rebaseDialog.submit")}
       danger={published}

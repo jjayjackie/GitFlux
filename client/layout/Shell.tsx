@@ -256,9 +256,9 @@ export function Shell({
               { value: "branches", label: t("shell.branches"), icon: tightTabs ? undefined : codicon.gitBranch },
             ]}
             trailing={
-              // Reserve room for both IconButtons across all tabs so switching cannot shift the tab labels.
-              <View style={{ flexDirection: "row", gap: th.space.xs, width: tabActionsWidth }}>
-                {tab === "changes" ? narrowTabActions : null}
+              // Reserve room for up to two IconButtons across all tabs so switching cannot shift the tab labels.
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: th.space.xs, width: tabActionsWidth }}>
+                {narrowTabActions}
               </View>
             }
             onChange={(next) => setView({ narrowTab: next })}

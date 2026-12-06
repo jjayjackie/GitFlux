@@ -13,35 +13,24 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import type { PressableStateCallbackType } from "react-native";
-import { worktreePruneRpc } from "../../../shared/rpc/worktree.ts";
 import type { Repository } from "../../../shared/schemas.ts";
-import { SnapshotsDialog } from "../../dialogs/history/SnapshotsDialog.tsx";
-import { AddRemoteDialog } from "../../dialogs/refs/AddRemoteDialog.tsx";
-import type { AddRemoteDialogProps } from "../../dialogs/refs/AddRemoteDialog.tsx";
-import { AddWorktreeDialog } from "../../dialogs/refs/AddWorktreeDialog.tsx";
-import type { AddWorktreeDialogProps } from "../../dialogs/refs/AddWorktreeDialog.tsx";
 import { useT } from "../../i18n/messages.ts";
-import { chordFor } from "../../shortcuts.ts";
-import { useAiSettings } from "../../state/aiPrefs.ts";
 import type { BusyLabel } from "../../state/busy.ts";
-import { usePrefs } from "../../state/prefs.ts";
-import { useGitMutation } from "../../state/rpc.ts";
-import { useDetail, useDispatch } from "../../state/selection.ts";
+import { useDispatch } from "../../state/selection.ts";
 import * as codicon from "../../ui/codicons.ts";
-import { useDialogs } from "../../ui/Dialog.tsx";
-import { MoreButton, separator, useMenu } from "../../ui/floating/Menu.tsx";
+import { MoreButton, useMenu } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
 import { Tooltip, useHint } from "../../ui/floating/Tooltip.tsx";
 import { Glyph } from "../../ui/Glyph.tsx";
 import { Spinner } from "../../ui/Spinner.tsx";
 import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { useChangeActions } from "../changes/useChangeActions.ts";
 import { branchDirtySuffix, branchVisualState, formatSyncCounts } from "./branchDisplay.ts";
 import type { BranchStateInput } from "./branchDisplay.ts";
 import { toolbarLayout } from "./breakpoints.ts";
-import { PULL_MODES, SYNC_MODES, useSync } from "./useSync.ts";
-import type { PullMode, SyncMode } from "./useSync.ts";
+import { useSync } from "./useSync.ts";
+import type { SyncMode } from "./useSync.ts";
+import { useToolbarMenu } from "./useToolbarMenu.tsx";
 
 export interface ToolbarViewProps {
   /** The selected repository, as discovery read it (branch, upstream, ahead/behind, what is under way). */
@@ -53,26 +42,16 @@ export interface ToolbarViewProps {
 }
 
 const SYNC_BUSY: ReadonlySet<BusyLabel> = new Set(["fetching", "pulling", "pushing", "syncing"]);
+const NO_REPOSITORIES: readonly Repository[] = [];
 
 export function ToolbarView({ repository, repositories, onSelectRepository }: ToolbarViewProps) {
   const th = useTheme();
   const { t, tx } = useT();
   const cwd = repository.root;
   const sync = useSync(cwd);
-  const changeActions = useChangeActions(cwd);
-  const { ai } = useAiSettings();
-  const { prefs, setPref } = usePrefs();
-  const dialogs = useDialogs();
   const dispatch = useDispatch();
-  const [, setDetail] = useDetail();
-  const menu = useMenu();
-  const closeMenuRef = useRef(menu.close);
-  closeMenuRef.current = menu.close;
-  // Close any open menu when this repository's toolbar unmounts so captured actions never outlive the active repo.
-  useEffect(() => () => closeMenuRef.current(), []);
   const [width, setWidth] = useState(0);
   const layout = toolbarLayout(width);
-  const pruneWorktrees = useGitMutation(worktreePruneRpc, { cwd, label: "working", successMessage: t("worktree.pruned") });
   const status = sync.status;
 
   const branchName = status ? status.branch : repository.branch;
@@ -81,8 +60,6 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
   const ahead = status?.ahead ?? repository.ahead;
   const behind = status?.behind ?? repository.behind;
   const detached = status ? status.detached : repository.branch === null && repository.head !== null;
-  const upstream = status ? status.upstream : repository.upstream;
-  const baseTarget = status?.base ?? upstream ?? null;
 
   const branchState: BranchStateInput = status
     ? {
@@ -128,17 +105,13 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
 
   // What cannot be done here, and why: the repository is busy or offline, or HEAD is on no branch.
   const branchReason = detached ? t("toolbar.detachedReason") : null;
-  const blocked = (needsBranch: boolean) => sync.disabled || (needsBranch && detached);
-  const why = (needsBranch: boolean) => (sync.disabled ? sync.reason : needsBranch && detached ? branchReason : null);
   const running = sync.running;
   const syncRunning = running !== null && SYNC_BUSY.has(running);
-
-  const pullModeWord = (mode: PullMode) => (mode === "merge" ? t("toolbar.mode.merge") : mode === "rebase" ? t("toolbar.mode.rebase") : t("toolbar.mode.ffOnly"));
   const syncModeWord = (mode: SyncMode) => (mode === "merge" ? t("toolbar.mode.merge") : t("toolbar.mode.rebase"));
 
   const syncCounts = formatSyncCounts(behind, ahead);
-  const syncDisabled = blocked(true);
-  const syncReason = why(true);
+  const syncDisabled = sync.disabled || detached;
+  const syncReason = sync.disabled ? sync.reason : detached ? branchReason : null;
   const syncButtonLabel = sync.noUpstream ? t("toolbar.publish") : syncCounts ? `${t("toolbar.sync")} (${syncCounts})` : t("toolbar.sync");
   const syncTooltip =
     syncDisabled && syncReason
@@ -152,7 +125,7 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
   const canSwitchRepo = repositories !== undefined && repositories.length > 1 && onSelectRepository !== undefined;
   const repoHint = useHint(canSwitchRepo ? t("toolbar.switchRepository") : undefined);
   const repoItems = (): MenuItem[] =>
-    (repositories ?? []).map((entry) => ({
+    (repositories ?? NO_REPOSITORIES).map((entry) => ({
       id: `repo-${entry.root}`,
       label: entry.name,
       icon: entry.kind === "submodule" ? "Package" : entry.kind === "worktree" ? "FolderGit2" : entry.root === repository.root ? codicon.repoSelected : codicon.repo,
@@ -162,336 +135,18 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
       onPress: () => onSelectRepository?.(entry.root),
       testID: `ag-toolbar-repo-${entry.name}`,
     }));
+  const menu = useMenu(repoItems);
+  const closeMenuRef = useRef(menu.close);
+  closeMenuRef.current = menu.close;
+  // Close any open menu when this repository's toolbar unmounts so captured actions never outlive the active repo.
+  useEffect(() => () => closeMenuRef.current(), []);
 
-  const pullModeItems = (): MenuItem[] =>
-    PULL_MODES.map((mode) => ({
-      id: `pull-${mode}`,
-      label: t("toolbar.pullWith", { mode: pullModeWord(mode) }),
-      checked: mode === sync.pullMode,
-      disabled: blocked(true),
-      reason: why(true),
-      onPress: () => void sync.pull(mode),
-      testID: `ag-toolbar-pull-${mode}`,
-    }));
-
-  const syncModeItems = (): MenuItem[] =>
-    SYNC_MODES.map((mode) => ({
-      id: `sync-${mode}`,
-      label: t("toolbar.syncWith", { mode: syncModeWord(mode) }),
-      checked: mode === sync.syncMode,
-      disabled: blocked(true),
-      reason: why(true),
-      onPress: () => void sync.sync(mode),
-      testID: `ag-toolbar-sync-${mode}`,
-    }));
-
-  const forceItem = (): MenuItem => ({
-    id: "force-push",
-    label: t("toolbar.forcePush.label"),
-    icon: "TriangleAlert",
-    danger: true,
-    disabled: blocked(true) || sync.noUpstream || upstream === null || !sync.forceGate.allowed,
-    reason: why(true) ?? (sync.noUpstream || upstream === null ? t("toolbar.forcePush.noUpstream") : sync.forceGate.reason),
-    onPress: () => void sync.forcePush(),
-    testID: "ag-toolbar-force-push",
+  const { moreItems, onMenuOpen } = useToolbarMenu({
+    cwd,
+    repository,
+    repositories: repositories ?? NO_REPOSITORIES,
+    sync,
   });
-
-  const unstagedFiles = status?.changes ?? [];
-  const stagedFiles = status?.staged ?? [];
-  const showNav = () => void dispatch({ type: "show-tab", tab: "branches" });
-
-  // Categorized VS Code-style "⋯" menu: top direct Pull / Push / Checkout to… / Fetch, then grouped submenus.
-  const moreItems = (): MenuItem[] => [
-    {
-      id: "pull",
-      label: t("toolbar.pull"),
-      icon: codicon.repoPull,
-      disabled: blocked(true),
-      reason: why(true),
-      onPress: () => void sync.pull(),
-      testID: "ag-toolbar-pull",
-    },
-    sync.noUpstream
-      ? {
-          id: "push",
-          label: t("toolbar.publish"),
-          icon: codicon.cloudUpload,
-          disabled: blocked(true),
-          reason: why(true),
-          onPress: () => void sync.publish(),
-          testID: "ag-toolbar-push",
-        }
-      : {
-          id: "push",
-          label: t("toolbar.push"),
-          icon: codicon.repoPush,
-          shortcut: chordFor("push"),
-          disabled: blocked(true),
-          reason: why(true),
-          onPress: () => void sync.push(),
-          testID: "ag-toolbar-push",
-        },
-    {
-      id: "checkout",
-      label: t("toolbar.checkoutTo"),
-      icon: codicon.gitBranch,
-      shortcut: chordFor("switch-branch"),
-      onPress: () => void dispatch({ type: "switch-branch" }),
-      testID: "ag-toolbar-checkout",
-    },
-    {
-      id: "fetch",
-      label: t("toolbar.fetch"),
-      icon: codicon.gitFetch,
-      disabled: sync.disabled,
-      reason: sync.reason,
-      onPress: () => void sync.fetch(),
-      testID: "ag-toolbar-fetch",
-    },
-    separator("groups"),
-    {
-      id: "group-commit",
-      label: t("toolbar.menu.commit"),
-      icon: codicon.gitCommit,
-      testID: "ag-toolbar-menu-commit",
-      submenu: [
-        {
-          id: "commit-action",
-          label: t("commit.commit"),
-          icon: codicon.check,
-          shortcut: chordFor("commit"),
-          onPress: () => void dispatch({ type: "commit" }),
-          testID: "ag-toolbar-commit",
-        },
-        ...(ai.enabled
-          ? [
-              {
-                id: "commit-ai",
-                label: t("toolbar.menu.generateCommit"),
-                icon: "Sparkles" as const,
-                shortcut: chordFor("generate-commit-message"),
-                onPress: () => void dispatch({ type: "generate-commit-message" }),
-                testID: "ag-toolbar-generate-commit",
-              },
-            ]
-          : []),
-      ],
-    },
-    {
-      id: "group-changes",
-      label: t("toolbar.menu.changes"),
-      icon: codicon.file,
-      testID: "ag-toolbar-menu-changes",
-      submenu: [
-        {
-          id: "stage-all",
-          label: t("changes.stageAll"),
-          icon: codicon.add,
-          disabled: changeActions.disabled || unstagedFiles.length === 0,
-          reason: changeActions.reason,
-          onPress: () => changeActions.stage(unstagedFiles),
-          testID: "ag-toolbar-stage-all",
-        },
-        {
-          id: "unstage-all",
-          label: t("changes.unstageAll"),
-          icon: codicon.remove,
-          disabled: changeActions.disabled || stagedFiles.length === 0,
-          reason: changeActions.reason,
-          onPress: () => changeActions.unstage(stagedFiles),
-          testID: "ag-toolbar-unstage-all",
-        },
-        separator("discard"),
-        {
-          id: "discard-all",
-          label: t("changes.discardAll"),
-          icon: codicon.discard,
-          danger: true,
-          disabled: changeActions.disabled || unstagedFiles.length === 0,
-          reason: changeActions.reason,
-          onPress: () => changeActions.discard(unstagedFiles),
-          testID: "ag-toolbar-discard-all",
-        },
-      ],
-    },
-    {
-      id: "group-sync",
-      label: t("toolbar.menu.pullPush"),
-      icon: codicon.sync,
-      testID: "ag-toolbar-menu-sync",
-      submenu: [
-        ...syncModeItems(),
-        separator("pull-modes"),
-        ...pullModeItems(),
-        separator("s-fetch-all"),
-        {
-          id: "fetch-all",
-          label: t("toolbar.fetchAllPrune"),
-          icon: codicon.gitFetch,
-          disabled: sync.disabled,
-          reason: sync.reason,
-          onPress: () => void sync.fetch({ all: true, prune: true }),
-          testID: "ag-toolbar-fetch-all",
-        },
-        separator("force"),
-        forceItem(),
-      ],
-    },
-    {
-      id: "group-branch",
-      label: t("toolbar.menu.branch"),
-      icon: codicon.gitBranch,
-      testID: "ag-toolbar-menu-branch",
-      submenu: [
-        {
-          id: "create-branch",
-          label: t("toolbar.createBranch"),
-          icon: codicon.add,
-          shortcut: chordFor("create-branch"),
-          onPress: () => void dispatch({ type: "create-branch" }),
-          testID: "ag-toolbar-create-branch",
-        },
-        {
-          id: "switch-branch",
-          label: t("toolbar.menu.switchBranch"),
-          icon: codicon.gitBranch,
-          shortcut: chordFor("switch-branch"),
-          onPress: () => void dispatch({ type: "switch-branch" }),
-          testID: "ag-toolbar-switch-branch",
-        },
-        {
-          id: "compare-base",
-          label: baseTarget ? t("toolbar.menu.compareWithBaseNamed", { base: baseTarget }) : t("toolbar.menu.compareWithBase"),
-          icon: "FileDiff",
-          disabled: !baseTarget || head === null,
-          reason: !baseTarget || head === null ? t("toolbar.menu.noBaseBranch") : null,
-          onPress: () => {
-            if (baseTarget) setDetail({ kind: "compare", from: baseTarget, to: "HEAD", mode: "merge-base" });
-          },
-          testID: "ag-toolbar-compare-base",
-        },
-        separator("branch-nav"),
-        { id: "show-branches", label: t("toolbar.menu.showInNav"), icon: "PanelLeft", onPress: showNav },
-      ],
-    },
-    {
-      id: "group-remote",
-      label: t("toolbar.menu.remote"),
-      icon: "Cloud",
-      testID: "ag-toolbar-menu-remote",
-      submenu: [
-        {
-          id: "add-remote",
-          label: t("remote.add"),
-          icon: codicon.add,
-          onPress: () => dialogs.open<AddRemoteDialogProps>(AddRemoteDialog, { cwd }),
-          testID: "ag-toolbar-add-remote",
-        },
-        {
-          id: "remote-fetch-all",
-          label: t("toolbar.fetchAllPrune"),
-          icon: codicon.gitFetch,
-          disabled: sync.disabled,
-          reason: sync.reason,
-          onPress: () => void sync.fetch({ all: true, prune: true }),
-        },
-        separator("remote-nav"),
-        { id: "show-remotes", label: t("toolbar.menu.showInNav"), icon: "PanelLeft", onPress: showNav },
-      ],
-    },
-    {
-      id: "group-stash",
-      label: t("toolbar.menu.stash"),
-      icon: "Archive",
-      testID: "ag-toolbar-menu-stash",
-      submenu: [
-        {
-          id: "stash",
-          label: t("toolbar.stash"),
-          icon: "Archive",
-          shortcut: chordFor("stash"),
-          onPress: () => void dispatch({ type: "stash" }),
-          testID: "ag-toolbar-stash",
-        },
-        separator("stash-nav"),
-        { id: "show-stashes", label: t("toolbar.menu.showInNav"), icon: "PanelLeft", onPress: showNav },
-      ],
-    },
-    {
-      id: "group-tags",
-      label: t("toolbar.menu.tags"),
-      icon: codicon.tag,
-      testID: "ag-toolbar-menu-tags",
-      submenu: [
-        {
-          id: "create-tag",
-          label: t("tag.create"),
-          icon: codicon.add,
-          onPress: () => void dispatch({ type: "create-tag" }),
-          testID: "ag-toolbar-create-tag",
-        },
-        separator("tags-nav"),
-        { id: "show-tags", label: t("toolbar.menu.showInNav"), icon: "PanelLeft", onPress: showNav },
-      ],
-    },
-    {
-      id: "group-worktrees",
-      label: t("toolbar.menu.worktrees"),
-      icon: "FolderGit2",
-      testID: "ag-toolbar-menu-worktrees",
-      submenu: [
-        {
-          id: "add-worktree",
-          label: t("worktree.add"),
-          icon: codicon.add,
-          onPress: () => dialogs.open<AddWorktreeDialogProps>(AddWorktreeDialog, { cwd }),
-          testID: "ag-toolbar-add-worktree",
-        },
-        {
-          id: "prune-worktrees",
-          label: t("toolbar.menu.pruneWorktrees"),
-          icon: codicon.discard,
-          disabled: pruneWorktrees.disabled,
-          reason: pruneWorktrees.reason,
-          onPress: () => void pruneWorktrees.run({}),
-          testID: "ag-toolbar-prune-worktrees",
-        },
-        separator("worktrees-nav"),
-        { id: "show-worktrees", label: t("toolbar.menu.showInNav"), icon: "PanelLeft", onPress: showNav },
-      ],
-    },
-    separator("panel"),
-    {
-      id: "diff-placement",
-      label: t("toolbar.openDiffInWorkspace"),
-      checked: prefs.diffPlacement === "workspace",
-      onPress: () => void setPref("diffPlacement", prefs.diffPlacement === "workspace" ? "panel" : "workspace"),
-      testID: "ag-toolbar-diff-placement",
-    },
-    {
-      id: "refresh",
-      label: t("common.refresh"),
-      icon: codicon.refresh,
-      shortcut: chordFor("refresh"),
-      onPress: () => void dispatch({ type: "refresh" }),
-      testID: "ag-toolbar-refresh",
-    },
-    {
-      id: "snapshots",
-      label: t("graph.snapshots"),
-      icon: codicon.history,
-      onPress: () => dialogs.open(SnapshotsDialog, { cwd }),
-      testID: "ag-toolbar-snapshots",
-    },
-    {
-      id: "shortcuts",
-      label: t("toolbar.shortcuts"),
-      icon: "Keyboard",
-      shortcut: chordFor("show-shortcuts"),
-      onPress: () => void dispatch({ type: "show-shortcuts" }),
-      testID: "ag-toolbar-shortcuts",
-    },
-  ];
 
   const repoIcon = repository.kind === "submodule" ? "Package" : repository.kind === "worktree" ? "FolderGit2" : codicon.repo;
   const repoIdentity = (
@@ -659,7 +314,7 @@ export function ToolbarView({ repository, repositories, onSelectRepository }: To
         </Tooltip>
 
         <View style={{ flexShrink: 0 }}>
-          <MoreButton items={moreItems} label={t("toolbar.more")} testID="ag-toolbar-more" />
+          <MoreButton items={moreItems} onOpen={onMenuOpen} label={t("toolbar.more")} testID="ag-toolbar-more" />
         </View>
       </View>
     </View>

@@ -56,7 +56,6 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
   const host = useHost();
   const dialogs = useDialogs();
   const dispatch = useDispatch();
-  const menu = useMenu();
   const arrow = useRef<View>(null);
   const input = useRef<NativeTextInput>(null);
   const [kept, setKept] = useViewExtra<string>(draftKey(cwd), "");
@@ -205,6 +204,7 @@ export function CommitComposer({ cwd, status, operation }: CommitComposerProps) 
     },
     { id: "signoff", label: t("commit.signoff"), checked: signoff === "on", onPress: () => setSignoff(signoff === "on" ? "off" : "on"), testID: "ag-commit-menu-signoff" },
   ];
+  const menu = useMenu(items);
 
   const primaryLabel = primary === "continue" && opKey !== null ? tx(`commit.continue.${opKey}`) : signoff === "on" ? t("commit.commitSignedOff") : t("commit.commit");
   const primaryHint = primary === "continue" ? t("commit.continueHint") : where !== null ? t("commit.commitHintBranch", { branch: where }) : t("commit.commitHint");

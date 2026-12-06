@@ -11,7 +11,7 @@ import { COMMIT_FILES_MAX, LIST_MAX } from "../shared/limits.ts";
 import { stashApplyRpc, stashClearRpc, stashDropRpc, stashListRpc, stashPopRpc, stashSaveRpc, stashShowRpc } from "../shared/rpc/stash.ts";
 import type { FileChange, StashEntry } from "../shared/schemas.ts";
 import { GitError, isGitError } from "./core/errors.ts";
-import type { GitTools } from "./core/exec.ts";
+import { deleteRefWithCheck, type GitTools } from "./core/exec.ts";
 import { handle, type HandlerContext, type Registrar, type ServerDeps } from "./core/handler.ts";
 import { requireSwitch } from "./core/safety.ts";
 import { assertInside } from "./core/validate.ts";
@@ -26,9 +26,8 @@ export function register(server: Registrar, deps: ServerDeps): void {
     await drop(ctx, input.hash);
     return {};
   });
-  handle(server, deps, stashClearRpc, { kind: "write", index: false }, async (_input, ctx) => {
-    requireSwitch(await ctx.policy(), "allowForceDelete");
-    await ctx.git(["stash", "clear"]);
+  handle(server, deps, stashClearRpc, { kind: "write", index: false }, async (input, ctx) => {
+    await clear(ctx, input.expected);
     return {};
   });
   handle(server, deps, stashShowRpc, { kind: "read" }, (input, ctx) => show(ctx, input.hash));
@@ -189,6 +188,65 @@ async function drop(ctx: HandlerContext, hash: string): Promise<void> {
   const now = (await ctx.read(["rev-parse", "--verify", "--quiet", ref], [1])).trim();
   if (now !== hash) throw new GitError("STALE_STATE", `${ref} is no longer the stash ${hash}`);
   await ctx.git(["stash", "drop", "--quiet", ref]);
+}
+
+type ClearExpected = ZodOutput<typeof stashClearRpc.input>["expected"];
+
+const REF_STALE = /but expected|zero <oldvalue>|unable to resolve|does not exist|no such ref|reference is missing|cannot lock ref/i;
+
+async function readStashHashes(tools: GitTools, maxCount: number): Promise<string[]> {
+  const out = await tools.read(["stash", "list", "--format=%H", `--max-count=${maxCount}`]);
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => HASH.test(line));
+}
+
+async function clear(ctx: HandlerContext, expected: ClearExpected): Promise<void> {
+  requireSwitch(await ctx.policy(), "allowForceDelete");
+  if (expected === undefined) {
+    await ctx.git(["stash", "clear"]);
+    return;
+  }
+  if (expected.hashes.length === 0) {
+    const live = await readStashHashes(ctx, 1);
+    if (live.length > 0) {
+      throw new GitError("STALE_STATE", "The stash list changed since it was reviewed");
+    }
+    return;
+  }
+  let verifyFailure: unknown = null;
+  try {
+    await deleteRefWithCheck(
+      ctx.cwd,
+      "refs/stash",
+      expected.hashes[0],
+      async () => {
+        try {
+          const live = await readStashHashes(ctx, LIST_MAX + 1);
+          if (live.length > LIST_MAX) {
+            throw new GitError("OUTPUT_TOO_LARGE", `More than ${LIST_MAX} stashes exist; clear them with git directly`);
+          }
+          if (live.length !== expected.hashes.length || !expected.hashes.every((hash, index) => live[index] === hash)) {
+            throw new GitError("STALE_STATE", "The stash list changed since it was reviewed");
+          }
+        } catch (error) {
+          verifyFailure = error;
+          throw error;
+        }
+      },
+      { timeoutMs: ctx.deps.deadlines.write },
+    );
+  } catch (error) {
+    if (
+      error !== verifyFailure &&
+      isGitError(error) &&
+      (error.code === "REF_NOT_FOUND" || error.code === "INDEX_LOCKED" || REF_STALE.test(error.detail))
+    ) {
+      throw new GitError("STALE_STATE", error.detail, { cause: error });
+    }
+    throw error;
+  }
 }
 
 // --- showing ----------------------------------------------------------------------------------------------

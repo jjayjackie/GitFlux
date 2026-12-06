@@ -123,7 +123,7 @@ export function ChangesView({ cwd }: ChangesViewProps) {
         <OperationBanner status={status} control={operation} />
         {status.cutAt !== null && <TooMany cwd={cwd} status={status} />}
         <CommitComposer cwd={cwd} status={status} operation={operation} />
-        {filtering && (
+        {pane.titled && filtering && (
           <View style={{ paddingHorizontal: th.space.md, paddingBottom: th.space.sm }}>
             <SearchField ref={search} label={t("changes.filterLabel")} value={filter} onChange={setFilter} debounceMs={150} testID="ag-changes-filter" />
           </View>
@@ -134,11 +134,16 @@ export function ChangesView({ cwd }: ChangesViewProps) {
   }
 
   return (
-    <View testID="ag-changes" style={{ flex: 1, minHeight: 0, paddingTop: pane.titled ? 0 : th.space.sm }}>
+    <View testID="ag-changes" style={{ flex: 1, minHeight: 0, paddingTop: pane.titled || filtering ? 0 : th.space.sm }}>
       {pane.titled && (
         <Heading title={t("shell.changes")} collapsed={pane.collapsed} onToggle={pane.toggle} collapsible={pane.collapsible} count={total} testID="ag-pane-changes">
           {headingActions}
         </Heading>
+      )}
+      {!pane.titled && filtering && (
+        <View style={{ paddingHorizontal: th.space.md, paddingVertical: th.space.xs, marginBottom: th.space.sm, borderBottomWidth: 1, borderColor: th.c.border }}>
+          <SearchField ref={search} label={t("changes.filterLabel")} value={filter} onChange={setFilter} debounceMs={150} testID="ag-changes-filter" />
+        </View>
       )}
       {!pane.collapsed && body}
     </View>
