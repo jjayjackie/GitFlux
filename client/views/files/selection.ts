@@ -48,19 +48,49 @@ export function fileSelectionTargets(nodes: readonly FileNode[], selected: Reado
   return { keys, files: [...files.values()] };
 }
 
+/** Selection enriched with its last resolved file paths so compacted folders survive refreshes and mode toggles. */
+export interface TrackedFileSelection extends FileSelection {
+  paths: readonly string[];
+}
+
+function sameKeySet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const key of a) if (!b.has(key)) return false;
+  return true;
+}
+
+function samePaths(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /**
- * Intersects previously resolved file paths with the latest file list to build concrete file keys across
- * "tree" ↔ "list" toggles without losing selected folder contents when a concurrent refresh compacts folders.
+ * Reconciles a tracked selection against updated tree/list nodes and current files. When a folder key disappears
+ * (because a status refresh compacted its folder chain or the view switched from tree to list), any previously
+ * selected files that still exist are preserved as concrete file keys. Returns the input reference unchanged when
+ * nothing changed, or null when no selected file remains.
  */
-export function intersectSelectedPaths(
-  previousPaths: readonly string[],
+export function reconcileFileSelection<T extends TrackedFileSelection>(
+  selection: T,
+  nodes: readonly FileNode[],
   currentFiles: readonly Pick<FileChange, "path">[],
-  anchor: string,
-): FileSelection | null {
-  if (previousPaths.length === 0 || currentFiles.length === 0) return null;
-  const available = new Set(currentFiles.map((file) => file.path));
-  const kept = previousPaths.filter((path) => available.has(path));
-  if (kept.length === 0) return null;
-  const keys = new Set(kept.map((path) => fileKey(path)));
-  return { keys, anchor: keys.has(anchor) ? anchor : fileKey(kept[0]) };
+): T | null {
+  const resolved = fileSelectionTargets(nodes, selection.keys);
+  const nextKeys = new Set(resolved.keys);
+  if (resolved.keys.size < selection.keys.size && selection.paths.length > 0 && currentFiles.length > 0) {
+    const available = new Set(currentFiles.map((file) => file.path));
+    const covered = new Set(resolved.files.map((file) => file.path));
+    for (const path of selection.paths) {
+      if (available.has(path) && !covered.has(path)) nextKeys.add(fileKey(path));
+    }
+  }
+  const finalResolved = nextKeys.size === resolved.keys.size ? resolved : fileSelectionTargets(nodes, nextKeys);
+  if (finalResolved.files.length === 0) return null;
+  const nextPaths = finalResolved.files.map((file) => file.path);
+  const nextAnchor = finalResolved.keys.has(selection.anchor) ? selection.anchor : fileKey(nextPaths[0]);
+  if (sameKeySet(selection.keys, finalResolved.keys) && selection.anchor === nextAnchor && samePaths(selection.paths, nextPaths)) {
+    return selection;
+  }
+  return { ...selection, keys: finalResolved.keys, anchor: nextAnchor, paths: nextPaths };
 }

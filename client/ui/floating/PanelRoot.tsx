@@ -113,10 +113,17 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
       unhint: () => setHint(null),
       menu: (anchor, items) => {
         setHint(null);
+        const id = ++menuSeq.current;
         const trigger = isPoint(anchor) ? null : anchor;
-        locate(anchor, (place) => show({ id: ++menuSeq.current, place, items, trigger }));
+        locate(anchor, (place) => {
+          if (menuSeq.current !== id) return;
+          show({ id, place, items, trigger });
+        });
       },
-      closeMenu: () => show((current) => (current && "items" in current ? null : current)),
+      closeMenu: () => {
+        menuSeq.current += 1;
+        show((current) => (current && "items" in current ? null : current));
+      },
       // A card does not take the place of an open menu, and only a pinned card stays when the pointer leaves it.
       card: (row, area, content, pinned) =>
         locate(row, (place) => {
@@ -139,6 +146,7 @@ export function PanelRoot({ children, fill = true, style, testID }: PanelRootPro
   }, []);
 
   const closeMenu = (restoreFocus = true) => {
+    menuSeq.current += 1;
     const trigger = shown && "items" in shown ? shown.trigger : null;
     show(null);
     if (!restoreFocus) return;
@@ -224,8 +232,10 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
   const pendingFocus = useRef<"none" | "scroll" | "focus">("none");
   useEffect(() => suppressContextMenu(surfaceRef.current), []);
   // Submenus open in place of their parent with the parent label as header; Back (or ArrowLeft, or Escape) returns to it.
+  // Keep keyboard focus (`focused`) separate from pointer hover (`hovered`) so stray mouse hover never hijacks Enter.
   const [stack, setStack] = useState<MenuFrame[]>([{ items }]);
-  const [active, setActive] = useState<number | null>(null);
+  const [focused, setFocused] = useState<number | null>(null);
+  const [hovered, setHovered] = useState<number | null>(null);
   const frame = stack[stack.length - 1];
   const current = frame.items;
   const nested = stack.length > 1;
@@ -241,11 +251,11 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
     const mode = pendingFocus.current;
     if (mode === "none") return;
     pendingFocus.current = "none";
-    const node = active !== null ? rowRefs.current.get(active) : nested ? backRef.current : null;
+    const node = focused !== null ? rowRefs.current.get(focused) : nested ? backRef.current : null;
     if (!node) return;
     scrollElementIntoView(node);
     if (mode === "focus") focusElement(node);
-  }, [active, nested, stack.length]);
+  }, [focused, nested, stack.length]);
 
   const choose = (item: MenuAction, index: number, fromKeyboard = false) => {
     if (item.disabled) return;
@@ -254,39 +264,42 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
       const first = fromKeyboard ? item.submenu.findIndex(enabled) : -1;
       pendingFocus.current = fromKeyboard ? "focus" : "none";
       setStack([...stack, { title: item.label, items: item.submenu, parentIndex: index }]);
-      setActive(first === -1 ? null : first);
+      setFocused(first === -1 ? null : first);
+      setHovered(null);
       return;
     }
     onClose(true);
     item.onPress?.();
   };
-  const back = (fromKeyboard = false) => {
+  const back = () => {
     if (!nested) return onClose(true);
     rowRefs.current.clear();
     const parent = stack[stack.length - 2];
     const restore = frame.parentIndex;
-    const nextActive = restore !== undefined && restore < parent.items.length && enabled(parent.items[restore]) ? restore : null;
-    pendingFocus.current = fromKeyboard ? "focus" : nextActive !== null ? "scroll" : "none";
+    const nextFocused = restore !== undefined && restore < parent.items.length && enabled(parent.items[restore]) ? restore : null;
+    pendingFocus.current = nextFocused !== null ? "focus" : "none";
     setStack(stack.slice(0, -1));
-    setActive(nextActive);
+    setFocused(nextFocused);
+    setHovered(null);
   };
 
-  // The keyboard, on the web: arrows move, Enter or Space chooses, ArrowRight opens a submenu, ArrowLeft and Escape go back.
-  const latest = useRef({ current, active, choose, back, onClose });
-  latest.current = { current, active, choose, back, onClose };
+  // The keyboard, on the web: arrows move DOM focus, Enter/Space/ArrowRight act strictly on the focused row.
+  const latest = useRef({ current, focused, choose, back, onClose });
+  latest.current = { current, focused, choose, back, onClose };
   useEffect(
     () =>
       onWindowKeyDown((event) => {
-        const { current, active, choose, back, onClose } = latest.current;
+        const { current, focused, choose, back, onClose } = latest.current;
         const step = (delta: number) => {
           const indexes = current.map((item, index) => (enabled(item) ? index : -1)).filter((index) => index !== -1);
           if (indexes.length === 0) return;
-          const at = active === null ? -1 : indexes.indexOf(active);
+          const at = focused === null ? -1 : indexes.indexOf(focused);
           const next = at === -1 ? (delta > 0 ? 0 : indexes.length - 1) : (at + delta + indexes.length) % indexes.length;
           pendingFocus.current = "focus";
-          setActive(indexes[next]);
+          setFocused(indexes[next]);
+          setHovered(null);
         };
-        const item = active === null ? undefined : current[active];
+        const item = focused === null ? undefined : current[focused];
         switch (event.key) {
           case "ArrowDown":
             step(1);
@@ -296,17 +309,17 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
             return true;
           case "Enter":
           case " ":
-            if (active !== null && item && enabled(item)) choose(item, active, true);
-            else if (stack.length > 1 && !current.some(enabled)) back(true);
+            if (focused !== null && item && enabled(item)) choose(item, focused, true);
+            else if (stack.length > 1 && !current.some(enabled)) back();
             return true;
           case "ArrowRight":
-            if (active !== null && item && enabled(item) && item.submenu) choose(item, active, true);
+            if (focused !== null && item && enabled(item) && item.submenu) choose(item, focused, true);
             return true;
           case "ArrowLeft":
-            back(true);
+            back();
             return true;
           case "Escape":
-            if (stack.length > 1) back(true);
+            if (stack.length > 1) back();
             else onClose(true);
             return true;
           case "Tab":
@@ -339,8 +352,9 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
               accessibilityRole="menuitem"
               accessibilityLabel={t("common.submenuBack")}
               testID="ag-menu-back"
-              onPress={() => back(false)}
-              style={({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
+              onFocus={() => setFocused(null)}
+              onPress={back}
+              style={({ pressed, hovered: rowHovered }: PressableStateCallbackType & { hovered?: boolean }) => ({
                 height: th.row + 4,
                 flexDirection: "row",
                 alignItems: "center",
@@ -348,7 +362,7 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
                 marginHorizontal: 4,
                 paddingHorizontal: 8,
                 borderRadius: th.radius.sm,
-                backgroundColor: pressed ? th.c.surface2 : hovered ? th.hover : undefined,
+                backgroundColor: pressed ? th.c.surface2 : rowHovered ? th.hover : undefined,
               })}
             >
               <Glyph icon="ChevronLeft" size={th.icon - 2} color={th.c.foregroundMuted} />
@@ -366,17 +380,17 @@ function MenuSurface({ place, items, onClose }: { place: Place; items: MenuItem[
             <MenuRow
               key={item.id}
               item={item}
-              active={index === active}
+              active={index === focused || index === hovered}
               marks={marks}
               mac={mac}
               setNode={(node) => {
                 if (node) rowRefs.current.set(index, node);
                 else rowRefs.current.delete(index);
               }}
-              onHover={() => {
-                pendingFocus.current = "none";
-                setActive(index);
-              }}
+              onFocus={() => setFocused(index)}
+              onBlur={() => setFocused((prev) => (prev === index ? null : prev))}
+              onHoverIn={() => setHovered(index)}
+              onHoverOut={() => setHovered((prev) => (prev === index ? null : prev))}
               onPress={() => choose(item, index, false)}
             />
           ),
@@ -392,7 +406,10 @@ function MenuRow({
   marks,
   mac,
   setNode,
-  onHover,
+  onFocus,
+  onBlur,
+  onHoverIn,
+  onHoverOut,
   onPress,
 }: {
   item: MenuAction;
@@ -400,7 +417,10 @@ function MenuRow({
   marks: boolean;
   mac: boolean;
   setNode: (node: View | null) => void;
-  onHover: () => void;
+  onFocus: () => void;
+  onBlur: () => void;
+  onHoverIn: () => void;
+  onHoverOut: () => void;
   onPress: () => void;
 }) {
   const th = useTheme();
@@ -414,8 +434,11 @@ function MenuRow({
       accessibilityState={{ disabled: item.disabled === true, checked: item.checked }}
       aria-disabled={item.disabled === true}
       testID={item.testID}
-      onHoverIn={onHover}
-      // Not the disabled prop: that would also stop the hover that shows which entry the keyboard is on.
+      onFocus={item.disabled ? undefined : onFocus}
+      onBlur={onBlur}
+      onHoverIn={onHoverIn}
+      onHoverOut={onHoverOut}
+      // Not the disabled prop: that would also stop the hover that shows which entry the pointer is over.
       onPress={item.disabled ? undefined : onPress}
       style={({ pressed }) => ({
         minHeight: th.row + 4,

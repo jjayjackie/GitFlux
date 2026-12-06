@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FileChange } from "../../../shared/schemas.ts";
-import { fileSelectionTargets, intersectSelectedPaths, selectFileRows } from "../../../client/views/files/selection.ts";
+import { fileSelectionTargets, reconcileFileSelection, selectFileRows } from "../../../client/views/files/selection.ts";
+import type { TrackedFileSelection } from "../../../client/views/files/selection.ts";
 import { fileKey, fileNodes, folderKey } from "../../../client/views/files/tree.ts";
 
 const makeFiles = (...paths: string[]): FileChange[] => paths.map((path) => ({ path, status: "M" }));
@@ -54,22 +55,46 @@ test("fileSelectionTargets expands folders, deduplicates nested selections and d
   );
 });
 
-test("intersectSelectedPaths preserves still-present files across concurrent refreshes and folder compaction", () => {
+test("reconcileFileSelection preserves folder contents when refresh commits before tree->list toggle", () => {
   const before = makeFiles("src/a.ts", "src/sub/b.ts", "README.md");
-  const resolved = fileSelectionTargets(fileNodes(before, "tree"), new Set([folderKey("src"), fileKey("README.md")]));
-  const previousPaths = resolved.files.map((file) => file.path);
+  const initialTree = fileNodes(before, "tree");
+  const initialKeys = new Set([folderKey("src"), fileKey("README.md")]);
+  const initial: TrackedFileSelection = {
+    keys: initialKeys,
+    anchor: folderKey("src"),
+    paths: fileSelectionTargets(initialTree, initialKeys).files.map((file) => file.path),
+  };
 
-  // Concurrent refresh removes src/a.ts (which would compact folder "src" into "src/sub" in tree mode).
-  const after = makeFiles("src/sub/b.ts", "README.md");
-  const fromFolder = intersectSelectedPaths(previousPaths, after, folderKey("src"));
-  assert.ok(fromFolder !== null);
-  assert.deepEqual([...fromFolder.keys], [fileKey("src/sub/b.ts"), fileKey("README.md")]);
-  assert.equal(fromFolder.anchor, fileKey("src/sub/b.ts"));
+  // Step 1: status refresh commits first and removes src/a.ts, compacting folder "src" into "src/sub".
+  const afterRefresh = makeFiles("src/sub/b.ts", "README.md");
+  const compactedTree = fileNodes(afterRefresh, "tree");
+  const afterCommit = reconcileFileSelection(initial, compactedTree, afterRefresh);
+  assert.ok(afterCommit !== null);
+  assert.deepEqual([...afterCommit.keys].sort(), [fileKey("README.md"), fileKey("src/sub/b.ts")]);
+  assert.deepEqual(afterCommit.paths, ["src/sub/b.ts", "README.md"]);
+  assert.equal(afterCommit.anchor, fileKey("src/sub/b.ts"));
+  // Stable on repeat reconciliation (no render loop).
+  assert.equal(reconcileFileSelection(afterCommit, compactedTree, afterRefresh), afterCommit);
 
-  const keepAnchor = intersectSelectedPaths(previousPaths, after, fileKey("README.md"));
-  assert.ok(keepAnchor !== null);
-  assert.equal(keepAnchor.anchor, fileKey("README.md"));
+  // Step 2: user subsequently toggles tree -> list; both remaining files stay selected.
+  const listNodes = fileNodes(afterRefresh, "list");
+  const afterToggle = reconcileFileSelection(afterCommit, listNodes, afterRefresh);
+  assert.ok(afterToggle !== null);
+  assert.deepEqual([...afterToggle.keys].sort(), [fileKey("README.md"), fileKey("src/sub/b.ts")]);
 
-  assert.equal(intersectSelectedPaths(["missing.ts"], after, fileKey("missing.ts")), null);
-  assert.equal(intersectSelectedPaths([], after, fileKey("README.md")), null);
+  // Direct tree -> list toggle without intermediate refresh also expands folders.
+  const directList = reconcileFileSelection(initial, fileNodes(before, "list"), before);
+  assert.ok(directList !== null);
+  assert.deepEqual([...directList.keys].sort(), [fileKey("README.md"), fileKey("src/a.ts"), fileKey("src/sub/b.ts")]);
+
+  // Adding a file under an intact selected folder updates tracked paths.
+  const grown = makeFiles("src/a.ts", "src/c.ts", "src/sub/b.ts", "README.md");
+  const afterGrow = reconcileFileSelection(initial, fileNodes(grown, "tree"), grown);
+  assert.ok(afterGrow !== null);
+  assert.deepEqual([...afterGrow.keys], [folderKey("src"), fileKey("README.md")]);
+  assert.ok(afterGrow.paths.includes("src/c.ts"));
+
+  // Staging/removing all selected files clears selection cleanly.
+  const remaining = makeFiles("other.ts");
+  assert.equal(reconcileFileSelection(afterCommit, fileNodes(remaining, "tree"), remaining), null);
 });

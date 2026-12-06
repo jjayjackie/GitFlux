@@ -39,8 +39,8 @@ import { T } from "../../ui/Text.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { registerShortcuts } from "../../web.ts";
 import { FileTree } from "../files/FileTree.tsx";
-import { fileSelectionTargets, intersectSelectedPaths, selectFileRows } from "../files/selection.ts";
-import type { FileSelection } from "../files/selection.ts";
+import { fileSelectionTargets, reconcileFileSelection, selectFileRows } from "../files/selection.ts";
+import type { TrackedFileSelection } from "../files/selection.ts";
 import { fileKey, fileNodes, filterFiles, folderKey, rowCount } from "../files/tree.ts";
 import { statusRefresh } from "../toolbar/useSync.ts";
 import { CommitComposer } from "./CommitComposer.tsx";
@@ -196,7 +196,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const openFile = useOpenFile();
   const actions = useChangeActions(cwd);
   const [room, setRoom] = useState(0);
-  const [selection, setSelection] = useState<(FileSelection & { section: SectionId; batch: boolean }) | null>(null);
+  const [selection, setSelection] = useState<(TrackedFileSelection & { section: SectionId; batch: boolean }) | null>(null);
   const box = useRef<View>(null);
   const folded = {
     conflicts: useCollapsed("changes.section.conflicts"),
@@ -209,46 +209,24 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const hasChanges = status.conflicts.length + status.staged.length + status.changes.length > 0;
   const sectionFiles = { conflicts, staged, changes };
   const activeFiles = selection ? sectionFiles[selection.section] : null;
+  const activeNodes = useMemo(() => (activeFiles ? fileNodes(activeFiles, mode) : null), [activeFiles, mode]);
+  const reconciled = useMemo(
+    () => (selection && activeNodes && activeFiles ? reconcileFileSelection(selection, activeNodes, activeFiles) : null),
+    [selection, activeNodes, activeFiles],
+  );
   const targets = useMemo(
-    () => (selection && activeFiles ? fileSelectionTargets(fileNodes(activeFiles, mode), selection.keys) : null),
-    [selection, activeFiles, mode],
+    () => (reconciled && activeNodes ? fileSelectionTargets(activeNodes, reconciled.keys) : null),
+    [reconciled, activeNodes],
   );
   const selectedFiles = targets?.files ?? [];
-  const hasSelection = selection?.batch === true && selectedFiles.length > 0;
+  const hasSelection = reconciled?.batch === true && selectedFiles.length > 0;
 
   const isFiltered = filter.trim() !== "";
-  const latestFilesRef = useRef(sectionFiles);
-  latestFilesRef.current = sectionFiles;
-  const prevModeRef = useRef(mode);
-  const resolvedPathsRef = useRef<{ section: SectionId; paths: readonly string[] } | null>(null);
-  // Capture resolved paths only while `mode` matches the previous commit so a tree->list flip reads pre-toggle files.
-  if (prevModeRef.current === mode) {
-    resolvedPathsRef.current = selection && selectedFiles.length > 0 ? { section: selection.section, paths: selectedFiles.map((file) => file.path) } : null;
-  }
-
+  useEffect(() => setSelection(null), [filter]);
   useEffect(() => {
-    resolvedPathsRef.current = null;
-    setSelection(null);
-  }, [filter]);
-  useEffect(() => {
-    if (prevModeRef.current === mode) return;
-    prevModeRef.current = mode;
-    const saved = resolvedPathsRef.current;
-    setSelection((current) => {
-      if (!current) return null;
-      const paths = saved && saved.section === current.section ? saved.paths : [];
-      const remapped = intersectSelectedPaths(paths, latestFilesRef.current[current.section], current.anchor);
-      return remapped ? { ...remapped, section: current.section, batch: current.batch } : null;
-    });
-  }, [mode]);
-  useEffect(() => {
-    if (!selection || !targets) return;
-    if (targets.keys.size === 0) {
-      setSelection((current) => (current === selection ? null : current));
-    } else if (targets.keys.size !== selection.keys.size) {
-      setSelection((current) => (current === selection ? { ...selection, keys: targets.keys } : current));
-    }
-  }, [selection, targets]);
+    if (!selection || reconciled === selection) return;
+    setSelection((current) => (current === selection ? reconciled : current));
+  }, [selection, reconciled]);
   useEffect(
     () => registerShortcuts(box.current, (chord) => {
       if (chord !== "Escape" || !hasSelection) return false;
@@ -302,13 +280,18 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
     ) : null;
   const busy = { disabled: actions.disabled, reason: actions.reason };
   const selectIn = (section: SectionId) => ({
-    keys: hasSelection && selection?.section === section ? targets?.keys : undefined,
+    keys: hasSelection && reconciled?.section === section ? targets?.keys : undefined,
     onSelect: (key: string, press: PressMode, rows: readonly { key: string }[]) =>
-      setSelection((current) => ({
-        section,
-        batch: press !== "single" || key.startsWith(folderKey("")),
-        ...selectFileRows(current?.section === section ? current : null, key, press, rows),
-      })),
+      setSelection((current) => {
+        const next = selectFileRows(current?.section === section ? current : null, key, press, rows);
+        const paths = fileSelectionTargets(fileNodes(sectionFiles[section], mode), next.keys).files.map((file) => file.path);
+        return {
+          section,
+          batch: press !== "single" || key.startsWith(folderKey("")),
+          ...next,
+          paths,
+        };
+      }),
   });
   const primaryButtons = (section: SectionId, files: readonly FileChange[], suffix: string, name?: string) => {
     if (section === "staged") {
