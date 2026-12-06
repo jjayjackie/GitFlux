@@ -89,7 +89,7 @@ export function register(server: Registrar, deps: ServerDeps): void {
 
   handle(server, deps, ciStatusRpc, { kind: "read", lock: false }, async ({ hashes }, ctx) => {
     const remoteOutput = await ctx.git(["remote", "-v"], { timeoutMs: CI_TOOL_TIMEOUT_MS }).then(({ stdout }) => stdout, () => null);
-    if (remoteOutput === null) return { statuses: [], retryable: true };
+    if (remoteOutput === null) return { statuses: [], retryable: true as const };
     const remotes = parseRemotes(remoteOutput);
     const configured = remotes.map((remote) => ({ name: remote.name, forge: ciForge(remote.fetchUrl) })).filter((remote) => remote.forge !== null);
     const forge = configured.find((remote) => remote.name === "origin")?.forge ?? configured[0]?.forge;
@@ -98,7 +98,7 @@ export function register(server: Registrar, deps: ServerDeps): void {
     const forgeKey = `${ctx.cwd}\0${forge.host}/${forge.project}`;
     const batch = await recent.lookup(forgeKey, () => fetchCi(ctx.cwd, forge, (stdout) => parseCiBatch(forge, stdout)));
     if (batch.kind === "unavailable") return { statuses: [] };
-    if (batch.kind === "retryable") return { statuses: [], retryable: true };
+    if (batch.kind === "retryable") return { statuses: [], retryable: true as const };
 
     const requested = [...new Set(hashes)];
     const byHash = new Map(batch.data.statuses);
