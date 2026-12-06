@@ -98,3 +98,26 @@ test("reconcileFileSelection preserves folder contents when refresh commits befo
   const remaining = makeFiles("other.ts");
   assert.equal(reconcileFileSelection(afterCommit, fileNodes(remaining, "tree"), remaining), null);
 });
+
+test("reconcileFileSelection keeps a deselected anchor when that row still exists for Shift ranges", () => {
+  const files = makeFiles("a.ts", "b.ts", "c.ts");
+  const nodes = fileNodes(files, "list");
+  const rows = rowKeys([fileKey("a.ts"), fileKey("b.ts"), fileKey("c.ts")]);
+
+  // Select A, Ctrl-select C, Ctrl-deselect A (anchor stays on A while only C is selected).
+  let sel = selectFileRows(null, fileKey("a.ts"), "single", rows);
+  sel = selectFileRows(sel, fileKey("c.ts"), "toggle", rows);
+  sel = selectFileRows(sel, fileKey("a.ts"), "toggle", rows);
+  const tracked: TrackedFileSelection = {
+    ...sel,
+    paths: fileSelectionTargets(nodes, sel.keys).files.map((file) => file.path),
+  };
+
+  const reconciled = reconcileFileSelection(tracked, nodes, files);
+  assert.equal(reconciled, tracked);
+  assert.equal(reconciled?.anchor, fileKey("a.ts"));
+
+  // Shift-click B ranges from A..B rather than B..C.
+  const ranged = selectFileRows(reconciled, fileKey("b.ts"), "range", rows);
+  assert.deepEqual([...ranged.keys], [fileKey("a.ts"), fileKey("b.ts")]);
+});

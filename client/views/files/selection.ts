@@ -65,6 +65,14 @@ function samePaths(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+function hasNodeKey(nodes: readonly FileNode[], key: string): boolean {
+  for (const node of nodes) {
+    if (node.key === key) return true;
+    if (node.kind === "folder" && hasNodeKey(node.children, key)) return true;
+  }
+  return false;
+}
+
 /**
  * Reconciles a tracked selection against updated tree/list nodes and current files. When a folder key disappears
  * (because a status refresh compacted its folder chain or the view switched from tree to list), any previously
@@ -88,7 +96,7 @@ export function reconcileFileSelection<T extends TrackedFileSelection>(
   const finalResolved = nextKeys.size === resolved.keys.size ? resolved : fileSelectionTargets(nodes, nextKeys);
   if (finalResolved.files.length === 0) return null;
   const nextPaths = finalResolved.files.map((file) => file.path);
-  const nextAnchor = finalResolved.keys.has(selection.anchor) ? selection.anchor : fileKey(nextPaths[0]);
+  const nextAnchor = hasNodeKey(nodes, selection.anchor) ? selection.anchor : fileKey(nextPaths[0]);
   if (sameKeySet(selection.keys, finalResolved.keys) && selection.anchor === nextAnchor && samePaths(selection.paths, nextPaths)) {
     return selection;
   }
