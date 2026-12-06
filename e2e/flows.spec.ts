@@ -77,6 +77,49 @@ test("changes: staging a file and unstaging it again", async ({ page }) => {
   expect(problems).toEqual([]);
 });
 
+test("diff: direct line staging via gutter, reviewed checkmark sync, and Compare with Base", async ({ page }) => {
+  const problems = watchProblems(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`/?${new URLSearchParams({ cwd: fixture.workspace, lang: "en", theme: "dark", location: "explorer", width: "380" }).toString()}`);
+  const sidebar = page.getByTestId("preview-panel");
+  const mainWindow = page.getByTestId("preview-workspace-panel");
+  const unstaged = sidebar.getByTestId("ag-changes-unstaged-file-README.md");
+  await expect(unstaged).toBeVisible();
+  await unstaged.click();
+  await expect(mainWindow.getByTestId("ag-diff-body")).toBeVisible();
+  // Toggle Reviewed directly in the diff toolbar and verify checkmark syncs live in the sidebar tree.
+  const reviewedBtn = mainWindow.getByTestId("ag-diff-reviewed");
+  await reviewedBtn.click();
+  await expect(sidebar.getByTestId("ag-changes-unstaged-file-README.md-reviewed")).toBeVisible();
+  await reviewedBtn.click();
+  await expect(sidebar.getByTestId("ag-changes-unstaged-file-README.md-reviewed")).toHaveCount(0);
+  // Pick a changed line directly from the split/unified diff gutter (without switching to Hunks) and stage it.
+  const pick = mainWindow.locator('[data-testid^="ag-diff-pick-"]').first();
+  await expect(pick).toBeVisible();
+  await pick.click();
+  await expect(mainWindow.getByTestId("ag-diff-selection-bar")).toBeVisible();
+  await mainWindow.getByTestId("ag-diff-stage-selected").click();
+  await expect(sidebar.getByTestId("ag-changes-staged-file-README.md")).toBeVisible();
+  // Restore fixture state cleanly by unstaging README.md.
+  await rowAction(sidebar.getByTestId("ag-changes-staged-file-README.md"), sidebar.getByTestId("ag-unstage-README.md"));
+  await expect(sidebar.getByTestId("ag-changes-staged-file-README.md")).toHaveCount(0);
+  // Open Compare with Base from the toolbar Branch submenu and toggle merge-base vs direct mode.
+  await expect(sidebar.getByTestId("ag-toolbar-sync-counts")).toBeVisible();
+  await sidebar.getByTestId("ag-toolbar-more").click();
+  const menu = sidebar.getByTestId("ag-menu");
+  await menu.getByTestId("ag-toolbar-menu-branch").hover();
+  await expect(menu.getByTestId("ag-toolbar-compare-base")).toBeVisible();
+  await menu.getByTestId("ag-toolbar-compare-base").click();
+  await expect(sidebar.getByTestId("ag-compare")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-compare-mode")).toBeVisible();
+  await expect(sidebar.getByTestId("ag-compare-base")).toBeVisible();
+  await sidebar.getByTestId("ag-compare-mode-direct").click();
+  await expect(sidebar.getByTestId("ag-compare-base")).toHaveCount(0);
+  await sidebar.getByTestId("ag-compare-mode-merge-base").click();
+  await expect(sidebar.getByTestId("ag-compare-base")).toBeVisible();
+  expect(problems).toEqual([]);
+});
+
 test("changes: Ctrl/Shift multi-select survives view-mode toggle and narrow VS Code toolbar exposes categorized menu", async ({ page }) => {
   const problems = watchProblems(page);
   await page.setViewportSize({ width: 1280, height: 900 });

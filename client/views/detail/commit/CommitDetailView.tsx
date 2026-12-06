@@ -13,8 +13,10 @@ import { useT } from "../../../i18n/messages.ts";
 import { useOpenViewer } from "../../../state/diffTab.ts";
 import { buildFileSiblings } from "../../../state/diffTabStore.ts";
 import { useFormatTime } from "../../../state/format.ts";
+import { useReviewedFiles } from "../../../state/reviewed.ts";
 import { useGitQuery } from "../../../state/rpc.ts";
 import { useDetail } from "../../../state/selection.ts";
+import { Badge } from "../../../ui/Badge.tsx";
 import { Button } from "../../../ui/Button.tsx";
 import * as codicon from "../../../ui/codicons.ts";
 import { EmptyState } from "../../../ui/EmptyState.tsx";
@@ -63,6 +65,8 @@ export function tidyMenu(items: readonly MenuItem[]): MenuItem[] {
   return out;
 }
 
+const EMPTY_FILES: readonly FileChange[] = [];
+
 export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const th = useTheme();
   const { t } = useT();
@@ -71,6 +75,8 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [infoSize, setInfoSize] = useSplitSize("detail.commitInfo");
   const [filesSize, setFilesSize] = useSplitSize("detail.commitFiles");
+  const commitSource = useMemo(() => ({ kind: "commit" as const, hash: detail.data?.hash ?? hash }), [detail.data?.hash, hash]);
+  const review = useReviewedFiles(cwd, commitSource, detail.data?.files ?? EMPTY_FILES);
   const fileMenu = useFileMenu(cwd, hash);
 
   if (detail.error && !detail.data) return <ErrorNotice error={detail.error} onRetry={() => void detail.refetch()} testID="ag-commit-error" />;
@@ -99,7 +105,7 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
 
   const list = (
     <View style={{ flex: 1, minHeight: 0 }}>
-      {workspaceMode && files.length > 0 && (
+      {(workspaceMode || review.reviewedCount > 0) && files.length > 0 && (
         <View
           style={{
             flexDirection: "row",
@@ -113,9 +119,21 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
             borderColor: th.c.border,
           }}
         >
-          <T size={th.small} tone="muted" lines={1} style={{ flex: 1, minWidth: 0 }}>
-            {t("detail.commitPane.openInWorkspaceHint")}
-          </T>
+          {workspaceMode ? (
+            <T size={th.small} tone="muted" lines={1} style={{ flex: 1, minWidth: 0 }}>
+              {t("detail.commitPane.openInWorkspaceHint")}
+            </T>
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          <Badge
+            text={t("diff.reviewProgress", { reviewed: review.reviewedCount, total: files.length })}
+            tone={review.reviewedCount === files.length ? "success" : "muted"}
+            testID="ag-commit-reviewed"
+          />
+          {review.reviewedCount > 0 && (
+            <IconButton icon="X" label={t("diff.clearReviewed")} onPress={review.clear} testID="ag-commit-reviewed-clear" />
+          )}
         </View>
       )}
       {data.filesTruncated && (
@@ -127,6 +145,7 @@ export function CommitDetailView({ cwd, hash }: { cwd: string; hash: string }) {
         treeId={`commit-${hash}`}
         files={files}
         selectedPath={selected?.path ?? null}
+        reviewedPaths={review.reviewedPaths}
         onOpen={openCommitFile}
         fileMenu={fileMenu}
         empty={<EmptyState compact title={t("detail.commitPane.noFiles")} />}

@@ -395,3 +395,25 @@ export function writeStoredRepo(hostId: string, workspaceId: string, root: strin
     // Full or unavailable storage only skips cross-reload repo validation.
   }
 }
+
+/** Reads a small JSON payload from browser localStorage (web/desktop only; null on native or parse failure). */
+export function readStoredJson<T>(key: string): T | null {
+  if (!isWeb) return null;
+  try {
+    const raw = web().localStorage?.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Writes or removes a small JSON payload in browser localStorage (web/desktop only; swallows quota errors). */
+export function writeStoredJson(key: string, value: unknown | null): void {
+  if (!isWeb) return;
+  try {
+    if (value === null) web().localStorage?.removeItem(key);
+    else web().localStorage?.setItem(key, JSON.stringify(value));
+  } catch {
+    // Full or unavailable storage only drops optional client review-progress persistence.
+  }
+}

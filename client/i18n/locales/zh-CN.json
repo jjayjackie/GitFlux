@@ -318,6 +318,9 @@
       "worktrees": "工作树",
       "showInNav": "在导航中查看",
       "switchBranch": "切换分支…",
+      "compareWithBase": "与基底分支对比",
+      "compareWithBaseNamed": "与 {{base}} 对比",
+      "noBaseBranch": "当前 HEAD 未关联基底或上游分支。",
       "pruneWorktrees": "清理工作树",
       "generateCommit": "生成提交说明（AI）"
     },
@@ -1044,6 +1047,12 @@
     },
     "comparePane": {
       "swap": "交换两侧",
+      "mode": "对比模式",
+      "modeMergeBase": "共同基底",
+      "modeMergeBaseHint": "对比自共同祖先以来的改动（PR 视角，A...B）",
+      "modeDirect": "直接对比",
+      "modeDirectHint": "直接对比两个快照树（A..B）",
+      "baseAt": "基底 {{hash}}",
       "counts": "{{ahead}}，{{behind}}",
       "ahead_other": "{{count}} 个提交仅在 {{name}} 中",
       "behind_other": "{{count}} 个提交仅在 {{name}} 中",
@@ -1085,6 +1094,10 @@
     "copyPath": "复制相对路径",
     "syntaxColours": "语法着色",
     "stageFile": "暂存更改",
+    "reviewed": "已审阅",
+    "markReviewed": "标记已审阅",
+    "reviewProgress": "已审阅 {{reviewed}} / {{total}}",
+    "clearReviewed": "清除已审阅标记",
     "unstageFile": "取消暂存更改",
     "discardFile": {
       "action": "放弃更改…",

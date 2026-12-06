@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MutableRefObject, ReactNode } from "react";
 import { FlatList, PanResponder, Pressable, ScrollView, View } from "react-native";
-import type { CellRendererProps, PressableStateCallbackType, TextStyle, ViewStyle } from "react-native";
+import type { CellRendererProps, GestureResponderEvent, PressableStateCallbackType, TextStyle, ViewStyle } from "react-native";
 import type { FileDiff } from "../../../../shared/rpc/diff.ts";
 import type { TokenLine, Tokens } from "../../../../shared/schemas.ts";
 import { useT } from "../../../i18n/messages.ts";
@@ -44,6 +44,13 @@ export interface DiffNavigator {
   go(delta: 1 | -1): void;
 }
 
+/** Optional line-gutter picker so working-tree split/unified diffs can stage/unstage lines without switching to Hunks. */
+export interface DiffLinePicker {
+  canPick(kind: "add" | "delete", line: number): boolean;
+  isSelected(kind: "add" | "delete", line: number): boolean;
+  onToggle(kind: "add" | "delete", line: number, shift: boolean): void;
+}
+
 export interface DiffBodyProps {
   found: Found;
   sideBySide: boolean;
@@ -57,6 +64,8 @@ export interface DiffBodyProps {
   navigator?: MutableRefObject<DiffNavigator | null>;
   /** Told which change is at the top of the view (from 1; 0 before the first) and how many there are. */
   onPosition?: (current: number, total: number) => void;
+  /** Enables direct line selection via the line-number gutter for staging/unstaging in working diffs. */
+  linePicker?: DiffLinePicker;
   testID?: string;
 }
 
@@ -77,7 +86,7 @@ const keyOf = (item: Item) =>
 const regionKey = ({ original, modified, length }: Region) => `${original}:${modified}:${length}`;
 
 /** The lines, opened at the first change; unchanged ones folded while `collapse` is on; the overview ruler beside them. */
-export function DiffBody({ found, sideBySide, collapse, wrap, fontSize, navigator, onPosition, testID }: DiffBodyProps) {
+export function DiffBody({ found, sideBySide, collapse, wrap, fontSize, navigator, onPosition, linePicker, testID }: DiffBodyProps) {
   const th = useTheme();
   const { t } = useT();
   const { compact, platform } = th;
@@ -285,7 +294,7 @@ export function DiffBody({ found, sideBySide, collapse, wrap, fontSize, navigato
       );
     }
     const { cuts } = shapes!.shaped.get(keyOf(item))!;
-    const common = { width: digits, indicator, code };
+    const common = { width: digits, indicator, code, linePicker };
     if ("file" in item) return <FileLine {...common} number={item.number} text={item.file} tokens={tokensOf(fileTokens, item.number)} cut={cuts[0]} />;
     const revealed = "region" in item;
     const onFold = revealed && item.first ? () => open(item.region, () => folded) : undefined;
@@ -565,12 +574,60 @@ interface Common {
   width: number;
   indicator: number;
   code: TextStyle;
+  linePicker?: DiffLinePicker;
 }
 
-function FileLine({ number, text, tokens, width, code, cut }: Common & { number: number; text: string; tokens?: TokenLine; cut: Cut }) {
+function isShiftPress(event?: GestureResponderEvent): boolean {
+  return (event?.nativeEvent as unknown as { shiftKey?: boolean } | undefined)?.shiftKey === true;
+}
+
+function PickableGutter({
+  kind,
+  line,
+  picker,
+  children,
+}: {
+  kind: "add" | "delete" | null;
+  line: number | null;
+  picker?: DiffLinePicker;
+  children: ReactNode;
+}) {
+  const th = useTheme();
+  const { t } = useT();
+  if (!picker || !kind || line === null || !picker.canPick(kind, line)) {
+    return <>{children}</>;
+  }
+  const picked = picker.isSelected(kind, line);
   return (
-    <View style={{ flexDirection: "row" }}>
-      <LineNumber value={number} width={width} code={code} />
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityLabel={t("diff.hunks.selectLine")}
+      accessibilityState={{ checked: picked }}
+      onPress={(event) => picker.onToggle(kind, line, isShiftPress(event))}
+      testID={`ag-diff-pick-${kind}-${line}`}
+      style={({ hovered }: PressableStateCallbackType & { hovered?: boolean }) => [
+        {
+          flexDirection: "row",
+          boxShadow: picked ? `inset 3px 0 0 ${th.c.accent}` : hovered ? `inset 2px 0 0 ${th.c.foregroundMuted}` : undefined,
+          backgroundColor: picked ? th.selected : hovered ? th.hover : undefined,
+        } as ViewStyle,
+        webStyle({ cursor: "pointer", userSelect: "none" }),
+      ]}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
+function FileLine({ number, text, tokens, width, code, cut, linePicker }: Common & { number: number; text: string; tokens?: TokenLine; cut: Cut }) {
+  const th = useTheme();
+  const pickKind = linePicker?.canPick("add", number) ? "add" : linePicker?.canPick("delete", number) ? "delete" : null;
+  const picked = pickKind !== null && linePicker?.isSelected(pickKind, number) === true;
+  return (
+    <View style={{ flexDirection: "row", backgroundColor: picked ? th.selected : undefined }}>
+      <PickableGutter kind={pickKind} line={number} picker={linePicker}>
+        <LineNumber value={number} width={width} code={code} />
+      </PickableGutter>
       <Marked text={text} tokens={tokens} marks={NO_MARKS} colour="" cut={cut} code={code} />
     </View>
   );
@@ -600,20 +657,25 @@ interface LineProps extends Common {
 }
 
 /** A line of the inline view, numbered in the original and in the modified version, as VS Code numbers them. */
-function InlineLine({ row, tokens, width, indicator, code, revealed, onFold, selecting, cut }: LineProps & { row: InlineRow; cut: Cut }) {
+function InlineLine({ row, tokens, width, indicator, code, revealed, onFold, selecting, cut, linePicker }: LineProps & { row: InlineRow; cut: Cut }) {
   const th = useTheme();
   const colours = th.diff;
   const removed = row.kind === "remove";
+  const pickKind = row.kind === "add" ? "add" : removed ? "delete" : null;
+  const pickLine = row.kind === "add" ? row.modified : removed ? row.original : null;
+  const picked = pickKind !== null && pickLine !== null && linePicker?.isSelected(pickKind, pickLine) === true;
   const side: Side = removed ? "original" : "modified";
   const syntax = removed ? tokensOf(tokens?.original, row.original) : tokensOf(tokens?.modified, row.modified);
   return (
     <View
-      style={{ flexDirection: "row", backgroundColor: row.kind === "add" ? colours.insertedLine : removed ? colours.removedLine : revealed ? colours.unchanged : undefined }}
+      style={{ flexDirection: "row", backgroundColor: picked ? th.selected : row.kind === "add" ? colours.insertedLine : removed ? colours.removedLine : revealed ? colours.unchanged : undefined }}
       {...({ onPointerDown: () => selecting.start(side) } as object)}
     >
-      <LineNumber value={row.original} width={width} code={code} />
-      <LineNumber value={row.modified} width={width} code={code} />
-      <Indicator kind={row.kind} onFold={onFold} width={indicator} code={code} />
+      <PickableGutter kind={pickKind} line={pickLine} picker={linePicker}>
+        <LineNumber value={row.original} width={width} code={code} />
+        <LineNumber value={row.modified} width={width} code={code} />
+        <Indicator kind={row.kind} onFold={onFold} width={indicator} code={code} />
+      </PickableGutter>
       <Marked
         text={row.text}
         tokens={syntax}
@@ -631,18 +693,23 @@ function InlineLine({ row, tokens, width, indicator, code, revealed, onFold, sel
  * A row of the side-by-side view: the original on the left, the modified on the right. In a change, a side with no
  * line, or with a line that wraps onto fewer rows than the other's, is filled out below it.
  */
-function PairLine({ row, tokens, width, indicator, code, revealed, onFold, selecting, cuts }: LineProps & { row: PairRow; cuts: Cut[] }) {
+function PairLine({ row, tokens, width, indicator, code, revealed, onFold, selecting, cuts, linePicker }: LineProps & { row: PairRow; cuts: Cut[] }) {
   const th = useTheme();
   const colours = th.diff;
   const half = (cell: Cell | null, side: Side, cut: Cut) => {
     const kind = side === "original" ? "remove" : "add";
+    const pickKind = row.changed && cell ? (side === "original" ? "delete" : "add") : null;
+    const pickLine = row.changed && cell ? cell.number : null;
+    const picked = pickKind !== null && pickLine !== null && linePicker?.isSelected(pickKind, pickLine) === true;
     const syntax = cell ? tokensOf(side === "original" ? tokens?.original : tokens?.modified, cell.number) : undefined;
     return (
       <View style={{ flex: 1 }} {...({ onPointerDown: () => selecting.start(side) } as object)}>
         {cell && (
-          <View style={{ flexDirection: "row", backgroundColor: row.changed ? (kind === "add" ? colours.insertedLine : colours.removedLine) : revealed ? colours.unchanged : undefined }}>
-            <LineNumber value={cell.number} width={width} code={code} />
-            <Indicator kind={row.changed ? kind : "same"} onFold={onFold} width={indicator} code={code} />
+          <View style={{ flexDirection: "row", backgroundColor: picked ? th.selected : row.changed ? (kind === "add" ? colours.insertedLine : colours.removedLine) : revealed ? colours.unchanged : undefined }}>
+            <PickableGutter kind={pickKind} line={pickLine} picker={linePicker}>
+              <LineNumber value={cell.number} width={width} code={code} />
+              <Indicator kind={row.changed ? kind : "same"} onFold={onFold} width={indicator} code={code} />
+            </PickableGutter>
             <Marked
               text={cell.text}
               tokens={syntax}

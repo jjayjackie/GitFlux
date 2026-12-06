@@ -20,6 +20,7 @@ import { NarrowTabActionsContext, usePane } from "../../layout/pane.ts";
 import { useHost } from "../../state/host.ts";
 import { useOpenViewer } from "../../state/diffTab.ts";
 import { buildConflictSiblings, buildFileSiblings } from "../../state/diffTabStore.ts";
+import { useReviewedFiles } from "../../state/reviewed.ts";
 import { useGitQuery } from "../../state/rpc.ts";
 import { useCommand, useDispatch } from "../../state/selection.ts";
 import { useCollapsed, useViewExtra } from "../../state/view.ts";
@@ -58,6 +59,8 @@ export interface ChangesViewProps {
 type SectionId = "conflicts" | "staged" | "changes";
 type Mode = "tree" | "list";
 const MODES: readonly Mode[] = ["tree", "list"];
+const STAGED_SOURCE: DiffSource = { kind: "staged" };
+const CHANGES_SOURCE: DiffSource = { kind: "changes" };
 
 /** Repositories already told that only part of their changes are listed: once while the app runs, as VS Code does. */
 const warned = new Set<string>();
@@ -208,6 +211,8 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
   const conflicts = useMemo(() => filterFiles(status.conflicts, filter), [status.conflicts, filter]);
   const staged = useMemo(() => filterFiles(status.staged, filter), [status.staged, filter]);
   const changes = useMemo(() => filterFiles(status.changes, filter), [status.changes, filter]);
+  const stagedReview = useReviewedFiles(cwd, STAGED_SOURCE, status.staged);
+  const unstagedReview = useReviewedFiles(cwd, CHANGES_SOURCE, status.changes);
   const hasChanges = status.conflicts.length + status.staged.length + status.changes.length > 0;
   const sectionFiles = { conflicts, staged, changes };
   const activeFiles = selection ? sectionFiles[selection.section] : null;
@@ -408,6 +413,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           multiSelect={selectIn("staged")}
           folderMenu={folderMenuIn("staged")}
           selectedPath={selectedIn("staged")}
+          reviewedPaths={stagedReview.reviewedPaths}
           onOpen={(file) => showDiff({ kind: "staged" }, file)}
           fileActions={(file) => {
             const batch = selectedInBatch("staged", fileKey(file.path));
@@ -463,6 +469,7 @@ function Sections({ cwd, status, filter, mode }: SectionsProps) {
           multiSelect={selectIn("changes")}
           folderMenu={folderMenuIn("changes")}
           selectedPath={selectedIn("changes")}
+          reviewedPaths={unstagedReview.reviewedPaths}
           onOpen={(file) => showDiff({ kind: "changes" }, file)}
           fileActions={(file) => {
             const batch = selectedInBatch("changes", fileKey(file.path));

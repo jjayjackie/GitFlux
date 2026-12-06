@@ -23,7 +23,9 @@ import type { FileChange } from "../../../shared/schemas.ts";
 import { useT } from "../../i18n/messages.ts";
 import { useExpanded } from "../../state/view.ts";
 import { Badge } from "../../ui/Badge.tsx";
+import * as codicon from "../../ui/codicons.ts";
 import { FileIcon, FolderIcon } from "../../ui/FileIcon.tsx";
+import { Glyph } from "../../ui/Glyph.tsx";
 import { MoreButton, useContextMenu } from "../../ui/floating/Menu.tsx";
 import type { MenuItem } from "../../ui/floating/Menu.tsx";
 import { useHint } from "../../ui/floating/Tooltip.tsx";
@@ -55,6 +57,8 @@ export interface FileTreeProps {
     keys?: ReadonlySet<string>;
     onSelect(key: string, mode: PressMode, visibleRows: readonly { key: string }[]): void;
   };
+  /** Optional set of file paths already marked as reviewed in the active scope. */
+  reviewedPaths?: ReadonlySet<string>;
   /** Shown when `files` is empty. */
   empty?: ReactNode;
   /** "tree" groups by folder (default); "list" is flat, the folder dimmed after the name. */
@@ -84,7 +88,7 @@ export function statusKey(file: Pick<FileChange, "status">): "modified" | "added
   }
 }
 
-export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActions, folderActions, fileMenu, folderMenu, multiSelect, empty, mode = "tree", testID }: FileTreeProps): ReactElement {
+export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActions, folderActions, fileMenu, folderMenu, multiSelect, reviewedPaths, empty, mode = "tree", testID }: FileTreeProps): ReactElement {
   const [folded, toggleFolded] = useExpanded(treeId);
   const nodes = useMemo(() => fileNodes(files, mode), [files, mode]);
   const allFolders = useMemo(() => folderKeys(nodes), [nodes]);
@@ -164,7 +168,7 @@ export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActio
         empty={empty}
         guides={mode === "tree"}
         // Rows show what the parent hands them (actions, menus): drawn again when those change.
-        extraData={[fileActions, folderActions, fileMenu, folderMenu, mode]}
+        extraData={[fileActions, folderActions, fileMenu, folderMenu, mode, reviewedPaths]}
         renderRow={(node, row, visibleRows) => {
           const onPress = (event: GestureResponderEvent) => {
             pressed(row.index);
@@ -188,6 +192,7 @@ export function FileTree({ treeId, files, selectedPath = null, onOpen, fileActio
               node={node}
               row={row}
               mode={mode}
+              reviewed={reviewedPaths?.has(node.file.path) === true}
               actions={fileActions}
               menu={fileMenu}
               onPress={onPress}
@@ -273,6 +278,7 @@ function FileRow({
   node,
   row,
   mode,
+  reviewed,
   actions,
   menu,
   onPress,
@@ -281,6 +287,7 @@ function FileRow({
   node: FileLeaf;
   row: TreeRowInfo;
   mode: "tree" | "list";
+  reviewed: boolean;
   actions?: FileTreeProps["fileActions"];
   menu?: FileTreeProps["fileMenu"];
   onPress: (event: GestureResponderEvent) => void;
@@ -310,12 +317,17 @@ function FileRow({
       >
         {mode === "tree" && <TreeTwistie row={row} label={file.path} />}
         <FileIcon path={file.path} size={th.small + 5} />
-        <T lines={1} style={[{ flexShrink: 1, minWidth: 0 }, file.status === "D" ? { textDecorationLine: "line-through" } : null]}>
+        <T lines={1} style={[{ flexShrink: 1, minWidth: 0, opacity: reviewed ? 0.68 : 1 }, file.status === "D" ? { textDecorationLine: "line-through" } : null]}>
           {node.name}
         </T>
         <T size={th.small} tone="muted" lines={1} style={{ flex: 1, flexShrink: 1000, minWidth: 0, marginLeft: after ? 2 : 0 }}>
           {after}
         </T>
+        {reviewed && (
+          <View testID={testID ? `${testID}-reviewed` : undefined} accessibilityLabel={t("diff.reviewed")}>
+            <Glyph icon={codicon.check} size={th.small + 2} color={th.c.statusSuccess} />
+          </View>
+        )}
         {counts && (
           <View style={{ flexDirection: "row", gap: th.space.xs }}>
             {file.additions !== undefined && (

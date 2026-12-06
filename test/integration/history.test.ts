@@ -116,5 +116,11 @@ test("compare: the files between two revisions, and how far apart they are", asy
   assert.deepEqual([comparison.ahead, comparison.behind], [0, 1]);
   assert.deepEqual(comparison.files, [{ path: "side.txt", status: "D", additions: 0, deletions: 1 }]);
   assert.equal(comparison.truncated, false);
+  assert.equal(comparison.mode, "direct");
+  assert.equal(comparison.base, undefined);
+  const mergeBase = await plugin.call(historyCompareRpc, { cwd: repo.cwd, from: "side", to: "main~1", mode: "merge-base" });
+  assert.equal(mergeBase.mode, "merge-base");
+  assert.equal(mergeBase.base, hashes.four);
+  assert.deepEqual(mergeBase.files, []);
   assert.equal((await failure(plugin.call(historyCompareRpc, { cwd: repo.cwd, from: "nope", to: "main" }))).code, "REF_NOT_FOUND");
 });
