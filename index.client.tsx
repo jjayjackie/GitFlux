@@ -15,8 +15,12 @@ import { DiffTabPanel } from "./client/views/diffTab/DiffTabPanel.tsx";
 
 export default function contribute(client: PluginClientContext) {
   const unbindPanels = bindWorkspacePanels({
-    openDiffTab: (workspaceId) => client.openPanel(DIFF_PANEL_ID, { workspaceId, location: "workspace" }),
-    openMainPanel: (workspaceId) => client.openPanel(MAIN_PANEL_ID, { workspaceId, location: "workspace" }),
+    openDiffTab: (workspaceId) => {
+      client.workspaceLayout(workspaceId).open({ panelId: DIFF_PANEL_ID }, { placement: { type: "focused" } });
+    },
+    openMainPanel: (workspaceId) => {
+      client.workspaceLayout(workspaceId).open({ panelId: MAIN_PANEL_ID }, { placement: { type: "focused" } });
+    },
   });
   const removers = [
     client.addWorkspacePanel({
@@ -24,6 +28,7 @@ export default function contribute(client: PluginClientContext) {
       title: messages.message("panel.title"),
       icon: GITFLUX_ICON,
       locations: ["workspace", "explorer"],
+      minWidth: 320,
       Component: Panel,
     }),
     client.addWorkspacePanel({

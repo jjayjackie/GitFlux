@@ -1,6 +1,6 @@
-// Pure Claude provider options for GitFlux's ephemeral commit-message agents on Paseo 0.18.1+.
+// Pure Claude provider options for GitFlux's ephemeral commit-message agents on Paseo 0.22.0+.
 // Zero external imports so both the server bundle and `scripts/plugin-load.mjs` (verifying against the real
-// Paseo 0.18.1 `ClaudeProviderOptionsSchema`, `ClaudeAgentClient`, `SessionAttachments`, and
+// Paseo 0.22.0 `ClaudeProviderOptionsSchema`, `ClaudeAgentClient`, `SessionAttachments`, and
 // `@anthropic-ai/claude-agent-sdk`) test the exact same option builder.
 
 export const CLAUDE_DISALLOWED_TOOLS: readonly string[] = [
@@ -45,7 +45,7 @@ export type ClaudeCommitProviderOptions = {
 export const CLAUDE_COMMIT_SESSION_NAME = "GitFlux commit message";
 
 /**
- * Builds strict Paseo 0.18.1 `ClaudeProviderOptionsSchema`-validated options that:
+ * Builds strict Paseo 0.22.0 `ClaudeProviderOptionsSchema`-validated options that:
  * - disable all built-in tools (`extraArgs.tools = ""`) and deny all built-in & MCP tools (`allowedTools: []`,
  *   `disallowedTools`, `additionalDirectories: []`, and `permissions: { allow: [], ask: [], deny: ["*", "mcp__*", ...] }`),
  *   blocking tools contributed by Paseo, host provider defaults, or other plugins;
@@ -57,7 +57,7 @@ export const CLAUDE_COMMIT_SESSION_NAME = "GitFlux commit message";
  *   `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`,
  *   `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1`, and pinning `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL`
  *   to the selected model ID as defense in depth;
- * - force Paseo 0.18.1's `buildSettingsOptions` (`ultracode: false`, `fast_mode: false`) to fold `extraArgs.settings`
+ * - force Paseo 0.22.0's `buildSettingsOptions` (`ultracode: false`, `fast_mode: false`) to fold `extraArgs.settings`
  *   (`disableAllHooks: true`, `disableBundledSkills: true`, `enableAllProjectMcpServers: false`, `autoMemoryEnabled: false`,
  *   `env`, `permissions`) into `Options.settings` on EVERY model (fastMode and non-fastMode) so a nonempty host provider
  *   default `options.settings` (such as `settings.sandbox` or `settings.permissions`) can never replace or drop

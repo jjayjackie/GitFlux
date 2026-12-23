@@ -1238,7 +1238,7 @@
     "position": "第 {{current}} 个，共 {{total}} 个",
     "changeCount_other": "{{count}} 处更改",
     "openFile": "打开文件",
-    "openFileUnavailable": "只有在网页版和桌面版中才能从面板打开文件",
+    "openFileUnavailable": "此主机无法打开文件",
     "fileHistory": "打开文件历史记录",
     "blame": "显示追溯（Blame）",
     "copyPath": "复制相对路径",

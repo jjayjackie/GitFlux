@@ -3,7 +3,7 @@
 // Shows:
 //   - Scope selector pill (`Auto` / `Staged` / `All` / `Unstaged`) with live file count so the user always knows
 //     whether generation reads staged changes or working-tree changes
-//   - Generate / Cancel button backed by Paseo 0.18.1's streaming `useSubscription` (`git.ai.generate-commit`)
+//   - Generate / Cancel button backed by Paseo 0.22.0's streaming `useSubscription` (`git.ai.generate-commit`)
 //   - Quick settings button opening AiSettingsDialog (Paseo provider/model, custom model ID, prompt injection)
 //   - Preview card showing the generated subject/body, model tag, truncation/sensitive-omitted badges, stale indicator
 //     if the working tree changed since generation, and explicit Apply / Regenerate / Dismiss actions.

@@ -1,12 +1,9 @@
-// Command Center items (architecture §9: "Command Center items everywhere"), in the workspace context. Each opens the
-// panel in the workspace and hands its command to the panel through the command bus (state/selectionStore.ts): a panel
-// already open takes it at once; one just opened takes it when it mounts (it waits up to PENDING_MS). The views handle
-// the commands they own with `useCommand`.
+// Workspace actions and Command Center items. Actions are the Paseo-native command surface, while the command bus
+// still delivers each request to the mounted GitFlux panel after its workspace tab is revealed.
 //
 // Usage (index.client.tsx): const remove = registerCommands(client);
 
-import type { PluginText } from "@getpaseo/plugin";
-import type { PluginClientContext, PluginCommandCenterItemContribution, PluginSerializableIcon, PluginWorkspaceCommandContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSerializableIcon } from "@getpaseo/plugin/client";
 import { messages } from "./i18n/messages.ts";
 import type { MessageKey } from "./i18n/messages.ts";
 import { GITFLUX_BRANCH_PLUS_ICON, GITFLUX_ICON } from "./icon.ts";
@@ -42,21 +39,27 @@ const ITEMS: readonly Item[] = [
 
 /** Registers every item; returns the function that removes them. */
 export function registerCommands(client: PluginClientContext): () => void {
-  const removers = ITEMS.map((item) => {
-    const contribution: PluginCommandCenterItemContribution<PluginText> = {
+  const actionRemovers = ITEMS.map((item) =>
+    client.addAction({
       id: item.id,
       title: messages.message(item.title as never),
       icon: item.icon,
-      keywords: item.keywords,
       context: "workspace",
-      onSelect({ workspace, openPanel }: PluginWorkspaceCommandContext) {
-        openPanel(PANEL_ID, { location: "workspace" });
+      run: ({ workspace, workspaceLayout }) => {
+        workspaceLayout.open({ panelId: PANEL_ID }, { placement: { type: "focused" } });
         // The installation belongs to one host, which the Command Center does not name: null is "this host".
         if (item.command) dispatch(null, workspace.id, item.command);
       },
-    };
-    return client.addCommandCenterItem(contribution);
-  });
+    }),
+  );
+  const itemRemovers = ITEMS.map((item) =>
+    client.addCommandCenterItem({
+      id: item.id,
+      action: item.id,
+      keywords: item.keywords,
+    }),
+  );
+  const removers = [...actionRemovers, ...itemRemovers];
   return () => {
     for (const remove of removers) void remove();
   };

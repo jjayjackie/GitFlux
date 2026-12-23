@@ -1283,7 +1283,7 @@
     "changeCount_one": "{{count}} change",
     "changeCount_other": "{{count}} changes",
     "openFile": "Open File",
-    "openFileUnavailable": "Files can be opened from the panel on the web and the desktop only",
+    "openFileUnavailable": "Open File is unavailable on this host",
     "fileHistory": "Open File History",
     "blame": "Show Blame",
     "copyPath": "Copy Relative Path",

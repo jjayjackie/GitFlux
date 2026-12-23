@@ -2,6 +2,7 @@
 // Lets users pick a Paseo provider, choose a catalog model or enter a custom model ID (including slash-separated IDs),
 // select thinking effort, choose default diff scope/style/language, and edit the prompt injection without leaving the panel.
 
+import { ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, View } from "react-native";
 import { AI_PROMPT_MAX } from "../../../shared/limits.ts";
@@ -161,6 +162,7 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
               <Chip
                 key={provider.id}
                 label={provider.commitEligible ? baseLabel : t("settings.ai.providerId.unsupportedBadge", { name: provider.label })}
+                icon={provider.id}
                 selected={normalizedProviderId === provider.id}
                 disabled={!provider.enabled || !provider.commitEligible}
                 onPress={() => selectProvider(provider.id)}
@@ -348,12 +350,14 @@ export function AiSettingsDialog({ open, onClose, cwd }: DialogProps & AiSetting
 
 function Chip({
   label,
+  icon,
   selected,
   disabled,
   onPress,
   testID,
 }: {
   label: string;
+  icon?: string;
   selected: boolean;
   disabled?: boolean;
   onPress: () => void;
@@ -378,9 +382,10 @@ function Chip({
         opacity: disabled ? 0.45 : pressed ? 0.75 : 1,
       })}
     >
-      <T size={th.small + 1} color={selected ? th.c.accentForeground : th.c.foreground} weight={selected ? "600" : "400"} lines={1}>
-        {label}
-      </T>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs }}>
+        {icon ? <ProviderIcon provider={icon} size={16} color={selected ? th.c.accentForeground : th.c.foreground} /> : null}
+        <T size={th.small + 1} color={selected ? th.c.accentForeground : th.c.foreground} weight={selected ? "600" : "400"} lines={1}>{label}</T>
+      </View>
     </Pressable>
   );
 }
