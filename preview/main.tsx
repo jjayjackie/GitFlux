@@ -8,10 +8,15 @@
 
 import type { PluginText, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import type {
+  PluginActionContribution,
   PluginClientContext,
+  PluginCommandCenterActionItem,
   PluginCommandCenterItemContribution,
+  PluginOpenTabOptions,
+  PluginPanelTarget,
   PluginSettingsScreenContribution,
   PluginTab,
+  PluginWorkspaceLayout,
   PluginWorkspacePanelContribution,
   PluginWorkspacePanelProps,
   PluginWorkspaceRowBadgeItemContribution,
@@ -109,8 +114,8 @@ const clientState: PluginClientStateSource = {
 type PreviewView = { kind: "panel"; id: string; location: "workspace" | "explorer" } | { kind: "settings"; id: string | null } | { kind: "error"; message: string };
 const panels = new Map<string, PluginWorkspacePanelContribution<PluginText>>();
 const settingsScreens = new Map<string, PluginSettingsScreenContribution<PluginText>>();
-const commands = new Map<string, unknown>();
-const actions = new Map<string, unknown>();
+const commands = new Map<string, PluginCommandCenterItemContribution<PluginText> | PluginCommandCenterActionItem>();
+const actions = new Map<string, PluginActionContribution<PluginText>>();
 const workspaceRowBadges = new Map<string, PluginWorkspaceRowBadgeItemContribution<PluginText>>();
 const view = createStore<PreviewView>(preview.screen === "settings" ? { kind: "settings", id: preview.settingsId } : { kind: "panel", id: preview.panelId ?? "gitflux", location: preview.location });
 const companionWorkspacePanel = createStore<string | null>(null);
@@ -120,7 +125,7 @@ function note(method: string, args: unknown[]) {
 }
 
 /** Checks what Paseo checks when a contribution registers: an id, a title, a usable icon. */
-function checkContribution(kind: string, contribution: { id: string; title: unknown; icon?: unknown }, registry: Map<string, unknown>) {
+function checkContribution(kind: string, contribution: { id: string; title?: unknown; icon?: unknown }, registry: Map<string, unknown>) {
   if (!/^[a-z][a-z0-9_-]*$/i.test(contribution.id ?? "")) throw new Error(`${kind} has an invalid id: ${JSON.stringify(contribution.id)}`);
   if (registry.has(contribution.id)) throw new Error(`${kind} ${contribution.id} is registered twice`);
   if ("title" in contribution && contribution.title !== undefined) requirePluginText(contribution.title);
@@ -159,7 +164,7 @@ const implemented = {
     panels.set(contribution.id, contribution);
     return () => void panels.delete(contribution.id);
   },
-  addAction(contribution: { id: string; title: PluginText; icon?: unknown; context: string; run?: (context: { workspace: PluginWorkspaceSnapshot; workspaceLayout: unknown }) => unknown }) {
+  addAction(contribution: PluginActionContribution<PluginText>) {
     note("addAction", [contribution.id]);
     checkContribution("Action", contribution, actions);
     actions.set(contribution.id, contribution);
@@ -181,14 +186,26 @@ const implemented = {
     settingsScreens.set(contribution.id, contribution);
     return () => void settingsScreens.delete(contribution.id);
   },
-  addCommandCenterItem(contribution: PluginCommandCenterItemContribution<PluginText> | { id: string; action: string; keywords?: readonly string[] }) {
+  addCommandCenterItem(contribution: PluginCommandCenterItemContribution<PluginText> | PluginCommandCenterActionItem) {
     note("addCommandCenterItem", [contribution.id]);
-    checkContribution("Command Center item", contribution as { id: string; title?: unknown; icon?: unknown }, commands);
+    checkContribution("Command Center item", contribution, commands);
     commands.set(contribution.id, contribution);
     return () => void commands.delete(contribution.id);
   },
-  workspaceLayout(workspaceId: string) {
-    return { open: (target: { panelId: string; params?: Record<string, unknown> }, options?: { placement?: { type: string } }) => openWorkspaceLayout(workspaceId, target, options) };
+  workspaceLayout(workspaceId: string): PluginWorkspaceLayout {
+    return {
+      workspaceId,
+      open: (target: PluginPanelTarget, options?: PluginOpenTabOptions) => openWorkspaceLayout(workspaceId, target, options),
+      focus: () => {},
+      close: () => {},
+      move: () => {
+        throw new Error("move is not available in the preview");
+      },
+      closePane: () => {},
+      explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+      get: () => ({ panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }),
+      subscribe: () => () => {},
+    };
   },
   openPanel(id: string, options: { workspaceId: string; location?: "workspace" | "explorer" }) {
     note("openPanel", [id, options]);
@@ -399,20 +416,26 @@ function SettingsView({ id }: { id: string | null }) {
 function Palette() {
   const toast = useToast();
   useSyncExternalStore(locale.subscribe, locale.get, locale.get);
-  const run = async (item: unknown) => {
+  const run = async (item: PluginCommandCenterItemContribution<PluginText> | PluginCommandCenterActionItem) => {
     try {
-      if (item && typeof item === "object" && "action" in item) {
-        if (!workspace) throw new Error("Add ?cwd= first");
-        const action = actions.get(String(Reflect.get(item, "action"))) as { run?: (context: unknown) => unknown } | undefined;
-        await action?.run?.({ ...capabilities, context: "workspace", workspace, workspaceLayout: implemented.workspaceLayout(WORKSPACE_ID) });
+      if ("action" in item) {
+        const action = actions.get(item.action);
+        if (!action?.run) return;
+        if (action.context === "workspace") {
+          if (!workspace) throw new Error("Add ?cwd= first");
+          await action.run({ ...capabilities, context: "workspace", workspace, workspaceLayout: implemented.workspaceLayout(WORKSPACE_ID), openPanel: (id, options) => implemented.openPanel(id, { workspaceId: WORKSPACE_ID, ...options }) });
+        } else if (action.context === "global") {
+          await action.run({ ...capabilities, context: "global" });
+        } else {
+          throw new Error("Agent actions need an agent, which the preview does not have");
+        }
         return;
       }
-      const command = item as PluginCommandCenterItemContribution<PluginText>;
-      if (command.context === "workspace") {
+      if (item.context === "workspace") {
         if (!workspace) throw new Error("Add ?cwd= first");
-        await command.onSelect({ ...capabilities, context: "workspace", workspace, workspaceLayout: implemented.workspaceLayout(WORKSPACE_ID), openPanel: (id, options) => implemented.openPanel(id, { workspaceId: WORKSPACE_ID, ...options }) });
-      } else if (command.context === "global") {
-        await command.onSelect({ ...capabilities, context: "global" });
+        await item.onSelect({ ...capabilities, context: "workspace", workspace, workspaceLayout: implemented.workspaceLayout(WORKSPACE_ID), openPanel: (id, options) => implemented.openPanel(id, { workspaceId: WORKSPACE_ID, ...options }) });
+      } else if (item.context === "global") {
+        await item.onSelect({ ...capabilities, context: "global" });
       } else {
         throw new Error("Agent Command Center items need an agent, which the preview does not have");
       }
@@ -424,13 +447,12 @@ function Palette() {
   return (
     <View testID="preview-palette" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, padding: 6, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
       {[...commands.values()].map((item) => {
-        const id = String(Reflect.get(item, "id"));
-        const action = Reflect.get(item, "action");
-        const actionEntry = action ? (actions.get(String(action)) as { title?: unknown } | undefined) : undefined;
-        const title = action ? runtime.resolve(actionEntry?.title ?? id) : runtime.resolve(Reflect.get(item, "title"));
-        return <Pressable key={id} testID={`preview-command-${id}`} accessibilityRole="button" onPress={() => void run(item)} style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.border }}>
-          <Text style={{ color: colors.foreground, fontSize: 12 }}>{String(title)}</Text>
-        </Pressable>;
+        const title = "action" in item ? runtime.resolve(actions.get(item.action)?.title ?? item.id) : runtime.resolve(item.title);
+        return (
+          <Pressable key={item.id} testID={`preview-command-${item.id}`} accessibilityRole="button" onPress={() => void run(item)} style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.border }}>
+            <Text style={{ color: colors.foreground, fontSize: 12 }}>{title}</Text>
+          </Pressable>
+        );
       })}
     </View>
   );

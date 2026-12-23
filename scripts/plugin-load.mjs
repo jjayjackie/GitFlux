@@ -306,13 +306,15 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
       { agentId: `verify-${providerId}-${model}`, env: {} },
     );
     const built = await session.buildOptions("plan");
+    // Paseo 0.22+ returns `{ options, promptSnapshot, mcpPlan }` instead of bare `ClaudeOptions`.
+    const builtOptions = built && typeof built === "object" && "options" in built && built.options ? built.options : built;
     /** @type {string[] | null} */
     let capturedArgs = null;
     try {
       const q = claudeSdkMod.query({
         prompt: "test",
         options: {
-          ...built,
+          ...builtOptions,
           spawnClaudeCodeProcess(spawnOpts) {
             capturedArgs = spawnOpts.args;
             throw new Error("STOP_AFTER_CAPTURE");
