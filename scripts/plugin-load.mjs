@@ -123,7 +123,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
   const sdkPath = resolveInPrefix(prefix, "@anthropic-ai/claude-agent-sdk", "sdk.mjs");
   if (!optionsPath || !agentPath || !registryPath || !attachmentsPath || !sdkPath) {
     const missing = `options=${Boolean(optionsPath)} agent=${Boolean(agentPath)} registry=${Boolean(registryPath)} attachments=${Boolean(attachmentsPath)} sdk=${Boolean(sdkPath)}`;
-    if (strict) throw new Error(`Could not locate real Paseo 0.18.1 Claude adapter modules (${missing})`);
+    if (strict) throw new Error(`Could not locate real Paseo Claude adapter modules (${missing})`);
     log(`skipping real Claude adapter check on Paseo ${options.paseoVersion} (${missing})`);
     return;
   }
@@ -361,7 +361,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
 
   await verifyMultiProviderSchemasAndContracts(prefix, strict, registryMod, claudeOptionsMod, noopLogger);
 
-  // 2. Live recording-endpoint verification with real `@anthropic-ai/claude-code` CLI (on strict Paseo 0.18.1 job):
+  // 2. Live recording-endpoint verification with real `@anthropic-ai/claude-code` CLI (on strict Paseo jobs):
   //    starts a local mock Anthropic `/v1/messages` server + real `UserPromptSubmit` hook trap, executes a full turn
   //    through Paseo's real `ProviderRegistry` with nonempty host `options.settings` for both `claude` and derived
   //    `openrouter`, and asserts ONLY the selected model is requested, zero tools are advertised, and hooks never fire.
@@ -996,7 +996,7 @@ try {
     await install(host);
     await expectRunning(host);
     if (cliPrefix) {
-      await verifyClaudeAdapterIsolation(cliPrefix, options.paseoVersion === "0.18.1");
+      await verifyClaudeAdapterIsolation(cliPrefix, options.paseoVersion === "0.22.0" || options.paseoVersion === "latest");
     }
   } else {
     const a = await startHost("A");

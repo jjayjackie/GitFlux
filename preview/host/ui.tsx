@@ -4,7 +4,7 @@
 // take and report values). Text drawn here is the host's, not the plugin's, so it is not translated.
 
 import { findSvgIconProblem, type PluginIconProps } from "@getpaseo/plugin";
-import type { PluginIcon } from "@getpaseo/plugin/client";
+import type { PluginIcon, PluginProviderIconProps } from "@getpaseo/plugin/client";
 import * as Lucide from "lucide-react";
 import { createElement, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
@@ -57,6 +57,11 @@ export function Icon(props: IconProps) {
   }
   if (icon) return createElement(icon as ComponentType<PluginIconProps>, { size, color });
   return null;
+}
+
+/** Preview stand-in for Paseo's provider glyph. Unknown providers use the host's standard bot fallback. */
+export function ProviderIcon({ size = 24, color = colors.foreground }: PluginProviderIconProps) {
+  return <Icon name="Bot" size={size} color={color} />;
 }
 
 // --- modal ---------------------------------------------------------------------------------------------------------

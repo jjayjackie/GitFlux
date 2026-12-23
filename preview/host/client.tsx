@@ -15,12 +15,24 @@ import type { SettingsDefinition } from "@getpaseo/plugin";
 import type { PluginHostSummary, SettingsState } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ZodType, output as ZodOutput } from "zod";
-import { createStore, host, invoke, offline, record } from "./runtime.ts";
+import { createStore, host, invoke, offline, openWorkspaceLayout, record } from "./runtime.ts";
 
 export { useAgent, useWorkspace } from "@paseo-sdk-dist/client/client-state.js";
 export { usePaseo } from "@paseo-sdk-dist/client/paseo-context.js";
 export { useRpc, useSubscription } from "@paseo-sdk-dist/client/rpc-context.js";
 export { useTabState } from "@paseo-sdk-dist/client/tab.js";
+export function useWorkspaceLayout(workspaceId: string) {
+  return useMemo(() => ({
+    open: (target: { panelId: string; params?: Record<string, unknown> }, options?: { placement?: { type: string; paneId?: string; side?: string; size?: number }; intent?: string }) => openWorkspaceLayout(workspaceId, target, options),
+    focus: () => {},
+    close: () => {},
+    move: () => { throw new Error("move is not available in the preview"); },
+    closePane: () => {},
+    explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+    get: () => ({ panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }),
+    subscribe: () => () => {},
+  }), [workspaceId]);
+}
 export { defineTranslations, useTranslation } from "@paseo-sdk-dist/client/translations.js";
 
 // --- hosts ---------------------------------------------------------------------------------------------------------
