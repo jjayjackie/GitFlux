@@ -709,9 +709,22 @@ async function verifyMultiProviderSchemasAndContracts(prefix, strict, registryMo
       const launch = buildProviderCommitLaunch({ adapter, modelId, modes });
       const entry = registry[providerId];
       if (entry) {
-        // Must NEVER throw ToolPolicyUnsupportedError on any provider!
-        const withPolicy = entry.applyToolPolicy({ provider: providerId, cwd: scratch }, launch.toolPolicy);
-        assert.equal(withPolicy.provider, providerId);
+        if (typeof entry.applyToolPolicy === "function") {
+          // Legacy Paseo (<0.22): must NEVER throw ToolPolicyUnsupportedError on any provider!
+          const withPolicy = entry.applyToolPolicy({ provider: providerId, cwd: scratch }, launch.toolPolicy);
+          assert.equal(withPolicy.provider, providerId);
+        } else if (typeof entry.resolveCreateConfig === "function") {
+          // Paseo 0.22+: validate mode & providerOptions through ProviderDefinition.resolveCreateConfig.
+          const resolved = entry.resolveCreateConfig({
+            provider: providerId,
+            requestedMode: launch.modeId,
+            availableModes: modes.map((mode) => ({ id: mode.id, label: mode.id })),
+            parent: null,
+            unattended: false,
+            providerOptions: launch.options,
+          });
+          assert.equal(resolved.modeId, launch.modeId);
+        }
         const merged = clients[providerId].effectiveOptions(launch.options);
         if (validateSchema) validateSchema(merged, launch, adapter);
       } else if (validateSchema) {
