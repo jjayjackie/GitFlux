@@ -11,7 +11,7 @@ on any host Paseo reaches, from a desktop to a phone.
 
 [![CI](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjayjackie/GitFlux?sort=semver)](https://github.com/jjayjackie/GitFlux/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.18.1-5b6cff)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.22.0-5b6cff)](https://paseo.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -151,8 +151,9 @@ Shortcuts work in the desktop app and in a browser. Every action is also a butto
 
 ## Install
 
-**Requirements:** Paseo 0.18.1 or later. On each host that runs the plugin: `git` 2.35 or later and `npm` on the
+**Requirements:** Paseo 0.22.0 or later. On each host that runs the plugin: `git` 2.35 or later and `npm` on the
 daemon's `PATH`.
+GitFlux uses Paseo 0.22.4 native workspace layout, actions and shortcuts. Open File works on desktop, web, iOS and Android, with Windows drive paths normalized safely. CI links use Paseo unified external URL handling and AI provider selectors show Paseo provider icons.
 
 **From Git** (recommended):
 

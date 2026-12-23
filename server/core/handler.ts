@@ -39,7 +39,7 @@ import { fixedPolicy, snapshot, type PolicyReader } from "./safety.ts";
 import { redact } from "./sanitize.ts";
 import { assertRepoRoot, assertWorkspaceDir } from "./validate.ts";
 
-/** Paseo daemon API passed by Paseo 0.18.1 into plugin handlers. */
+/** Paseo daemon API passed by Paseo 0.22.0 into plugin handlers. */
 export type ServerPaseoApi = PluginHandlerContext["paseo"];
 
 /**
@@ -107,7 +107,7 @@ export interface HandlerContext extends GitTools {
   name: string;
   kind: GitKind;
   deps: ServerDeps;
-  /** The host daemon's Paseo API when supplied by Paseo 0.18.1+. */
+  /** The host daemon's Paseo API when supplied by Paseo 0.22.0+. */
   paseo?: ServerPaseoApi;
   /** GitTools for another folder, with the same default kind and deadlines. */
   at(cwd: string): GitTools;

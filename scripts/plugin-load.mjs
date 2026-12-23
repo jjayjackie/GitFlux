@@ -123,7 +123,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
   const sdkPath = resolveInPrefix(prefix, "@anthropic-ai/claude-agent-sdk", "sdk.mjs");
   if (!optionsPath || !agentPath || !registryPath || !attachmentsPath || !sdkPath) {
     const missing = `options=${Boolean(optionsPath)} agent=${Boolean(agentPath)} registry=${Boolean(registryPath)} attachments=${Boolean(attachmentsPath)} sdk=${Boolean(sdkPath)}`;
-    if (strict) throw new Error(`Could not locate real Paseo 0.18.1 Claude adapter modules (${missing})`);
+    if (strict) throw new Error(`Could not locate real Paseo Claude adapter modules (${missing})`);
     log(`skipping real Claude adapter check on Paseo ${options.paseoVersion} (${missing})`);
     return;
   }
@@ -306,13 +306,15 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
       { agentId: `verify-${providerId}-${model}`, env: {} },
     );
     const built = await session.buildOptions("plan");
+    // Paseo 0.22+ returns `{ options, promptSnapshot, mcpPlan }` instead of bare `ClaudeOptions`.
+    const builtOptions = built && typeof built === "object" && "options" in built && built.options ? built.options : built;
     /** @type {string[] | null} */
     let capturedArgs = null;
     try {
       const q = claudeSdkMod.query({
         prompt: "test",
         options: {
-          ...built,
+          ...builtOptions,
           spawnClaudeCodeProcess(spawnOpts) {
             capturedArgs = spawnOpts.args;
             throw new Error("STOP_AFTER_CAPTURE");
@@ -361,7 +363,7 @@ async function verifyClaudeAdapterIsolation(prefix, strict) {
 
   await verifyMultiProviderSchemasAndContracts(prefix, strict, registryMod, claudeOptionsMod, noopLogger);
 
-  // 2. Live recording-endpoint verification with real `@anthropic-ai/claude-code` CLI (on strict Paseo 0.18.1 job):
+  // 2. Live recording-endpoint verification with real `@anthropic-ai/claude-code` CLI (on strict Paseo jobs):
   //    starts a local mock Anthropic `/v1/messages` server + real `UserPromptSubmit` hook trap, executes a full turn
   //    through Paseo's real `ProviderRegistry` with nonempty host `options.settings` for both `claude` and derived
   //    `openrouter`, and asserts ONLY the selected model is requested, zero tools are advertised, and hooks never fire.
@@ -707,9 +709,22 @@ async function verifyMultiProviderSchemasAndContracts(prefix, strict, registryMo
       const launch = buildProviderCommitLaunch({ adapter, modelId, modes });
       const entry = registry[providerId];
       if (entry) {
-        // Must NEVER throw ToolPolicyUnsupportedError on any provider!
-        const withPolicy = entry.applyToolPolicy({ provider: providerId, cwd: scratch }, launch.toolPolicy);
-        assert.equal(withPolicy.provider, providerId);
+        if (typeof entry.applyToolPolicy === "function") {
+          // Legacy Paseo (<0.22): must NEVER throw ToolPolicyUnsupportedError on any provider!
+          const withPolicy = entry.applyToolPolicy({ provider: providerId, cwd: scratch }, launch.toolPolicy);
+          assert.equal(withPolicy.provider, providerId);
+        } else if (typeof entry.resolveCreateConfig === "function") {
+          // Paseo 0.22+: validate mode & providerOptions through ProviderDefinition.resolveCreateConfig.
+          const resolved = entry.resolveCreateConfig({
+            provider: providerId,
+            requestedMode: launch.modeId,
+            availableModes: modes.map((mode) => ({ id: mode.id, label: mode.id })),
+            parent: null,
+            unattended: false,
+            providerOptions: launch.options,
+          });
+          assert.equal(resolved.modeId, launch.modeId);
+        }
         const merged = clients[providerId].effectiveOptions(launch.options);
         if (validateSchema) validateSchema(merged, launch, adapter);
       } else if (validateSchema) {
@@ -996,7 +1011,7 @@ try {
     await install(host);
     await expectRunning(host);
     if (cliPrefix) {
-      await verifyClaudeAdapterIsolation(cliPrefix, options.paseoVersion === "0.18.1");
+      await verifyClaudeAdapterIsolation(cliPrefix, options.paseoVersion === "0.22.0" || options.paseoVersion === "latest");
     }
   } else {
     const a = await startHost("A");

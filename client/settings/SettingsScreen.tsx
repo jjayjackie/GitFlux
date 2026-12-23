@@ -7,7 +7,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useSettings } from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
-import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { ProviderIcon, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { View } from "react-native";
 import { AI_PROMPT_MAX, PROTECTED_BRANCHES_MAX } from "../../shared/limits.ts";
@@ -349,6 +349,7 @@ function AiControls({ settings }: { settings: Loaded<AiCommitSettings> }) {
           onValueChange={changeProvider}
           testID="ag-setting-ai-providerId"
         />
+        {selectedProvider && <SettingsRow label={selectedProvider.label} testID="ag-setting-ai-provider-icon"><ProviderIcon provider={selectedProvider.id} size={18} /></SettingsRow>}
         {selectedProvider && !selectedProvider.commitEligible && (
           <SettingsRow
             label={t("settings.ai.providerId.unsupportedBadge", { name: selectedProvider.label })}

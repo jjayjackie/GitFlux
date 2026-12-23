@@ -112,7 +112,7 @@ function writeViewerEntry(key: string, next: ViewerState): void {
   }
 }
 
-/** Binds Paseo's `client.openPanel` from `index.client.tsx`. Returns the cleanup function. */
+/** Binds Paseo's workspace-layout opener from `index.client.tsx`. Returns the cleanup function. */
 export function bindWorkspacePanels(next: PanelOpeners): () => void {
   openers = next;
   return () => {

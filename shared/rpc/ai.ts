@@ -1,5 +1,5 @@
 // AI commit message RPCs and streaming generation subscription, powered by the host Paseo daemon's configured
-// providers and custom models (SDK 0.18.1+).
+// providers and custom models (SDK 0.22.0+).
 
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";

@@ -1,4 +1,4 @@
-// Paseo-backed AI commit message generation (SDK 0.18.1+).
+// Paseo-backed AI commit message generation (SDK 0.22.0+).
 //
 // Exposes:
 //   git.ai.catalog           read-only provider & model discovery via `ctx.paseo.providers`
@@ -212,7 +212,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Resolves the effective host provider options record matching Paseo 0.18.1 `provider-registry.js`:
+ * Resolves the effective host provider options record matching Paseo 0.22.0 `provider-registry.js`:
  * - Within an entry, `options ?? params` (`options` wins as a whole record over legacy `params`).
  * - Across `extends`, a derived provider's own `options ?? params` replaces its parent's record;
  *   only when absent does it inherit the parent's effective options.
@@ -684,7 +684,7 @@ async function resolveModelSelection(
   return { providerId, modelId, ...(thinkingOptionId ? { thinkingOptionId } : {}) };
 }
 
-// --- SDK-derived agent & timeline types (Paseo 0.18.1+) ------------------------------------------
+// --- SDK-derived agent & timeline types (Paseo 0.22.0+) ------------------------------------------
 
 type PaseoApi = NonNullable<ServerPaseoApi>;
 type PaseoAgentCreateInput = Parameters<PaseoApi["agents"]["create"]>[0];

@@ -1,7 +1,7 @@
 {
   "name": "gitflux",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "A full Git client beside every Paseo workspace: staging, AI commits, branches, remotes, tags, stashes, worktrees, submodules, history and conflicts",
   "license": "MIT",
   "type": "module",
@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
-    "@getpaseo/plugin": "0.18.1",
+    "@getpaseo/plugin": "0.22.4",
     "@playwright/test": "^1.65.1",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",

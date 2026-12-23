@@ -1,4 +1,4 @@
-// Paseo 0.18.1 sidebar workspace row badge: surfaces Git conflicts, dirty change counts, and ahead/behind status
+// Paseo 0.22.0 sidebar workspace row badge: surfaces Git conflicts, dirty change counts, and ahead/behind status
 // directly on Paseo's workspace list row using our three-node codicon.gitBranch icon and shared query cache.
 
 import type { PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";

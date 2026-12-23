@@ -30,6 +30,7 @@ import { RefBadges } from "./RefBadges.tsx";
 
 /** Lines of the message a card shows before it is cut: the commit details show the rest. */
 const CARD_MESSAGE_LINES = 20;
+const isExternalHttpUrl = (value: string) => /^https:\/\//i.test(value);
 
 const CI_MARKS: Record<CiState, { icon: IconSource; tone: Tone }> = {
   success: { icon: codicon.check, tone: "success" },
@@ -80,7 +81,13 @@ export function CiRuns({ cwd, hash, ci }: { cwd: string; hash: string; ci?: CiSt
             key={run.id}
             accessibilityRole="link"
             accessibilityLabel={t("graph.ci.openRun", { name })}
-            onPress={() => void openExternalUrl(run.url).catch(() => toast.error(t("graph.ci.openFailed")))}
+            onPress={() => {
+              if (!isExternalHttpUrl(run.url)) {
+                toast.error(t("graph.ci.openFailed"));
+                return;
+              }
+              void openExternalUrl(run.url).catch(() => toast.error(t("graph.ci.openFailed")));
+            }}
             style={{ flexDirection: "row", alignItems: "center", gap: th.space.xs }}
           >
             <CiBadge state={run.state} />

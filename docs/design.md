@@ -40,7 +40,8 @@ Text is Paseo's, in its font and smoothed as Paseo smooths it. Code in the diff 
 - **No editor.** There is no gutter to mark changes in, no merge editor, no editor to write a commit message in. By default, diffs, merge conflicts and blame open full-width in GitFlux's dedicated main workspace panel (`gitflux-diff`) so narrow Explorer sidebars stay uncluttered; a host preference (`diffPlacement: "panel"`) switches them back into the main panel's detail column.
 - **No terminal.** Git runs without one, so a password, passphrase or host-key prompt cannot be answered: the daemon's user needs an SSH agent or a credential helper.
 - **Settings per host.** Plugin settings (`safety`, `view`, `ai`) are stored per host, so view and AI preferences are shared by everyone on that host.
-- **Workspace row badge.** Paseo 0.18.1 lets plugins render a compact status badge beside each workspace row (via `addWorkspaceRowBadgeItem`); the full repository list still carries per-repo ahead/behind and operation details inside the panel.
+- **Workspace row badge.** Paseo 0.22.0 lets plugins render a compact status badge beside each workspace row (via `addWorkspaceRowBadgeItem`); the full repository list still carries per-repo ahead/behind and operation details inside the panel.
+  GitFlux also uses Paseo native workspace layout, actions, shortcuts, external URL opening and provider icons.
 - **Phones.** In the compact layout rows are taller, and the repository list takes at most a quarter of the panel.
 - **Agents run in the same app.** Restarting Paseo, or disabling and enabling the plugin, interrupts them.
 

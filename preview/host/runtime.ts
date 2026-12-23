@@ -89,6 +89,12 @@ export const record = {
   toasts: [] as { message: string; variant: string }[],
 };
 
+type LayoutTarget = { panelId: string; params?: Record<string, unknown> };
+type LayoutOptions = { placement?: { type: string; paneId?: string; side?: string; size?: number }; intent?: string };
+let layoutOpener: (workspaceId: string, target: LayoutTarget, options?: LayoutOptions) => { tabId: string; paneId: string | null } = () => { throw new Error("workspaceLayout is not available in the preview"); };
+export function setWorkspaceLayoutOpener(opener: typeof layoutOpener): void { layoutOpener = opener; }
+export function openWorkspaceLayout(workspaceId: string, target: LayoutTarget, options?: LayoutOptions) { return layoutOpener(workspaceId, target, options); }
+
 function previewHeaders(): Record<string, string> {
   return preview.aiFixture
     ? { "content-type": "application/json", "x-preview-ai-fixture": "1" }

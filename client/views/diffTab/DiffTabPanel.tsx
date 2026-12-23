@@ -2,7 +2,7 @@
 // conflicts, and blame alongside Paseo's Explorer sidebar (or as a dedicated main workspace tab), so narrow sidebars
 // stay focused on files and commit lists. Persists the last target in the tab's state so reloading Paseo restores it.
 
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type { PluginTab, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useWorkspace } from "@getpaseo/plugin/client";
 import { Loading } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef } from "react";
@@ -46,7 +46,7 @@ export function DiffTabPanel({ theme, layout, host, workspaceId, tab }: PluginWo
               <DiffTabSurfaceContext.Provider value={true}>
                 <DialogHost>
                   <FileOpener>
-                    <DiffTabBody />
+                    <DiffTabBody tab={tab} />
                   </FileOpener>
                 </DialogHost>
               </DiffTabSurfaceContext.Provider>
@@ -81,7 +81,7 @@ function useDiffTabShortcuts() {
   );
 }
 
-function DiffTabBody() {
+function DiffTabBody({ tab }: { tab: PluginTab }) {
   const th = useTheme();
   const { t } = useT();
   const { hostId, workspaceId } = useScope();
@@ -167,6 +167,21 @@ function DiffTabBody() {
       : target?.kind === "file"
         ? target.file
         : null;
+  const { setTitle } = tab;
+  useEffect(() => {
+    if (!target) {
+      setTitle(null);
+      return () => setTitle(null);
+    }
+    const path = target.kind === "file" ? (displayFile ?? target.file).path : target.path;
+    const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? path;
+    let title = name;
+    if (target.kind === "conflict") title = `${t("detail.header.conflict")} · ${name}`;
+    else if (target.kind === "blame") title = `${t("detail.header.blame")} · ${name}`;
+    else if (target.source.kind === "commit") title = `${name} · ${shortRev(target.source.hash)}`;
+    setTitle(title);
+    return () => setTitle(null);
+  }, [displayFile, setTitle, t, target]);
 
   const switchToPanelMode = async () => {
     if (switchingRef.current) return;

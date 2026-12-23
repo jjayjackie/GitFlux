@@ -1,19 +1,19 @@
 // Opens a file in Paseo's own file tab, the one its file tree opens. Adapted from upstream's paseo-source-control: client/openFile.tsx.
 //
-// A plugin has no call for that yet: https://github.com/getpaseo/paseo/discussions/7585. Paseo's Markdown does it,
-// though: a press on a link to a file opens the file there. So the panel draws a hidden link and presses it from code,
-// as https://github.com/getpaseo/paseo/discussions/8344 does. That needs the link to be an element of a web page, which
-// it is on the desktop and in a browser only; elsewhere there is no Open File (`useOpenFile()` is null).
+// Paseo 0.22 provides a native workspace layout file panel. The Markdown link remains a bounded fallback for preview
+// hosts and older clients that do not expose `paseo/file`, so `useOpenFile()` has the same behavior on every platform.
 //
 // Usage:
 //   const openFile = useOpenFile();          // layout/Panel.tsx mounts the FileOpener
 //   {openFile && <IconButton icon={codicon.goToFile} label={t(…)} onPress={() => openFile(`${cwd}/${file.path}`)} />}
 
+import { useWorkspaceLayout } from "@getpaseo/plugin/client";
 import { Markdown, useToast } from "@getpaseo/plugin/client/ui";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { View } from "react-native";
 import { useT } from "../i18n/messages.ts";
+import { useScope } from "../state/selection.ts";
 import { clickFirstLink } from "../web.ts";
 import { fileLink } from "./fileLink.ts";
 import { useTheme } from "./theme.ts";
@@ -25,6 +25,8 @@ const PATIENCE_MS = 2000; // how long Paseo may take to draw the link
 /** Holds the hidden link. Put it around everything that opens files. */
 export function FileOpener({ children }: { children: ReactNode }) {
   const { platform } = useTheme();
+  const { workspaceId } = useScope();
+  const layout = useWorkspaceLayout(workspaceId);
   const { t } = useT();
   const toast = useToast();
   const fail = useRef<(path: string) => void>(() => {});
@@ -45,7 +47,16 @@ export function FileOpener({ children }: { children: ReactNode }) {
     press();
     return () => clearTimeout(timer);
   }, [asked]);
-  const open = platform === "web" ? (path: string) => ask((last) => ({ path, n: (last?.n ?? 0) + 1 })) : null;
+  const open = useCallback((path: string) => {
+    try {
+      layout.open({ panelId: "paseo/file", params: { path } });
+      return;
+    } catch {
+      // Preview and older hosts may not expose the native file panel. Keep the web Markdown bridge as a fallback.
+    }
+    if (platform === "web") ask((last) => ({ path, n: (last?.n ?? 0) + 1 }));
+    else fail.current(path);
+  }, [layout, platform]);
   return (
     <OpenContext.Provider value={open}>
       {children}

@@ -1,4 +1,4 @@
-// Pure multi-provider option & launch builders for GitFlux's ephemeral commit-message agents on Paseo 0.18.1+.
+// Pure multi-provider option & launch builders for GitFlux's ephemeral commit-message agents on Paseo 0.22.0+.
 // Zero external npm imports so both the server bundle and `scripts/plugin-load.mjs` (validating against real Paseo
 // provider option schemas and `ProviderRegistry.applyToolPolicy`) exercise the exact same logic.
 
@@ -242,7 +242,7 @@ function findPlanOrSafeModeId(modes: readonly ProviderModeLike[], preferred: rea
 }
 
 /**
- * Constructs per-adapter launch settings matching Paseo 0.18.1+ provider contracts:
+ * Constructs per-adapter launch settings matching Paseo 0.22.0+ provider contracts:
  * - Only `claude`, `codex`, and `opencode` set `toolPolicy: { preapproved: [] }` (`supportsExactMcpPreapproval: true`).
  * - All other providers omit `toolPolicy` so Paseo never throws `ToolPolicyUnsupportedError`.
  * - Every adapter's `options` strictly conforms to its Paseo schema (or stays `undefined` for schema-less/strict-minimal providers).

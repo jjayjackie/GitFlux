@@ -5,4 +5,12 @@
 
 const part = (name: string) => encodeURIComponent(name).replace(/[()]/g, (bracket) => `%${bracket.charCodeAt(0).toString(16).toUpperCase()}`);
 
-export const fileLink = (path: string) => `[open](${path.split("/").map(part).join("/")})`;
+/** Keep a Windows drive designator outside URI encoding and normalize its separators. */
+export function fileLink(path: string): string {
+  const drive = /^([A-Za-z]:)[\\/](.*)$/.exec(path);
+  if (drive) {
+    const rest = drive[2].replaceAll("\\", "/");
+    return `[open](${drive[1]}/${rest.split("/").map(part).join("/")})`;
+  }
+  return `[open](${path.split("/").map(part).join("/")})`;
+}
