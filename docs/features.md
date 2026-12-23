@@ -30,6 +30,10 @@ in the folder's `.vscode/settings.json` (`git.autoRepositoryDetection`, `git.rep
 staged and conflicted files and for a merge or rebase under way. Selecting one shows it in the rest of the panel.
 A repository git cannot read is listed with the reason. The list is refreshed periodically and cached by folder topology. In Paseo's workspace list, GitFlux also adds a compact workspace row badge showing the branch, dirty indicator, and sync state at a glance.
 
+## Paseo native integration
+
+GitFlux uses Paseo's native workspace layout, actions, shortcuts, provider icons and unified external links. Open File works on desktop, web, iOS and Android, and Windows drive paths preserve their drive-letter colon when encoded.
+
 ## Changes
 
 - **Files.** Conflicts, staged and unstaged files, each a tree of folders (or a flat list) with colour-coded
@@ -52,7 +56,7 @@ A repository git cannot read is listed with the reason. The list is refreshed pe
   Paseo provider on the host — built-in (`Claude`, `Codex`, `Copilot`, `Oh My Pi`, `OpenCode`, `Pi`), plugin
   (`Antigravity`, `Muse Code`, and other ACP/plugin providers), or custom/derived providers (including slash-separated
   custom model IDs and thinking effort options) — using per-adapter read-only/restricted launch options on Paseo
-  0.18.1+. A scope selector lets you explicitly choose **Auto** (staged changes when present, otherwise all changes),
+  0.22.0+. A scope selector lets you explicitly choose **Auto** (staged changes when present, otherwise all changes),
   **Staged**, **All**, **Unstaged**, or **Amend HEAD** (which includes `HEAD`'s previous message and amended diff). Inside the
   non-destructive preview card, quick-refine chips (**Shorter**, **Add body**, **Conventional**, **EN / 中文**) request transient
   revisions without modifying saved global settings, and a bounded in-memory candidate stepper (`1/N`) lets you flip between

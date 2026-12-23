@@ -11,7 +11,7 @@
 
 [![CI](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjayjackie/GitFlux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjayjackie/GitFlux?sort=semver)](https://github.com/jjayjackie/GitFlux/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.18.1-5b6cff)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.22.0-5b6cff)](https://paseo.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [English](README.md) · **简体中文**
@@ -125,7 +125,8 @@ GitFlux 在工作区所属的主机上（无论本地还是远程）调用系统
 
 ## 安装
 
-**环境要求：** Paseo 0.18.1 或更高版本；运行插件的每台主机上，守护进程的 `PATH` 中需要有 `git` 2.35+ 和 `npm`。
+**环境要求：** Paseo 0.22.0 或更高版本；运行插件的每台主机上，守护进程的 `PATH` 中需要有 `git` 2.35+ 和 `npm`。
+GitFlux 使用 Paseo 0.22.4 原生工作区布局、操作和快捷键。打开文件支持桌面、Web、iOS 和 Android，并安全规范化 Windows 驱动器路径。CI 链接使用 Paseo 统一外部链接处理，AI 提供商选择器显示 Paseo 提供商图标。
 
 **从 Git 安装**（推荐）：
 
